@@ -1,0 +1,12 @@
+services:
+  veloce:
+    image: twarimitswe/veloce:latest
+    init: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:14921:14921"
+    volumes:
+      - veloce-data:/data
+      - ./downloads:/downloads
+volumes:
+  veloce-data:

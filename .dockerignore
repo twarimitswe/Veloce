@@ -1,0 +1,16 @@
+.git
+**/node_modules
+**/.svelte-kit
+**/target
+**/dist
+**/build
+**/.env
+**/.env.*
+**/*.db*
+**/*.log
+**/.vscode
+**/init
+**/config.bat
+backend/bin
+desktop
+downloads
