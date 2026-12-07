@@ -4,7 +4,7 @@ use anyhow::Context;
 use reqwest::header::{
     ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, ETAG, LAST_MODIFIED, RANGE, RETRY_AFTER,
 };
-use reqwest::Client;
+use reqwest::{Client, RequestBuilder, Response};
 use std::time::Instant;
 use tokio::time::Duration;
 
@@ -96,12 +96,12 @@ pub async fn discover_resume_quick(
     expected_size: u64,
 ) -> anyhow::Result<Discovery> {
     let t0 = Instant::now();
-    let res = client
+    let res = send_with_backoff(client
         .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
+        .header(RANGE, "bytes=0-0"))
         .await
         .context("resume quick ranged GET failed")?;
+    validate_mediafire_response(url, &res)?;
     let status = res.status().as_u16();
     let etag = header_string(res.headers(), ETAG);
     let lm = header_string(res.headers(), LAST_MODIFIED);
@@ -127,6 +127,11 @@ pub async fn discover_resume_quick(
                 expected_size
             );
         }
+    }
+    if status == 200 && url::Url::parse(url).ok().and_then(|url| url.host_str().map(str::to_owned))
+        .is_some_and(|host| host.ends_with(".mediafire.com"))
+    {
+        anyhow::bail!("server ignored Range (200 for resume probe)");
     }
     anyhow::bail!("resume quick-probe got HTTP {status}, need 206")
 }
@@ -175,8 +180,13 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
 
     eprintln!(" 🔍 Discovering file metadata...");
 
-    if let Ok(head) = client.head(url).send().await {
+    let head = match send_with_backoff(client.head(url)).await {
+        Err(error) if error.downcast_ref::<DiscoveryBusy>().is_some() => return Err(error),
+        other => other,
+    };
+    if let Ok(head) = head {
         if head.status().is_success() {
+            validate_mediafire_response(url, &head)?;
             if let Some(len) = parse_content_length(head.headers()) {
                 let len = finalize_size(url, len);
                 let etag = header_string(head.headers(), ETAG);
@@ -208,12 +218,12 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
 
     eprintln!("   ⚠️  HEAD failed or no content-length — trying ranged GET");
 
-    let res = client
+    let res = send_with_backoff(client
         .get(url)
-        .header(RANGE, "bytes=0-0")
-        .send()
+        .header(RANGE, "bytes=0-0"))
         .await
         .context("discovery GET failed")?;
+    validate_mediafire_response(url, &res)?;
     let status = res.status();
     let etag = header_string(res.headers(), ETAG);
     let lm = header_string(res.headers(), LAST_MODIFIED);
@@ -244,7 +254,8 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
 
     // Some hosts (e.g. GitHub HTML) answer ranges with `bytes 0-0/*` — try a full GET.
     eprintln!("   📥 Performing full GET to determine file size...");
-    let full = client.get(url).send().await.context("discovery full GET failed")?;
+    let full = send_with_backoff(client.get(url)).await.context("discovery full GET failed")?;
+    validate_mediafire_response(url, &full)?;
     let full_status = full.status();
     let full_etag = header_string(full.headers(), ETAG).or_else(|| etag.clone());
     let full_lm = header_string(full.headers(), LAST_MODIFIED).or_else(|| lm.clone());
@@ -280,13 +291,66 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
     )
 }
 
-pub fn retry_after_secs(res: &reqwest::Response) -> u64 {
-    res.headers()
+pub(crate) fn validate_mediafire_response(url: &str, response: &reqwest::Response) -> anyhow::Result<()> {
+    let is_mediafire_cdn = url::Url::parse(url).ok().and_then(|parsed| {
+        let host = parsed.host_str()?.strip_prefix("download")?.strip_suffix(".mediafire.com")?;
+        Some(!host.is_empty() && host.bytes().all(|byte| byte.is_ascii_digit()))
+    }).unwrap_or(false);
+    if !is_mediafire_cdn {
+        return Ok(());
+    }
+    let mime = header_string(response.headers(), reqwest::header::CONTENT_TYPE).unwrap_or_default();
+    let attachment = header_string(response.headers(), reqwest::header::CONTENT_DISPOSITION)
+        .is_some_and(|value| value.to_ascii_lowercase().contains("attachment"));
+    if matches!(response.status().as_u16(), 403 | 410) ||
+        response.url().path().contains("download_repair") ||
+        (mime.starts_with("text/html") && !attachment)
+    {
+        anyhow::bail!("MediaFire CDN rejected the download (HTTP {})", response.status().as_u16());
+    }
+    Ok(())
+}
+
+pub fn retry_after(res: &reqwest::Response) -> Option<std::time::Duration> {
+    let value = res.headers()
         .get(RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(2)
-        .min(10)
+        .and_then(|v| v.to_str().ok())?.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(std::time::Duration::from_secs(seconds));
+    }
+    Some(httpdate::parse_http_date(value).ok()?
+        .duration_since(std::time::SystemTime::now()).unwrap_or_default())
+}
+
+#[derive(Debug)]
+pub struct DiscoveryBusy(u16, Duration);
+
+impl std::fmt::Display for DiscoveryBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {} while checking the download. Retry after {} seconds.", self.0, self.1.as_secs())
+    }
+}
+
+impl std::error::Error for DiscoveryBusy {}
+
+async fn send_with_backoff(request: RequestBuilder) -> anyhow::Result<Response> {
+    let first = request.try_clone().context("could not prepare discovery request")?.send().await?;
+    if !matches!(first.status().as_u16(), 429 | 503) {
+        return Ok(first);
+    }
+    let code = first.status().as_u16();
+    let delay = retry_after(&first).unwrap_or(Duration::from_secs(2));
+    drop(first);
+    if delay > crate::adaptive::MAX_AUTO_BACKOFF {
+        return Err(DiscoveryBusy(code, delay).into());
+    }
+    eprintln!("   ⏸ HTTP {code} during discovery; waiting {:.1}s", delay.as_secs_f64());
+    tokio::time::sleep(delay).await;
+    let retried = request.send().await?;
+    if matches!(retried.status().as_u16(), 429 | 503) {
+        return Err(DiscoveryBusy(retried.status().as_u16(), retry_after(&retried).unwrap_or(delay)).into());
+    }
+    Ok(retried)
 }
 
 #[cfg(test)]

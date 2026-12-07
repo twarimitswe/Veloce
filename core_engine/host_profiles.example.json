@@ -1,6 +1,6 @@
 {
   "hosts": {
-    "mediafire.com": { "threads": 4, "piece_mb": 8 },
+    "mediafire.com": { "threads": 1, "piece_mb": 32 },
     "googlevideo.com": { "threads": 6, "piece_mb": 4 }
   },
   "default": { "threads": 8, "piece_mb": 4 }

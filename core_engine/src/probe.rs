@@ -4,15 +4,14 @@
 //! stays low when 2–4 connections already saturate the link (previously all
 //! levels ran at once and hammered the CDN before the real download).
 
-use crate::discover::supports_ranges;
 use reqwest::header::RANGE;
-use reqwest::Client;
+use reqwest::{Client, StatusCode};
 use std::time::{Duration, Instant};
 use futures::StreamExt;
 
 const PROBE_SECONDS: f64 = 1.2;
 
-/// Run a short ranged download probe and suggest thread count.
+/// Run a short download probe on a server already known to support ranges.
 pub async fn probe_optimal_threads(
     client: &Client,
     url: &str,
@@ -34,15 +33,11 @@ pub async fn probe_optimal_threads(
         crate::atune_log!(elapsed(), "PROBE_RESULT selected=1 reason=ceiling_is_1");
         return 1;
     }
-    if !supports_ranges(client, url).await {
-        crate::elog!("   → No range support, using single connection");
-        crate::atune_log!(elapsed(), "PROBE_RESULT selected=1 reason=no_range_support");
-        return 1;
-    }
-
-    let candidates: Vec<usize> = [2usize, 4, 8, 12, 16]
+    let probe_limit = ceiling.min(16);
+    let candidates: Vec<usize> = [2usize, 4, 8, 12]
         .into_iter()
-        .filter(|&t| t <= ceiling)
+        .filter(|&t| t < probe_limit)
+        .chain(std::iter::once(probe_limit))
         .collect();
 
     crate::elog!("   Testing candidates: {:?} connections", candidates);
@@ -156,12 +151,18 @@ async fn measure_parallel_throughput(
                 .header(RANGE, format!("bytes={}-{}", offset, end))
                 .send()
                 .await?;
+            if res.status() != StatusCode::PARTIAL_CONTENT {
+                return Ok(0);
+            }
             let mut bytes = 0u64;
             let mut stream = res.bytes_stream();
             while let Some(item) = stream.next().await {
                 bytes += item?.len() as u64;
+                if bytes >= chunk {
+                    break;
+                }
             }
-            Ok::<u64, anyhow::Error>(bytes)
+            Ok::<u64, anyhow::Error>(bytes.min(chunk))
         }));
     }
 
@@ -199,7 +200,7 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn probe_returns_one_without_ranges() {
+    async fn probe_skips_network_for_single_worker() {
         let client = Client::builder()
             .redirect(crate::safety::safe_redirect_policy())
             .build()
@@ -207,7 +208,7 @@ mod tests {
         let n = probe_optimal_threads(
             &client,
             "http://127.0.0.1:1/nope",
-            8,
+            1,
             1024 * 1024,
             Instant::now(),
         )

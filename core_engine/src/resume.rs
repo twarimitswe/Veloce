@@ -14,6 +14,8 @@ pub struct ResumeState {
     pub etag: Option<String>,
     pub last_modified: Option<String>,
     pub completed: Vec<bool>,
+    #[serde(default)]
+    pub partial: Vec<(usize, u64)>,
 }
 
 impl ResumeState {
@@ -43,11 +45,12 @@ impl ResumeState {
             }
         }
         out.extend_from_slice(&bitmap);
+        append_partial(&mut out, self.partial.iter().copied());
         out
     }
 
     pub fn from_binary(data: &[u8]) -> Option<Self> {
-        if data.len() < 24 || &data[0..4] != MAGIC || data[4] != VERSION {
+        if data.len() < 25 || &data[0..4] != MAGIC || data[4] != VERSION {
             return None;
         }
         let piece_size = u64::from_le_bytes(data[5..13].try_into().ok()?);
@@ -73,6 +76,9 @@ impl ResumeState {
         };
         off = lm_end;
         let n = u32::from_le_bytes(data[off..off + 4].try_into().ok()?) as usize;
+        if n > crate::safety::MAX_PIECES {
+            return None;
+        }
         off += 4;
         let bitmap_len = n.div_ceil(8);
         if data.len() < off + bitmap_len {
@@ -83,12 +89,19 @@ impl ResumeState {
         for (i, slot) in completed.iter_mut().enumerate() {
             *slot = (bitmap[i / 8] & (1 << (i % 8))) != 0;
         }
+        // Older engines ignore trailing bytes and still read the same bitmap.
+        let partial = data[off + bitmap_len..].chunks_exact(12).filter_map(|entry| {
+            let index = u32::from_le_bytes(entry[..4].try_into().ok()?) as usize;
+            let bytes = u64::from_le_bytes(entry[4..].try_into().ok()?);
+            (index < n && !completed[index] && bytes > 0).then_some((index, bytes))
+        }).take(n).collect();
         Some(Self {
             piece_size,
             total_size,
             etag,
             last_modified,
             completed,
+            partial,
         })
     }
 
@@ -112,6 +125,13 @@ impl ResumeState {
     }
 }
 
+fn append_partial(out: &mut Vec<u8>, entries: impl IntoIterator<Item = (usize, u64)>) {
+    for (index, bytes) in entries {
+        out.extend_from_slice(&(index as u32).to_le_bytes());
+        out.extend_from_slice(&bytes.to_le_bytes());
+    }
+}
+
 /// Write binary resume state directly from an `AtomicBool` slice,
 /// avoiding the intermediate `Vec<bool>` allocation and one full pass.
 pub fn save_bitmap_atomic(
@@ -121,6 +141,7 @@ pub fn save_bitmap_atomic(
     etag: &Option<String>,
     last_modified: &Option<String>,
     completed: &[std::sync::atomic::AtomicBool],
+    flushed: &[std::sync::atomic::AtomicU64],
 ) -> std::io::Result<()> {
     let tmp = format!("{}.tmp", path.display());
 
@@ -148,6 +169,10 @@ pub fn save_bitmap_atomic(
         }
     }
     out.extend_from_slice(&bitmap);
+    append_partial(&mut out, flushed.iter().enumerate().filter_map(|(index, slot)| {
+        let bytes = slot.load(std::sync::atomic::Ordering::Acquire);
+        (bytes > 0 && bitmap[index / 8] & (1 << (index % 8)) == 0).then_some((index, bytes))
+    }));
 
     fs::write(&tmp, out)?;
     fs::rename(tmp, path)
@@ -245,6 +270,7 @@ mod tests {
             etag: Some("\"abc\"".into()),
             last_modified: Some("Mon".into()),
             completed: vec![true, false, true, false, true],
+            partial: vec![],
         }
     }
 
@@ -254,6 +280,14 @@ mod tests {
         let bin = s.to_binary();
         let back = ResumeState::from_binary(&bin).unwrap();
         assert_eq!(back, s);
+    }
+
+    #[test]
+    fn binary_checkpoint_preserves_a_partial_piece() {
+        let mut sample = sample();
+        sample.partial = vec![(1, 256 * 1024)];
+        let loaded = ResumeState::from_binary(&sample.to_binary()).unwrap();
+        assert_eq!(loaded, sample);
     }
 
     #[test]
@@ -296,6 +330,7 @@ mod tests {
             &Some("\"abc\"".into()),
             &Some("Mon".into()),
             &completed,
+            &[],
         )
         .unwrap();
 

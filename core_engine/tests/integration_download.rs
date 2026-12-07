@@ -22,7 +22,8 @@ fn allow_loopback_for_tests() {
 
 async fn range_handler(req: Request<hyper::body::Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let path = req.uri().path();
-    if path != "/file.bin" {
+    let supports_ranges = path == "/file.bin";
+    if !supports_ranges && path != "/plain.bin" {
         return Ok(Response::builder()
             .status(StatusCode::NOT_FOUND)
             .body(Full::new(Bytes::new()))
@@ -33,7 +34,7 @@ async fn range_handler(req: Request<hyper::body::Incoming>) -> Result<Response<F
         return Ok(Response::builder()
             .status(StatusCode::OK)
             .header("Content-Length", BODY.len())
-            .header("Accept-Ranges", "bytes")
+            .header("Accept-Ranges", if supports_ranges { "bytes" } else { "none" })
             .body(Full::new(Bytes::new()))
             .unwrap());
     }
@@ -43,6 +44,13 @@ async fn range_handler(req: Request<hyper::body::Incoming>) -> Result<Response<F
         .get("range")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
+
+    if !supports_ranges && !range.is_empty() {
+        return Ok(Response::builder()
+            .status(StatusCode::RANGE_NOT_SATISFIABLE)
+            .body(Full::new(Bytes::new()))
+            .unwrap());
+    }
 
     if let Some(spec) = range.strip_prefix("bytes=") {
         let parts: Vec<&str> = spec.split('-').collect();
@@ -117,9 +125,17 @@ async fn integration_download_with_ranges() {
         base_dir: None,
     };
 
-    run_download(args).await.unwrap();
+    run_download(args.clone()).await.unwrap();
     let data = fs::read(&out).unwrap();
     assert_eq!(data, BODY);
+
+    let plain = dir.path().join("plain.bin");
+    run_download(EngineArgs {
+        url: format!("http://{addr}/plain.bin"),
+        save_path: plain.to_string_lossy().into_owned(),
+        ..args
+    }).await.unwrap();
+    assert_eq!(fs::read(plain).unwrap(), BODY);
 
     let _ = shutdown_tx.send(());
     server.abort();

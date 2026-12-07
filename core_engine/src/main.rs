@@ -3,7 +3,9 @@ use core_engine::args::EngineArgs;
 use core_engine::run_download;
 use serde_json::json;
 
-#[tokio::main]
+// HTTP connections use async tasks. Each engine process needs only a small
+// runtime pool even when several downloads run at once.
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = EngineArgs::parse().normalize();
 

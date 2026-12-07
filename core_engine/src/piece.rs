@@ -3,11 +3,12 @@
 pub const MIN_PIECE_SIZE: u64 = 1 * 1024 * 1024;
 pub const DEFAULT_PIECE_SIZE: u64 = 4 * 1024 * 1024;
 pub const MAX_PIECE_SIZE: u64 = 16 * 1024 * 1024;
+const MAX_PROFILE_PIECE_SIZE: u64 = 32 * 1024 * 1024;
 
 /// Pick piece size from file length and optional profile override (bytes).
 pub fn adaptive_piece_size(total_size: u64, profile_piece: Option<u64>) -> u64 {
     if let Some(p) = profile_piece.filter(|&x| x > 0) {
-        return p.clamp(MIN_PIECE_SIZE, MAX_PIECE_SIZE);
+        return p.clamp(MIN_PIECE_SIZE, MAX_PROFILE_PIECE_SIZE);
     }
     if total_size <= 32 * 1024 * 1024 {
         MIN_PIECE_SIZE
@@ -60,6 +61,8 @@ mod tests {
     #[test]
     fn profile_override_respected() {
         assert_eq!(adaptive_piece_size(1000, Some(8 * 1024 * 1024)), 8 * 1024 * 1024);
+        assert_eq!(adaptive_piece_size(1000, Some(32 * 1024 * 1024)), 32 * 1024 * 1024);
+        assert_eq!(adaptive_piece_size(1000, Some(64 * 1024 * 1024)), 32 * 1024 * 1024);
     }
 
     #[test]

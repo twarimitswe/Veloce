@@ -27,11 +27,10 @@ impl ProfileStore {
         hosts.insert(
             "mediafire.com".into(),
             HostProfile {
-                // MediaFire CDN throttles multi-connection / multi-job hard.
-                // Keep 1 concurrent connection, but still use 8 MB ranged pieces
-                // for resume (see engine: ranges_ok is independent of threads).
+                // Each MediaFire range incurs a noticeable server wait. Use
+                // longer ranges with one connection and bounded resume pieces.
                 threads: Some(1),
-                piece_mb: Some(8),
+                piece_mb: Some(32),
             },
         );
         hosts.insert(
@@ -115,6 +114,7 @@ mod tests {
         let store = ProfileStore::builtin();
         let p = store.match_host("https://download123.mediafire.com/x/y");
         assert_eq!(p.threads, Some(1));
+        assert_eq!(p.piece_mb, Some(32));
     }
 
     #[test]

@@ -20,10 +20,11 @@ serde_json = "1.0.150"
 tokio = { version = "1.52.3", features = ["full"] }
 clap = { version = "4.4.11", features = ["derive"] }
 anyhow = "1"
-indicatif = { version = "0.17", features = ["rayon"] }
+indicatif = "0.17"
 crossbeam-queue = "0.3"
 url = "2.5"
 fs2 = "0.4"
+httpdate = "1.0"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = { version = "0.7", features = [] }

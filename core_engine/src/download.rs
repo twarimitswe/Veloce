@@ -1,7 +1,7 @@
 //! Per-piece download with shared positioned writes and buffered reads.
 
-use crate::adaptive::FailureKind;
-use crate::discover::retry_after_secs;
+use crate::adaptive::{FailureKind, ServerBackoff};
+use crate::discover::retry_after;
 use crate::file_io::SharedOutput;
 use crate::rate_limit::RateLimiter;
 use anyhow::Context;
@@ -10,7 +10,7 @@ use futures::StreamExt;
 use indicatif::ProgressBar;
 use reqwest::header::RANGE;
 use reqwest::Client;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::time;
 
@@ -68,7 +68,11 @@ pub fn is_range_ignored_error(err: &str) -> bool {
 }
 
 pub fn failure_kind_from_error(err: &str) -> FailureKind {
-    if err.contains("403") || err.contains("416") || is_range_ignored_error(err) {
+    if err.contains("403") || err.contains("410") || err.contains("416")
+        || err.contains("MediaFire CDN rejected") || is_range_ignored_error(err)
+        || err.contains("mismatched Content-Range")
+        || err.contains("server requested extended Retry-After")
+    {
         FailureKind::Permanent
     } else {
         FailureKind::Transient
@@ -82,16 +86,20 @@ pub async fn download_piece(
     output: &SharedOutput,
     start: u64,
     end: u64,
-    expect_partial: bool,
+    total_size: u64,
+    request_range: bool,
     piece_idx: usize,
     worker_id: usize,
     already_done: u64,
     // Bytes already flushed for this piece (survives stall retries).
     piece_written: &AtomicU64,
+    flushed: &AtomicU64,
     worker_partial: &AtomicU64,
     bar: &ProgressBar,
     idle_timeout: Duration,
     limiter: &RateLimiter,
+    server_backoff: &ServerBackoff,
+    slow_reconnect: &AtomicBool,
     read_buffer_bytes: usize,
     metrics: Option<&SegQueue<PieceMetrics>>,
     attempt: u8,
@@ -111,7 +119,7 @@ pub async fn download_piece(
     let range_start = start + already_done;
     let range_str = format!("bytes={}-{}", range_start, end);
     if already_done > 0 {
-        eprintln!(
+        crate::elog!(
             "   🧩 Piece [{:.1} MB - {:.1} MB] resume +{:.1} MB ({:.1} MB left)",
             start as f64 / 1_048_576.0,
             end as f64 / 1_048_576.0,
@@ -119,19 +127,21 @@ pub async fn download_piece(
             (piece_len - already_done) as f64 / 1_048_576.0
         );
     } else {
-        eprintln!("   🧩 Piece [{:.1} MB - {:.1} MB] ({:.1} MB)",
+        crate::elog!("   🧩 Piece [{:.1} MB - {:.1} MB] ({:.1} MB)",
             start as f64 / 1_048_576.0,
             end as f64 / 1_048_576.0,
             piece_len as f64 / 1_048_576.0
         );
     }
 
+    server_backoff.wait().await?;
     let t_req = Instant::now();
-    let res = client
-        .get(url)
-        .header(RANGE, &range_str)
-        .send()
-        .await?;
+    let mut request = client.get(url);
+    if request_range {
+        request = request.header(RANGE, &range_str);
+    }
+    let res = request.send().await?;
+    crate::discover::validate_mediafire_response(url, &res)?;
 
     let status = res.status();
     let code = status.as_u16();
@@ -141,17 +151,24 @@ pub async fn download_piece(
     }
 
     if code == 429 || code == 503 {
-        let wait = retry_after_secs(&res);
-        time::sleep(Duration::from_secs(wait)).await;
-        anyhow::bail!("server busy ({code})");
+        let delay = retry_after(&res).unwrap_or_else(|| {
+            Duration::from_secs(2u64 << attempt.saturating_sub(1).min(4))
+        });
+        if !server_backoff.defer(delay) {
+            anyhow::bail!("server requested extended Retry-After ({code}, {}s)", delay.as_secs());
+        }
+        anyhow::bail!("server busy ({code}); shared retry delay {}s", delay.as_secs_f64());
     }
 
-    if expect_partial && code == 200 {
+    if request_range && code == 200 {
         anyhow::bail!("server ignored Range (200 for sub-range)");
     }
 
     if !status.is_success() {
         anyhow::bail!("bad status {status}");
+    }
+    if request_range && !matches_requested_range(res.headers(), range_start, end, total_size) {
+        anyhow::bail!("server returned a mismatched Content-Range");
     }
 
     let mut stream = res.bytes_stream();
@@ -166,13 +183,22 @@ pub async fn download_piece(
     let mut total_net_wait = Duration::default();
     let mut total_limit_wait = Duration::default();
     let mut total_disk_wait = Duration::default();
+    let mut stream_error = None;
+    let mut low_rate_window = None;
+    let mut last_commit = Instant::now();
 
     loop {
         let t_net = Instant::now();
         match time::timeout(idle_timeout, stream.next()).await {
-            Err(_) => anyhow::bail!("stalled: no data for {:?}", idle_timeout),
+            Err(_) => {
+                stream_error = Some(anyhow::anyhow!("stalled: no data for {:?}", idle_timeout));
+                break;
+            }
             Ok(None) => break,
-            Ok(Some(Err(e))) => return Err(e.into()),
+            Ok(Some(Err(e))) => {
+                stream_error = Some(e.into());
+                break;
+            }
             Ok(Some(Ok(bytes))) => {
                 total_net_wait += t_net.elapsed();
                 let _ = t_first_byte.get_or_insert_with(Instant::now);
@@ -191,25 +217,57 @@ pub async fn download_piece(
                 
                 buf.extend_from_slice(chunk);
 
-                if buf.len() >= read_buffer_bytes {
+                let checkpoint_due = last_commit.elapsed() >= Duration::from_secs(1);
+                if buf.len() >= read_buffer_bytes || checkpoint_due {
                     let wrote = buf.len() as u64;
                     let t_disk = Instant::now();
-                    flush_piece_buf(
+                    let mut committed = flush_piece_buf(
                         output,
                         file_offset,
                         &mut buf,
                         read_buffer_bytes,
                         #[cfg(target_os = "linux")]
                         &mut uring,
-                    )?;
+                    )
+                    .inspect_err(|_| piece_written.store(already_done, Ordering::Relaxed))?;
+                    #[cfg(target_os = "linux")]
+                    if checkpoint_due && !committed {
+                        if let Some(engine) = uring.as_mut() {
+                            engine.flush().inspect_err(|_| piece_written.store(already_done, Ordering::Relaxed))?;
+                            committed = true;
+                        }
+                    }
                     total_disk_wait += t_disk.elapsed();
                     file_offset += wrote;
+                    if committed {
+                        flushed.store(file_offset - start, Ordering::Release);
+                        last_commit = Instant::now();
+                    }
                 }
 
                 piece_done += n;
                 worker_partial.store(piece_done, Ordering::Relaxed);
                 piece_written.store(piece_done, Ordering::Relaxed);
                 bar.set_position(piece_done);
+
+                if slow_reconnect.load(Ordering::Relaxed) && piece_len - piece_done >= 256 * 1024 {
+                    let (started, initial_bytes) = *low_rate_window.get_or_insert((Instant::now(), piece_done));
+                    let elapsed = started.elapsed();
+                    if elapsed >= Duration::from_secs(12) {
+                        let moved = piece_done - initial_bytes;
+                        let rate = moved as f64 / elapsed.as_secs_f64();
+                        low_rate_window = Some((Instant::now(), piece_done));
+                        if moved >= 64 * 1024 && rate <= 64.0 * 1024.0
+                            && slow_reconnect.swap(false, Ordering::AcqRel)
+                        {
+                            stream_error = Some(anyhow::anyhow!(
+                                "sustained low throughput ({:.0} KiB/s); reconnecting once from the saved offset",
+                                rate / 1024.0
+                            ));
+                            break;
+                        }
+                    }
+                }
 
                 while piece_done >= next_milestone_at && next_milestone > 0 {
                     let pct = (piece_done as f64 / piece_len as f64) * 100.0;
@@ -246,14 +304,19 @@ pub async fn download_piece(
             read_buffer_bytes,
             #[cfg(target_os = "linux")]
             &mut uring,
-        )?;
+        )
+        .inspect_err(|_| piece_written.store(already_done, Ordering::Relaxed))?;
     }
 
     // Flush any remaining batched writes to ensure all data is visible
     // to the kernel page cache before we report the piece as complete.
     #[cfg(target_os = "linux")]
     if let Some(engine) = uring.as_mut() {
-        engine.flush()?;
+        engine.flush().inspect_err(|_| piece_written.store(already_done, Ordering::Relaxed))?;
+    }
+    flushed.store(piece_done, Ordering::Release);
+    if let Some(error) = stream_error {
+        return Err(error);
     }
 
     let t_done = Instant::now();
@@ -296,25 +359,36 @@ pub async fn download_piece(
     Ok(())
 }
 
+fn matches_requested_range(headers: &reqwest::header::HeaderMap, start: u64, end: u64, total: u64) -> bool {
+    headers.get(reqwest::header::CONTENT_RANGE)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|value| value.strip_prefix("bytes "))
+        .and_then(|value| value.split_once('/'))
+        .filter(|(_, size)| *size == "*" || size.parse::<u64>().ok() == Some(total))
+        .and_then(|(range, _)| range.split_once('-'))
+        .and_then(|(first, last)| Some((first.parse::<u64>().ok()?, last.parse::<u64>().ok()?)))
+        .is_some_and(|(first, last)| first == start && last >= first && last <= end)
+}
+
 fn flush_piece_buf(
     output: &SharedOutput,
     file_offset: u64,
     buf: &mut Vec<u8>,
     read_buffer_bytes: usize,
     #[cfg(target_os = "linux")] uring: &mut Option<&mut IoUringEngine>,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<bool> {
     #[cfg(target_os = "linux")]
     if let Some(engine) = uring.as_deref_mut() {
         let owned = std::mem::replace(buf, Vec::with_capacity(read_buffer_bytes));
         engine
             .write_at_owned(file_offset, owned)
             .context("disk write")?;
-        return Ok(());
+        return Ok(engine.pending_count() == 0);
     }
     let _ = read_buffer_bytes;
     output.write_at(file_offset, buf).context("disk write")?;
     buf.clear();
-    Ok(())
+    Ok(true)
 }
 
 pub fn format_bytes(bytes: u64) -> String {

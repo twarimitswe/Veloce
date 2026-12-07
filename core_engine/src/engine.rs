@@ -3,9 +3,9 @@
 #[cfg(target_os = "linux")]
 use crate::io_uring_writer::IoUringEngine;
 
-use crate::adaptive::{AdaptiveController, FailureKind};
+use crate::adaptive::{AdaptiveController, FailureKind, ServerBackoff};
 use crate::args::EngineArgs;
-use crate::discover::{build_http_client, discover, discover_resume_quick, supports_ranges};
+use crate::discover::{build_http_client, discover, discover_resume_quick, supports_ranges, DiscoveryBusy};
 use crate::download::{
     download_piece, failure_kind_from_error, format_bytes, is_range_ignored_error, PieceMetrics,
     IDLE_TIMEOUT, MAX_PIECE_RETRIES,
@@ -123,6 +123,12 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         match discover_resume_quick(&client, &args.url, peeked.total_size).await {
             Ok(d) => d,
             Err(e) => {
+                if e.downcast_ref::<DiscoveryBusy>().is_some()
+                    || (url_host.ends_with(".mediafire.com")
+                        && failure_kind_from_error(&e.to_string()) == FailureKind::Permanent)
+                {
+                    return Err(e.into());
+                }
                 crate::elog!("   ⚠️  Resume quick-probe failed ({e}); full discovery…");
                 discover(&client, &args.url).await?
             }
@@ -179,7 +185,9 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     let resume_state: Option<ResumeState> = peeked_resume.filter(|s| {
         s.total_size == total_size
             && s.piece_size > 0
-            && s.completed.len() == piece_ranges(total_size, s.piece_size).len()
+            && crate::safety::validate_discovery_size(total_size, s.piece_size).is_ok()
+            && s.completed.len() == total_size.div_ceil(s.piece_size) as usize
+            && std::fs::metadata(path).is_ok_and(|meta| meta.len() == total_size)
             && validators_match(s, &discovery.etag, &discovery.last_modified)
     });
 
@@ -199,11 +207,15 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
     let piece_size: u64;
     let completed_init: Vec<bool>;
+    let mut partial_init = Vec::new();
     let output: SharedOutput;
 
-    if let Some(state) = resume_state {
+    if let Some(state) = resume_state.filter(|state| ranges_ok || state.completed.len() == 1) {
         piece_size = state.piece_size;
         completed_init = state.completed;
+        if ranges_ok {
+            partial_init = state.partial;
+        }
         output = SharedOutput::open_existing(path)?;
         let done = completed_init.iter().filter(|c| **c).count();
         eprintln!("   🔄 Resume state found: {}/{} pieces already complete ({:.1}%)",
@@ -250,16 +262,16 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         );
 
         let profile_piece = profiles.piece_bytes(&args.url);
-        piece_size = if args.piece_size_bytes > 0 {
+        piece_size = if !ranges_ok {
+            crate::elog!("   📐 Piece size: {} B (entire file — no ranges)", total_size);
+            total_size.max(1)
+        } else if args.piece_size_bytes > 0 {
             crate::elog!("   📐 Piece size: {} B (from args)", args.piece_size_bytes);
             args.piece_size_bytes
-        } else if ranges_ok {
+        } else {
             let ps = adaptive_piece_size(total_size, profile_piece);
             crate::elog!("   📐 Piece size: {} B ({:.1} MB) (adaptive)", ps, ps as f64 / 1_048_576.0);
             ps
-        } else {
-            crate::elog!("   📐 Piece size: {} B (entire file — no ranges)", total_size);
-            total_size.max(1)
         };
         crate::safety::validate_discovery_size(total_size, piece_size).map_err(|e| e)?;
 
@@ -319,7 +331,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     let num_pieces = pieces.len();
     eprintln!("   🧩 Pieces:     {} total ({} bytes each)", num_pieces, piece_size);
 
-    let mut effective_ceiling = std::cmp::min(thread_ceiling.max(1), pieces.len().max(1));
+    let effective_ceiling = std::cmp::min(thread_ceiling.max(1), pieces.len().max(1));
     // Defense in depth: MediaFire / signed CDNs must not run mid-download AIMD
     // even if the coordinator forgot --no-auto-tune.
     let host_blocks_auto_tune = url_host.contains("mediafire.com");
@@ -340,8 +352,8 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         effective_ceiling,
         auto_tune
     );
-    if auto_tune && effective_ceiling > 1 && pieces.len() > 1 {
-        let before = effective_ceiling;
+    // Small files can finish before a bandwidth probe pays for itself.
+    let initial_connections = if auto_tune && effective_ceiling > 1 && total_size > 32 * 1024 * 1024 {
         let tuned = probe_optimal_threads(
             &client,
             &args.url,
@@ -351,31 +363,28 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         )
         .await;
         eprintln!("   📊 Auto-tune selected {tuned} connections (ceiling {effective_ceiling}).");
-        effective_ceiling = tuned.max(1).min(effective_ceiling);
         crate::atune_log!(
             start_time.elapsed(),
             "PROBE_DONE probed_ceiling={} selected={} (below_ceiling={})",
-            before,
             effective_ceiling,
-            effective_ceiling < before
+            tuned,
+            tuned < effective_ceiling
         );
-    } else if !auto_tune {
-        eprintln!("   ⏭  Auto-tune disabled, using {} connection(s)", effective_ceiling);
+        tuned
+    } else {
+        let reason = if !auto_tune { "disabled" } else if effective_ceiling == 1 { "single_worker" } else { "small_file" };
         crate::atune_log!(
             start_time.elapsed(),
-            "PROBE_SKIP reason=disabled fixed_connections={} (stay_at_ceiling=true)",
+            "PROBE_SKIP reason={} initial_connections={}",
+            reason,
             effective_ceiling
         );
-    } else if pieces.len() <= 1 {
-        eprintln!("   ⏭  Only 1 piece, using 1 connection");
-        crate::atune_log!(
-            start_time.elapsed(),
-            "PROBE_SKIP reason=single_piece fixed_connections=1"
-        );
-    }
+        effective_ceiling
+    };
 
     let piece_metrics: Arc<SegQueue<PieceMetrics>> = Arc::new(SegQueue::new());
     let adaptive = Arc::new(AdaptiveController::new(effective_ceiling));
+    adaptive.set_limit(initial_connections);
     let queue: Arc<SegQueue<usize>> = Arc::new(SegQueue::new());
     let notify = Arc::new(Notify::new());
     let slot_notify = Arc::new(Notify::new());
@@ -414,17 +423,33 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     let peak_speed_bps = Arc::new(AtomicU64::new(0));
     let worker_partial: Arc<Vec<AtomicU64>> =
         Arc::new((0..effective_ceiling).map(|_| AtomicU64::new(0)).collect());
-    // Survives stall retries so we don't re-fetch already-written piece bytes.
-    let piece_written: Arc<Vec<AtomicU64>> =
-        Arc::new((0..pieces.len()).map(|_| AtomicU64::new(0)).collect());
+    let mut prefixes = vec![0u64; pieces.len()];
+    for (index, bytes) in partial_init {
+        if let Some(&(start, end)) = pieces.get(index) {
+            if !completed_init[index] && bytes < end - start + 1 {
+                prefixes[index] = bytes;
+            }
+        }
+    }
+    let partial_bytes: u64 = prefixes.iter().sum();
+    if partial_bytes > 0 {
+        eprintln!("   🔄 Restored {} from partial ranges", format_bytes(partial_bytes));
+    }
+    let piece_written: Arc<Vec<AtomicU64>> = Arc::new(prefixes.iter().copied().map(AtomicU64::new).collect());
+    let flushed: Arc<Vec<AtomicU64>> = Arc::new(prefixes.into_iter().map(AtomicU64::new).collect());
     let limiter = Arc::new(RateLimiter::new(args.max_rate));
+    let server_backoff = Arc::new(ServerBackoff::default());
+    let slow_reconnect = Arc::new(AtomicBool::new(
+        ranges_ok && args.max_rate == 0
+            && (url_host == "googlevideo.com" || url_host.ends_with(".googlevideo.com")),
+    ));
     let output = Arc::new(output);
 
     println!(
         "{}",
         json!({
             "type": "info",
-            "threads": effective_ceiling,
+            "threads": initial_connections,
             "chunk_size_bytes": piece_size,
             "total_size_bytes": total_size,
             "pieces": pieces.len(),
@@ -462,7 +487,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
     let header_bar = mp.add(ProgressBar::new(total_size));
     header_bar.set_style(header_style);
-    header_bar.set_position(baseline_bytes);
+    header_bar.set_position(baseline_bytes + partial_bytes);
 
     let conn_bars: Arc<Vec<ProgressBar>> = Arc::new(
         (0..effective_ceiling)
@@ -500,8 +525,11 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         let abort_download = Arc::clone(&abort_download);
         let worker_partial = Arc::clone(&worker_partial);
         let piece_written = Arc::clone(&piece_written);
+        let flushed = Arc::clone(&flushed);
         let conn_bars = Arc::clone(&conn_bars);
         let limiter = Arc::clone(&limiter);
+        let server_backoff = Arc::clone(&server_backoff);
+        let slow_reconnect = Arc::clone(&slow_reconnect);
         let notify = Arc::clone(&notify);
         let slot_notify = Arc::clone(&slot_notify);
         let stagger = !args.no_stagger;
@@ -581,9 +609,8 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                 let piece_len = end - start + 1;
                 let bar = &conn_bars[w];
                 bar.set_message(""); // clear timing from previous piece
-                let expect_partial = piece_len < total_size;
-
-                let already = piece_written[idx].load(Ordering::Relaxed);
+                let already = if ranges_ok { flushed[idx].load(Ordering::Acquire) } else { 0 };
+                let request_range = ranges_ok && (piece_len < total_size || already > 0);
                 let attempt_n = attempts[idx].load(Ordering::Relaxed).saturating_add(1);
                 let res = download_piece(
                     &client,
@@ -591,15 +618,19 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                     &output,
                     start,
                     end,
-                    expect_partial,
+                    total_size,
+                    request_range,
                     idx,
                     w,
                     already,
                     &piece_written[idx],
+                    &flushed[idx],
                     &worker_partial[w],
                     bar,
                     IDLE_TIMEOUT,
                     &limiter,
+                    &server_backoff,
+                    &slow_reconnect,
                     read_buf,
                     Some(&piece_metrics),
                     attempt_n,
@@ -617,6 +648,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
                 if full {
                     completed[idx].store(true, Ordering::Relaxed);
+                    flushed[idx].store(0, Ordering::Relaxed);
                     // Move bytes from in-piece progress into completed_bytes.
                     piece_written[idx].store(0, Ordering::Relaxed);
                     completed_bytes.fetch_add(piece_len, Ordering::Relaxed);
@@ -624,7 +656,12 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                         notify.notify_waiters();
                     }
                     completed_count.fetch_add(1, Ordering::Relaxed);
-                    if let Some((old, new)) = adaptive.on_success() {
+                    let recovered = if adaptive.current_limit() < initial_connections && server_backoff.can_increase() {
+                        adaptive.on_success()
+                    } else {
+                        None
+                    };
+                    if let Some((old, new)) = recovered {
                         crate::atune_log!(
                             download_start.elapsed(),
                             "AIMD_UP reason=piece_ok worker={} piece={} limit {}→{} ceiling={} (recovered_toward_ceiling={})",
@@ -681,6 +718,10 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                         }
                     }
                     let kind = failure_kind_from_error(&err_s);
+                    if kind == FailureKind::Permanent && !range_ignored {
+                        abort_download.store(true, Ordering::Release);
+                        notify.notify_waiters();
+                    }
 
                     if let Err(e) = &res {
                         eprintln!("[C{w}] piece {idx} failed (attempt {n}/{MAX_PIECE_RETRIES}): {e}");
@@ -690,7 +731,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
                     // Range-ignored: do not retry the same dead CDN URL 10×.
                     let give_up = n >= MAX_PIECE_RETRIES
-                        || range_ignored
+                        || kind == FailureKind::Permanent
                         || abort_download.load(Ordering::Acquire);
 
                     if give_up {
@@ -750,15 +791,19 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         }));
     }
 
+    let workers_finished = Arc::new(Notify::new());
     let reporter = {
+        let workers_finished = Arc::clone(&workers_finished);
         let completed_bytes = Arc::clone(&completed_bytes);
         let piece_written = Arc::clone(&piece_written);
+        let flushed = Arc::clone(&flushed);
         let remaining = Arc::clone(&remaining);
         let completed = Arc::clone(&completed);
         let completed_count = Arc::clone(&completed_count);
         let failed_count = Arc::clone(&failed_count);
         let peak_speed_bps = Arc::clone(&peak_speed_bps);
         let adaptive = Arc::clone(&adaptive);
+        let server_backoff = Arc::clone(&server_backoff);
         let header_bar = header_bar.clone();
         let state_path = state_path.to_path_buf();
         let total_pieces = num_pieces;
@@ -767,13 +812,13 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         let mut last_persisted_done = completed_count.load(Ordering::Relaxed) as usize;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
-            let mut last_bytes = baseline_bytes;
+            let mut last_bytes = baseline_bytes + partial_bytes;
             let mut last_tick = Instant::now();
             let mut last_save = Instant::now();
             let mut smoothed_speed: f64 = 0.0;
             // High-water: piece retries / partial resets must not drop displayed bytes
             // or invent fake 0 B/s / GiB/s spikes.
-            let mut high_water = baseline_bytes;
+            let mut high_water = baseline_bytes + partial_bytes;
             let mut calibrate_ticks: u8 = 0;
             let mut stall_ticks: u8 = 0;
 
@@ -786,7 +831,10 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
             let mut re_probe_ticks: u8 = 0;
 
             loop {
-                ticker.tick().await;
+                tokio::select! {
+                    _ = workers_finished.notified() => break,
+                    _ = ticker.tick() => {}
+                }
 
                 let mut current = completed_bytes.load(Ordering::Relaxed);
                 for p in piece_written.iter() {
@@ -858,7 +906,9 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                 // Adaptive tuning every 2 seconds (was 5s — too slow to recover).
                 // Also heartbeat when auto-tune is off but AIMD dropped us below ceiling.
                 let tune_due = last_tune.elapsed().as_secs() >= 2;
-                if tune_due && !auto_tune {
+                if tune_due && !server_backoff.can_increase() {
+                    last_tune = Instant::now();
+                } else if tune_due && !auto_tune {
                     let limit = adaptive.current_limit();
                     let ceiling = adaptive.ceiling();
                     if limit < ceiling {
@@ -1063,7 +1113,17 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                                         "   🔍 Auto-tune: Re-probing upward from {} toward ceiling {}...",
                                         limit, ceiling
                                     );
-                                    locked = false;
+                                    if let Some((_, new)) = adaptive.set_limit(limit + 1) {
+                                        slot_notify.notify_waiters();
+                                        crate::atune_log!(
+                                            start_time.elapsed(),
+                                            "ACTION REPROBE_UP {}→{} ceiling={}",
+                                            limit,
+                                            new,
+                                            ceiling
+                                        );
+                                        locked = false;
+                                    }
                                 } else {
                                     crate::atune_log!(
                                         start_time.elapsed(),
@@ -1117,6 +1177,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                         &etag,
                         &last_modified,
                         &completed,
+                        if ranges_ok { &flushed } else { &[] },
                     );
                 }
 
@@ -1144,6 +1205,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     for handle in handles {
         let _ = handle.await;
     }
+    workers_finished.notify_one();
     let _ = reporter.await;
 
     header_bar.finish_with_message("✅ Done!");
@@ -1151,12 +1213,15 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     let final_dl = completed_bytes.load(Ordering::SeqCst);
     let elapsed = start_time.elapsed().as_secs_f64();
     let t_download = start_time.elapsed() - t_prep;
-    let session_bytes = final_dl.saturating_sub(baseline_bytes);
+    let session_bytes = final_dl.saturating_sub(baseline_bytes + partial_bytes);
     let download_secs = t_download.as_secs_f64().max(0.001);
     let session_mbps = (session_bytes as f64 / 1_048_576.0) / download_secs;
     // Wall average over full file size is misleading on resume — keep for compat only.
     let wall_mbps = (final_dl as f64 / 1_048_576.0) / elapsed.max(0.001);
-    let peak_mbps = peak_speed_bps.load(Ordering::Relaxed) as f64 / 1_048_576.0;
+    // Short transfers can finish between reporter ticks. The session average
+    // is a lower bound for peak speed when a sample was unavailable.
+    let peak_mbps = (peak_speed_bps.load(Ordering::Relaxed) as f64 / 1_048_576.0)
+        .max(session_mbps);
     let retries = retry_count.load(Ordering::Relaxed);
     let stalls = stall_count.load(Ordering::Relaxed);
     let busy = busy_count.load(Ordering::Relaxed);
@@ -1344,6 +1409,15 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     );
 
     if had_failure.load(Ordering::SeqCst) || final_dl < total_size {
+        let _ = crate::resume::save_bitmap_atomic(
+            state_path,
+            piece_size,
+            total_size,
+            &discovery.etag,
+            &discovery.last_modified,
+            &completed,
+            if ranges_ok { &flushed } else { &[] },
+        );
         eprintln!(
             "✗ Incomplete: {}/{} bytes ({:.1}%) — state kept for resume.",
             final_dl,
