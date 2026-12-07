@@ -51,16 +51,19 @@ export function ytdlpVideoFormatChain(quality: PlaylistVideoQuality): string {
 	return parts.join('/');
 }
 
-export const YTDLP_AUDIO_FORMAT = 'ba/b/bestaudio/b';
+const DIRECT = '[protocol^=http][protocol!*=dash]';
+export const YTDLP_AUDIO_FORMAT = `ba[ext=m4a]${DIRECT}/ba${DIRECT}`;
 
 /** Ordered format attempts for one playlist track. */
 export function formatAttemptsForTrack(settings: PlaylistFormatSettings): string[] {
+	const video = ytdlpVideoFormatChain(settings.videoQuality).split('/')
+		.filter((format) => format !== 'b').map((format) => format + DIRECT).join('/');
 	if (settings.mediaType === 'video') {
-		return [ytdlpVideoFormatChain(settings.videoQuality)];
+		return [video];
 	}
 	const attempts = [YTDLP_AUDIO_FORMAT];
 	if (settings.audioMissingFallback === 'video') {
-		attempts.push(ytdlpVideoFormatChain(settings.videoQuality));
+		attempts.push(video);
 	}
 	return attempts;
 }

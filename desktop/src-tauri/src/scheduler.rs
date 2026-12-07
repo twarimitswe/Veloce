@@ -25,6 +25,10 @@ pub struct JobState {
     /// When true, start_engine downloads via yt-dlp merge instead of core_engine.
     #[serde(default)]
     pub merge_via_ytdlp: bool,
+    #[serde(default)]
+    pub failed_mediafire_url: Option<String>,
+    #[serde(default)]
+    pub mediafire_browser_link: bool,
 }
 
 /// The download scheduler with a FIFO queue and concurrency cap.
@@ -96,6 +100,13 @@ impl Scheduler {
         active.retain(|a| a != id);
     }
 
+    pub fn retry(&self, job: JobState) {
+        let mut active = self.active.lock().unwrap();
+        let mut queue = self.queue.lock().unwrap();
+        active.retain(|id| id != &job.id);
+        queue.push_front(job);
+    }
+
     /// Remove a queued job by ID. Returns true if it was in the queue.
     pub fn remove_queued(&self, id: &str) -> bool {
         let mut queue = self.queue.lock().unwrap();
@@ -114,12 +125,13 @@ impl Scheduler {
         self.active.lock().unwrap().len()
     }
 
+    pub fn is_active(&self, id: &str) -> bool {
+        self.active.lock().unwrap().iter().any(|active| active == id)
+    }
+
     /// Get all jobs (queued + active) for snapshot.
     pub fn all_jobs(&self) -> Vec<JobState> {
-        let queue = self.queue.lock().unwrap();
-        let _active = self.active.lock().unwrap();
-        let out: Vec<JobState> = queue.iter().cloned().collect();
-        out
+        self.queue.lock().unwrap().iter().cloned().collect()
     }
 }
 
@@ -144,6 +156,8 @@ mod tests {
             error: None,
             threads: None,
             merge_via_ytdlp: false,
+            failed_mediafire_url: None,
+            mediafire_browser_link: false,
         }
     }
 
@@ -273,6 +287,8 @@ mod tests {
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
+                failed_mediafire_url: None,
+                mediafire_browser_link: false,
             });
             q.push_back(JobState {
                 id: "mf2".into(),
@@ -289,6 +305,8 @@ mod tests {
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
+                failed_mediafire_url: None,
+                mediafire_browser_link: false,
             });
             q.push_back(JobState {
                 id: "mf3".into(),
@@ -305,6 +323,8 @@ mod tests {
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
+                failed_mediafire_url: None,
+                mediafire_browser_link: false,
             });
         }
 

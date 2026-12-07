@@ -24,7 +24,8 @@ describe('playlistSettings', () => {
 			audioMissingFallback: 'video'
 		});
 		expect(attempts.length).toBe(2);
-		expect(attempts[0]).toContain('bestaudio');
+		expect(attempts[0]).toContain('ba[ext=m4a][protocol^=http]');
+		expect(attempts.every((format) => format.split('/').every((part) => part.includes('[protocol!*=dash]')))).toBe(true);
 		expect(attempts[1]).toContain('height<=720');
 	});
 

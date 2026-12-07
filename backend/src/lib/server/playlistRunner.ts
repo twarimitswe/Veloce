@@ -1,19 +1,20 @@
 import path from 'path';
 import { spawn, type ChildProcess } from 'child_process';
-import { mkdir } from 'fs/promises';
+import { mkdir, rename, stat } from 'fs/promises';
 import crypto from 'crypto';
 import { and, desc, eq, inArray, not } from 'drizzle-orm';
 import { db } from './db';
 import { playlistJobs } from './db/schema';
-import { resolvePlaylist, extractMediaWithFormat, type PlaylistEntry } from './extractor';
+import { resolvePlaylist, extractMediaWithFormat, isManifestFormatUrl, type PlaylistEntry } from './extractor';
 import {
 	type PlaylistFormatSettings,
 	defaultPlaylistFormatSettings,
 	formatAttemptsForTrack,
 	parsePlaylistFormatSettings
 } from './playlistSettings';
-import { findCompletedTrackFile, isTrackCompleteOnDisk, parseFailedIndices, prepareResumePosition, trackStem } from './playlistTrack';
-import { sanitizeFileName, sanitizeFolderName } from './util';
+import { findCompletedTrackFile, isPreparedTrackFresh, isTrackCompleteOnDisk, parseFailedIndices, playlistFilesByStem, prepareResumePosition, repairPlaylistPosition, trackStem } from './playlistTrack';
+import { isSafeDownloadUrl, sanitizeFileName, sanitizeFolderName } from './util';
+import { removeResumeSidecars } from './resumePaths';
 
 export type PlaylistRuntime = {
 	baseDirectory: string;
@@ -28,6 +29,7 @@ type PlaylistIntent = 'normal' | 'paused' | 'cancelled';
 type RunningPlaylist = {
 	intent: PlaylistIntent;
 	engineProc: ChildProcess | null;
+	extraction: AbortController;
 	runtime: PlaylistRuntime;
 	broadcast: BroadcastFn;
 };
@@ -87,6 +89,7 @@ async function finishPlaylistJob(
 	patch: Partial<typeof playlistJobs.$inferInsert>
 ) {
 	await patchJob(playlistId, patch);
+	runningPlaylists.delete(playlistId);
 	if (patch.status === 'completed') {
 		ctx.broadcast({
 			type: 'PLAYLIST_FINISHED',
@@ -98,15 +101,48 @@ async function finishPlaylistJob(
 			total: row.totalTracks
 		});
 	} else {
+		await db.delete(playlistJobs).where(eq(playlistJobs.id, playlistId));
 		ctx.broadcast({ type: 'PLAYLIST_REMOVED', playlistId });
 	}
-	await db.delete(playlistJobs).where(eq(playlistJobs.id, playlistId));
-	runningPlaylists.delete(playlistId);
 }
 
 function markTrackFailed(failedIndices: number[], index: number): number[] {
 	if (failedIndices.includes(index)) return failedIndices;
 	return [...failedIndices, index];
+}
+
+async function resolveTrackMedia(url: string, formats: string[], signal: AbortSignal) {
+	if (!isSafeDownloadUrl(url).ok) return null;
+	for (const format of formats) {
+		if (signal.aborted) return null;
+		const candidate = await extractMediaWithFormat(url, format, { signal, publicYoutubeFirst: true });
+		if (candidate && !isManifestFormatUrl(candidate.url) && isSafeDownloadUrl(candidate.url).ok) {
+			return { ...candidate, resolvedAt: performance.now() };
+		}
+	}
+	return null;
+}
+
+async function publishTrack(stagedPath: string, finalPath: string): Promise<boolean> {
+	if (!isTrackCompleteOnDisk(stagedPath)) {
+		removeResumeSidecars(stagedPath);
+		return false;
+	}
+	try {
+		if (!isTrackCompleteOnDisk(finalPath)) {
+			const existing = await stat(finalPath).catch(() => null);
+			if (existing?.isFile()) {
+				await rename(finalPath, path.join(path.dirname(stagedPath), `invalid-${crypto.randomUUID()}${path.extname(finalPath)}`));
+				removeResumeSidecars(finalPath);
+			}
+			await rename(stagedPath, finalPath);
+		}
+		removeResumeSidecars(stagedPath);
+		return true;
+	} catch (error) {
+		console.warn('[Veloce] Could not publish playlist track:', error);
+		return false;
+	}
 }
 
 function runEngine(
@@ -152,8 +188,7 @@ function runEngine(
 					const p = JSON.parse(line);
 					if (p.type === 'progress') {
 						onProgress(p.downloaded ?? 0, p.total ?? 0, p.speed_bps ?? 0, p.eta_secs ?? 0);
-					} else if (p.type === 'already_exists') finish('completed');
-					else if (p.type === 'fatal') finish('error');
+					}
 				} catch { /* ignore */ }
 			}
 		});
@@ -189,17 +224,18 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 
 	const entries = (row.entries as PlaylistEntry[]) ?? [];
 	const settings = parsePlaylistFormatSettings(row.settings ?? defaultPlaylistFormatSettings());
-	let index = row.currentIndex;
-	let completed = row.completedTracks;
-	let failed = row.failedTracks;
-	let failedIndices = parseFailedIndices(row.failedIndices);
-
-	const resumed = prepareResumePosition(entries, row.saveDir, index, completed, failedIndices);
-	index = resumed.index;
-	completed = resumed.completed;
-	failedIndices = resumed.failedIndices;
-	if (index !== row.currentIndex || completed !== row.completedTracks) {
-		await patchJob(playlistId, { currentIndex: index, completedTracks: completed, failedIndices });
+	const formats = formatAttemptsForTrack(settings);
+	const nextMedia = new Map<number, ReturnType<typeof resolveTrackMedia>>();
+	let lastTrackFinished: number | undefined;
+	const repaired = repairPlaylistPosition(entries, row.saveDir, row.currentIndex, parseFailedIndices(row.failedIndices));
+	const resumed = prepareResumePosition(entries, row.saveDir, repaired.index, repaired.completed, repaired.failedIndices);
+	let { index, completed, failedIndices } = resumed;
+	let failed = failedIndices.length;
+	if (repaired.index < row.currentIndex) {
+		console.info(`[Veloce] Playlist ${playlistId}: rechecking tracks from ${repaired.index + 1} after finding an incomplete file or manifest.`);
+	}
+	if (index !== row.currentIndex || completed !== row.completedTracks || failed !== row.failedTracks) {
+		await patchJob(playlistId, { currentIndex: index, completedTracks: completed, failedTracks: failed, failedIndices });
 		row = (await db.select().from(playlistJobs).where(eq(playlistJobs.id, playlistId)))[0]!;
 	}
 
@@ -239,13 +275,17 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 		const stem = trackStem(entry, index);
 		const trackTitle = entry.title || `Track ${index + 1}`;
 
+		for (const position of nextMedia.keys()) {
+			if (position < index) nextMedia.delete(position);
+		}
 		if (failedIndices.includes(index)) {
 			index++;
 			await patchJob(playlistId, { currentIndex: index, failedIndices });
 			continue;
 		}
 
-		if (findCompletedTrackFile(row.saveDir, stem)) {
+		const savedFiles = playlistFilesByStem(row.saveDir);
+		if (savedFiles.get(stem)?.some(isTrackCompleteOnDisk)) {
 			completed++;
 			index++;
 			await patchJob(playlistId, { currentIndex: index, completedTracks: completed, failedIndices });
@@ -256,11 +296,23 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 
 		await patchJob(playlistId, { currentIndex: index, currentTrackTitle: trackTitle, downloadedBytes: 0, totalBytes: 0 });
 
-		let media: { url: string; ext: string } | null = null;
-		for (const fmt of formatAttemptsForTrack(settings)) {
-			media = await extractMediaWithFormat(entry.url, fmt);
-			if (media) break;
+		const lookupStarted = performance.now();
+		const pending = nextMedia.get(index);
+		const currentLookup = pending ?? resolveTrackMedia(entry.url, formats, run.extraction.signal);
+		nextMedia.delete(index);
+		for (const position of [index + 1, index + 2]) {
+			const following = entries[position];
+			if (!following || failedIndices.includes(position) || nextMedia.has(position)) continue;
+			if (savedFiles.get(trackStem(following, position))?.some(isTrackCompleteOnDisk)) continue;
+			nextMedia.set(position, resolveTrackMedia(following.url, formats, run.extraction.signal).catch(() => null));
 		}
+		const prepared = await currentLookup;
+		const prefetched = prepared && isPreparedTrackFresh(prepared.url, performance.now() - prepared.resolvedAt)
+			&& pending !== undefined;
+		const media = pending && !prefetched
+			? await resolveTrackMedia(entry.url, formats, run.extraction.signal) : prepared;
+		const waitMs = Math.round(performance.now() - lookupStarted);
+		if (run.intent !== 'normal') continue;
 
 		if (!media) {
 			failedIndices = markTrackFailed(failedIndices, index);
@@ -274,6 +326,9 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 
 		const fileName = sanitizeFileName(`${stem}${media.ext.startsWith('.') ? media.ext : '.' + media.ext}`);
 		const fullPath = path.join(row.saveDir, fileName);
+		const stagingDir = path.join(row.saveDir, '.veloce', playlistId);
+		await mkdir(stagingDir, { recursive: true });
+		const stagedPath = path.join(stagingDir, fileName);
 
 		if (isTrackCompleteOnDisk(fullPath)) {
 			completed++;
@@ -285,11 +340,13 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 		row = (await db.select().from(playlistJobs).where(eq(playlistJobs.id, playlistId)))[0]!;
 		broadcastPlaylist(ctx.broadcast, row, { currentIndex: index, currentTrackTitle: trackTitle, completedTracks: completed, failedTracks: failed });
 
+		const gapMs = lastTrackFinished === undefined ? null : Math.round(performance.now() - lastTrackFinished);
+		console.info(`[Veloce] Playlist ${playlistId}: track ${index + 1} engine start, lookup_wait_ms=${waitMs} lookahead=${Boolean(prefetched)}${gapMs === null ? '' : ` handoff_ms=${gapMs}`}`);
 		const result = await runEngine(
 			playlistId,
 			`${playlistId}-t${index}`,
 			media.url,
-			fullPath,
+			stagedPath,
 			row.referer ?? undefined,
 			{ ...run.runtime, defaultThreads: row.threads },
 			(downloaded, total, speedBps, etaSecs) => {
@@ -308,6 +365,7 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 				});
 			}
 		);
+		lastTrackFinished = performance.now();
 
 		if (result === 'paused' || result === 'cancelled') {
 			if (result === 'cancelled') {
@@ -333,9 +391,10 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 			return;
 		}
 
-		if (result === 'completed') {
+		if (result === 'completed' && await publishTrack(stagedPath, fullPath)) {
 			completed++;
 		} else {
+			if (result === 'completed') console.warn(`[Veloce] Playlist ${playlistId} track ${index + 1} did not produce a playable file.`);
 			failedIndices = markTrackFailed(failedIndices, index);
 			failed++;
 		}
@@ -378,7 +437,7 @@ function pumpPlaylistQueue() {
 
 export function schedulePlaylistJob(playlistId: string, runtime: PlaylistRuntime, broadcast: BroadcastFn) {
 	if (runningPlaylists.has(playlistId)) return;
-	runningPlaylists.set(playlistId, { intent: 'normal', engineProc: null, runtime, broadcast });
+	runningPlaylists.set(playlistId, { intent: 'normal', engineProc: null, extraction: new AbortController(), runtime, broadcast });
 	playlistQueue.push(playlistId);
 	pumpPlaylistQueue();
 }
@@ -387,6 +446,7 @@ export function pausePlaylistJob(playlistId: string) {
 	const run = runningPlaylists.get(playlistId);
 	if (run) {
 		run.intent = 'paused';
+		run.extraction.abort();
 		run.engineProc?.kill('SIGTERM');
 		return;
 	}
@@ -397,6 +457,7 @@ export async function cancelPlaylistJob(playlistId: string, broadcast: Broadcast
 	const run = runningPlaylists.get(playlistId);
 	if (run) {
 		run.intent = 'cancelled';
+		run.extraction.abort();
 		run.engineProc?.kill('SIGTERM');
 		return;
 	}
@@ -479,14 +540,10 @@ export async function queuePlaylistDownload(opts: {
 	return { ok: true, playlistId: id, total: pl.entries.length, title: pl.title, saveDir: dirPath };
 }
 
-export async function listPlaylistJobsForDevice(deviceId: string) {
+export async function listPlaylistJobs() {
 	return db.select().from(playlistJobs)
-		.where(and(
-			eq(playlistJobs.deviceId, deviceId),
-			not(inArray(playlistJobs.status, ['completed', 'cancelled']))
-		))
-		.orderBy(desc(playlistJobs.createdAt))
-		.limit(20);
+		.where(not(inArray(playlistJobs.status, ['cancelled'])))
+		.orderBy(desc(playlistJobs.createdAt));
 }
 
 export function isActivePlaylistJob(id: string): boolean {
@@ -496,4 +553,24 @@ export function isActivePlaylistJob(id: string): boolean {
 export async function getPlaylistJob(id: string) {
 	const rows = await db.select().from(playlistJobs).where(eq(playlistJobs.id, id));
 	return rows[0] ?? null;
+}
+
+export function getPlaylistTrackDetails(row: typeof playlistJobs.$inferSelect) {
+	const files = playlistFilesByStem(row.saveDir);
+	const failed = new Set(parseFailedIndices(row.failedIndices));
+	return (row.entries as PlaylistEntry[]).map((entry, index) => {
+		const title = entry.title || `Track ${index + 1}`;
+		const file = files.get(trackStem(entry, index))?.find(isTrackCompleteOnDisk);
+		let status = 'queued';
+		if (file) status = 'completed';
+		else if (row.status === 'downloading' && index === row.currentIndex) status = 'downloading';
+		else if (row.status === 'paused' && index === row.currentIndex) status = 'paused';
+		else if (failed.has(index) || index < row.currentIndex || row.status === 'completed') status = 'failed';
+		return { index, title, status };
+	});
+}
+
+export function getPlaylistTrackFile(row: typeof playlistJobs.$inferSelect, index: number) {
+	const entry = (row.entries as PlaylistEntry[])[index];
+	return entry ? findCompletedTrackFile(row.saveDir, trackStem(entry, index)) : null;
 }

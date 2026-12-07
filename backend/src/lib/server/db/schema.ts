@@ -19,7 +19,8 @@ export const downloads = sqliteTable('downloads', {
 	referer: text('referer'),
 	fileName: text('file_name').notNull(),
 	savePath: text('save_path').notNull(),
-	status: text('status', { enum: ['queued', 'downloading', 'paused', 'completed', 'error'] })
+	queuedAt: integer('queued_at'),
+	status: text('status', { enum: ['queued', 'downloading', 'paused', 'completed', 'error', 'failed', 'cancelled'] })
 		.notNull()
 		.default('queued'),
 	totalBytes: integer('total_bytes'),

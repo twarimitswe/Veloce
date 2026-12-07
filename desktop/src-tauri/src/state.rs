@@ -113,6 +113,7 @@ pub struct PlaylistRemovedEvent {
 /// Shared application state.
 pub struct AppState {
     pub db: Database,
+    pub save_path_lock: Mutex<()>,
     pub scheduler: Scheduler,
     pub format_cache: FormatCache,
     pub best_url_cache: FormatCache,
@@ -133,6 +134,7 @@ impl AppState {
     ) -> Self {
         Self {
             db,
+            save_path_lock: Mutex::new(()),
             scheduler,
             format_cache: FormatCache::new(600),
             best_url_cache: FormatCache::new(600),

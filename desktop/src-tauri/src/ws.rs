@@ -72,12 +72,13 @@ impl WsClients {
         self.broadcast(&msg);
     }
 
-    pub fn broadcast_ack(&self, download_id: &str, file_name: &str, status: &str) {
+    pub fn broadcast_ack(&self, download_id: &str, file_name: &str, status: &str, queued_at: i64) {
         let msg = serde_json::json!({
             "type": "DOWNLOAD_ACK",
             "downloadId": download_id,
             "fileName": file_name,
             "status": status,
+            "queuedAt": queued_at,
         })
         .to_string();
         self.broadcast(&msg);
@@ -189,6 +190,8 @@ pub async fn start_ws_server(app: Arc<AppState>, clients: Arc<WsClients>, port: 
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
+                failed_mediafire_url: None,
+                mediafire_browser_link: false,
             };
             app.scheduler.enqueue(job);
         }
@@ -345,40 +348,48 @@ fn send_initial_state(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSender<St
         .to_string(),
     );
 
-    // Snapshot recent downloads from both extension and desktop so the popup
-    // queue matches what the Tauri UI shows after reconnect.
+    send_download_snapshot(app, tx);
+}
+
+fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSender<String>) {
     let mut snapshot: Vec<serde_json::Value> = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for device in ["extension", "desktop"] {
-        if let Ok(recent) = app.db.list_recent_downloads(device, 30) {
-            for d in recent {
-                if !seen.insert(d.id.clone()) {
-                    continue;
-                }
-                snapshot.push(serde_json::json!({
-                    "downloadId": d.id,
-                    "fileName": d.file_name,
-                    "status": snapshot_status(&d.status),
-                    "downloaded": d.downloaded_bytes.unwrap_or(0),
-                    "total": d.total_bytes.unwrap_or(0),
-                    "error": if d.status == "failed" || d.status == "error" {
-                        serde_json::Value::String("Download failed — click Retry".into())
-                    } else {
-                        serde_json::Value::Null
-                    },
-                }));
-            }
+    if let Ok(downloads) = app.db.list_popup_downloads() {
+        for d in downloads {
+            snapshot.push(serde_json::json!({
+                "downloadId": d.id,
+                "fileName": d.file_name,
+                "status": snapshot_status(&d.status),
+                "queuedAt": d.queued_at.unwrap_or(0),
+                "downloaded": d.downloaded_bytes.unwrap_or(0),
+                "total": d.total_bytes.unwrap_or(0),
+                "error": if d.status == "failed" || d.status == "error" {
+                    serde_json::Value::String("Download failed — click Retry".into())
+                } else {
+                    serde_json::Value::Null
+                },
+            }));
         }
     }
-    if !snapshot.is_empty() {
-        let _ = tx.send(
-            serde_json::json!({
-                "type": "DOWNLOAD_SNAPSHOT",
-                "downloads": snapshot,
-            })
-            .to_string(),
-        );
+    if let Ok(playlists) = app.db.list_popup_playlist_jobs() {
+        for row in playlists {
+            snapshot.push(serde_json::json!({
+                "downloadId": row.id,
+                "fileName": format!("{} ({}/{})", row.title, row.current_index, row.total_tracks),
+                "status": snapshot_status(&row.status),
+                "downloaded": row.downloaded_bytes.unwrap_or(0),
+                "total": row.total_bytes.unwrap_or(0),
+                "queuedAt": row.created_at * 1000,
+				"playlistCurrent": row.current_index,
+				"playlistTotal": row.total_tracks,
+                "error": row.error,
+                "isPlaylist": true,
+            }));
+        }
     }
+    let _ = tx.send(serde_json::json!({
+        "type": "DOWNLOAD_SNAPSHOT",
+        "downloads": snapshot,
+    }).to_string());
 }
 
 /// Strip tracking query parameters from a URL — backend parity.
@@ -420,6 +431,33 @@ async fn handle_message(
     match msg_type {
         "PING" => {
             let _ = tx.send(serde_json::json!({"type": "PONG"}).to_string());
+        }
+
+        "GET_DOWNLOAD_SNAPSHOT" => send_download_snapshot(&state.app, tx),
+
+        "GET_PLAYLIST_TRACKS" | "OPEN_PLAYLIST_TRACK" => {
+            let id = data["downloadId"].as_str().unwrap_or("").to_string();
+            let request_id = data["requestId"].as_str().map(str::to_owned);
+            let index = data["index"].as_u64().and_then(|value| usize::try_from(value).ok());
+            let get_tracks = msg_type == "GET_PLAYLIST_TRACKS";
+            let app = state.app.clone();
+            let tx = tx.clone();
+            tokio::task::spawn_blocking(move || {
+                let row = app.db.get_playlist_job(&id).ok().flatten();
+                if get_tracks {
+                    let tracks = row.as_ref().map(playlist::track_details);
+                    let _ = tx.send(serde_json::json!({
+                        "type": "PLAYLIST_TRACKS", "requestId": request_id, "tracks": tracks
+                    }).to_string());
+                } else {
+                    let path = row.as_ref().zip(index).and_then(|(row, index)| playlist::track_file(row, index));
+                    let result = path.ok_or_else(|| "The playable track file is no longer available.".to_string())
+                        .and_then(|path| util::open_path(&path.to_string_lossy()));
+                    if let Err(error) = result {
+                        let _ = tx.send(serde_json::json!({ "type": "FILE_ACTION_ERROR", "error": error }).to_string());
+                    }
+                }
+            });
         }
 
         "LIST_FORMATS" => {
@@ -611,6 +649,7 @@ async fn handle_message(
                             "downloadId": existing.id,
                             "fileName": existing.file_name,
                             "status": status,
+                            "queuedAt": existing.queued_at.unwrap_or(0),
                         })
                         .to_string(),
                     );
@@ -626,6 +665,7 @@ async fn handle_message(
                         "downloadId": done.id,
                         "fileName": done.file_name,
                         "status": "completed",
+                        "queuedAt": done.queued_at.unwrap_or(0),
                     })
                     .to_string(),
                 );
@@ -639,6 +679,8 @@ async fn handle_message(
                 .map(|s| s.to_string());
             let threads = payload["threads"].as_u64().map(|t| t as u32);
             let req = StartDownloadRequest {
+                queued_at: Some(download::request_time(payload["queuedAt"].as_i64())),
+                mediafire_browser_link: payload["mediafireBrowserLink"].as_bool().unwrap_or(false),
                 url,
                 direct_url,
                 file_name: file_name.to_string(),
@@ -686,8 +728,14 @@ async fn handle_message(
                     .as_str()
                     .or_else(|| payload["pageUrl"].as_str())
                     .unwrap_or("blob:browser");
+                // Keep the encoded payload out of history for older extensions.
+                let source_url = if source_url.get(..5).is_some_and(|s| s.eq_ignore_ascii_case("data:")) {
+                    "data:"
+                } else {
+                    source_url
+                };
 
-                match download::save_blob_download(&app, base64, file_name, mime, source_url).await {
+                match download::save_blob_download(&app, base64, file_name, mime, source_url, payload["queuedAt"].as_i64()).await {
                     Ok(id) => log::info!("SAVE_BLOB completed: {}", id),
                     Err(e) => {
                         let _ = task_tx.send(
@@ -772,8 +820,15 @@ async fn handle_message(
                         engines.contains_key(id)
                     };
                     if !is_running {
-                        let _ = state.app.db.delete_download(id);
-                        state.app.ws_clients.broadcast_removed(id);
+                        match state.app.db.remove_download_history(id) {
+                            Ok(ids) => {
+                                for removed_id in ids {
+                                    state.app.remove_active(&removed_id).await;
+                                    state.app.ws_clients.broadcast_removed(&removed_id);
+                                }
+                            }
+                            Err(error) => log::error!("Could not remove download history for {id}: {error}"),
+                        }
                     }
                 }
             }
@@ -851,35 +906,15 @@ async fn handle_message(
         "OPEN_FILE" | "REVEAL_FILE" => {
             let is_reveal = msg_type == "REVEAL_FILE";
             if let Some(id) = data["downloadId"].as_str() {
-                if let Ok(Some(row)) = state.app.db.get_download(id) {
-                    let path = Path::new(&row.save_path);
-                    if !path.exists() {
-                        let _ = tx.send(
-                            serde_json::json!({
-                                "type": "DOWNLOAD_ERROR",
-                                "downloadId": id,
-                                "error": "File no longer exists on disk."
-                            })
-                            .to_string(),
-                        );
-                        return;
-                    }
-                    let result = if is_reveal {
-                        util::reveal_in_folder(&row.save_path)
-                    } else {
-                        util::open_path(&row.save_path)
-                    };
-                    if let Err(e) = result {
-                        log::error!("Open/reveal failed: {}", e);
-                        let _ = tx.send(
-                            serde_json::json!({
-                                "type": "DOWNLOAD_ERROR",
-                                "downloadId": id,
-                                "error": e
-                            })
-                            .to_string(),
-                        );
-                    }
+                let path = state.app.db.get_download(id).ok().flatten().map(|row| row.save_path)
+                    .or_else(|| state.app.db.get_playlist_job(id).ok().flatten().map(|row| row.save_dir));
+                let result = match path.filter(|path| Path::new(path).exists()) {
+                    Some(path) if is_reveal => util::reveal_in_folder(&path),
+                    Some(path) => util::open_path(&path),
+                    None => Err("File no longer exists at its saved location.".into()),
+                };
+                if let Err(error) = result {
+                    let _ = tx.send(serde_json::json!({ "type": "FILE_ACTION_ERROR", "error": error }).to_string());
                 }
             }
         }

@@ -1,7 +1,9 @@
 use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use once_cell::sync::Lazy;
 use uuid::Uuid;
@@ -73,6 +75,7 @@ impl PlaylistFormatSettings {
 
     /// Ordered yt-dlp `-f` selectors (backend `formatAttemptsForTrack` parity).
     pub fn format_attempts(&self) -> Vec<String> {
+        const DIRECT: &str = "[protocol^=http][protocol!*=dash]";
         let video = match self.video_quality.as_str() {
             "best" => "best[vcodec!=none][acodec!=none]/b".to_string(),
             "1080" => "best[height<=1080][vcodec!=none][acodec!=none]/best[height<=720][vcodec!=none][acodec!=none]/best[height<=480][vcodec!=none][acodec!=none]/best[height<=360][vcodec!=none][acodec!=none]/b".to_string(),
@@ -80,14 +83,156 @@ impl PlaylistFormatSettings {
             "360" => "best[height<=360][vcodec!=none][acodec!=none]/b".to_string(),
             _ => "best[height<=720][vcodec!=none][acodec!=none]/best[height<=480][vcodec!=none][acodec!=none]/best[height<=360][vcodec!=none][acodec!=none]/b".to_string(),
         };
+        let video = video.split('/').filter(|format| *format != "b")
+            .map(|format| format!("{format}{DIRECT}")).collect::<Vec<_>>().join("/");
         if self.media_type == "video" {
             return vec![video];
         }
-        let mut attempts = vec!["ba/b/bestaudio/b".to_string()];
+        let mut attempts = vec![format!("ba[ext=m4a]{DIRECT}/ba{DIRECT}")];
         if self.audio_missing_fallback == "video" {
             attempts.push(video);
         }
         attempts
+    }
+}
+
+fn track_stem(entry: &ytdlp::PlaylistEntry, index: usize) -> String {
+    let number = entry.index.unwrap_or(index + 1);
+    let title = entry.title.clone().unwrap_or_else(|| format!("Track {}", index + 1));
+    util::sanitize_filename(&format!("{number:02} - {title}"))
+}
+
+fn is_playable_track(path: &Path) -> bool {
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or("").to_ascii_lowercase();
+    if !matches!(ext.as_str(), "m4a" | "mp4" | "m4v" | "mov" | "webm" | "mkv" | "ogg" | "opus" | "flac" | "wav" | "ts" | "mp3" | "aac") {
+        return false;
+    }
+    if util::has_resume_state(path) && !util::is_marked_complete(path) {
+        return false;
+    }
+    let mut head = [0u8; 192];
+    let Ok(len) = std::fs::File::open(path).and_then(|mut file| file.read(&mut head)) else { return false; };
+    if len < 8 {
+        return false;
+    }
+    match ext.as_str() {
+        "m4a" | "mp4" | "m4v" | "mov" => matches!(&head[4..8], b"ftyp" | b"moov" | b"mdat" | b"wide"),
+        "webm" | "mkv" => head.starts_with(b"\x1a\x45\xdf\xa3"),
+        "ogg" | "opus" => head.starts_with(b"OggS"),
+        "flac" => head.starts_with(b"fLaC") || head.starts_with(b"ID3"),
+        "wav" => head.starts_with(b"RIFF") && &head[8..12] == b"WAVE",
+        "ts" => head[0] == 0x47 && head[188] == 0x47,
+        _ => head.starts_with(b"ID3") || (head[0] == 0xff && head[1] & 0xe0 == 0xe0),
+    }
+}
+
+fn files_by_stem(save_dir: &str) -> HashMap<String, Vec<PathBuf>> {
+    let mut files = HashMap::<String, Vec<PathBuf>>::new();
+    if let Ok(directory) = std::fs::read_dir(save_dir) {
+        for entry in directory.flatten() {
+            if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let path = entry.path();
+            if matches!(path.extension().and_then(|ext| ext.to_str()), Some("veloce_done" | "veloce_state" | "part" | "ytdl")) {
+                continue;
+            }
+            if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+                files.entry(stem.to_string()).or_default().push(path);
+            }
+        }
+    }
+    files
+}
+
+pub fn track_details(row: &db::PlaylistJobRow) -> Vec<serde_json::Value> {
+    let entries: Vec<ytdlp::PlaylistEntry> = serde_json::from_str(&row.entries).unwrap_or_default();
+    let failed: Vec<usize> = row.failed_indices.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default();
+    let files = files_by_stem(&row.save_dir);
+    entries.iter().enumerate().map(|(index, entry)| {
+        let title = entry.title.clone().unwrap_or_else(|| format!("Track {}", index + 1));
+        let complete = files.get(&track_stem(entry, index)).is_some_and(|paths| paths.iter().any(|p| is_playable_track(p)));
+        let status = if complete {
+            "completed"
+        } else if index as i64 == row.current_index && matches!(row.status.as_str(), "downloading" | "paused") {
+            row.status.as_str()
+        } else if failed.contains(&index) || (index as i64) < row.current_index || row.status == "completed" {
+            "failed"
+        } else {
+            "queued"
+        };
+        serde_json::json!({ "index": index, "title": title, "status": status })
+    }).collect()
+}
+
+pub fn track_file(row: &db::PlaylistJobRow, index: usize) -> Option<PathBuf> {
+    let entries: Vec<ytdlp::PlaylistEntry> = serde_json::from_str(&row.entries).ok()?;
+    files_by_stem(&row.save_dir).remove(&track_stem(entries.get(index)?, index))?
+        .into_iter().find(|path| is_playable_track(path))
+}
+
+fn media_extension(media_url: &str, audio: bool) -> String {
+    if let Ok(url) = url::Url::parse(media_url) {
+        if let Some((_, mime)) = url.query_pairs().find(|(name, _)| name == "mime") {
+            match mime.as_ref() {
+                "audio/mp4" => return ".m4a".into(),
+                "audio/webm" | "video/webm" => return ".webm".into(),
+                "video/mp4" => return ".mp4".into(),
+                _ => {}
+            }
+        }
+        if let Some(ext) = Path::new(url.path()).extension().and_then(|ext| ext.to_str()).filter(|ext| ext.len() <= 4) {
+            return format!(".{ext}");
+        }
+    }
+    if audio { ".m4a".into() } else { ".mp4".into() }
+}
+
+fn publish_track(staged: &Path, final_path: &Path) -> std::io::Result<bool> {
+    if !is_playable_track(staged) {
+        util::remove_resume_sidecars(staged);
+        return Ok(false);
+    }
+    if !is_playable_track(final_path) {
+        if final_path.is_file() {
+            let invalid = staged.with_file_name(format!("invalid-{}", Uuid::new_v4()));
+            std::fs::rename(final_path, invalid)?;
+            util::remove_resume_sidecars(final_path);
+        }
+        std::fs::rename(staged, final_path)?;
+    }
+    util::remove_resume_sidecars(staged);
+    Ok(true)
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::*;
+
+    #[test]
+    fn track_is_published_only_when_it_contains_media() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("staged.m4a");
+        let final_path = dir.path().join("01 - Audio.m4a");
+        std::fs::write(&staged, b"#EXTM3U\n#EXT-X-VERSION:3").unwrap();
+        assert!(!publish_track(&staged, &final_path).unwrap());
+        assert!(!final_path.exists());
+
+        std::fs::write(&staged, b"\0\0\0\x0cftypM4A ").unwrap();
+        assert!(publish_track(&staged, &final_path).unwrap());
+        assert!(is_playable_track(&final_path));
+    }
+
+    #[test]
+    fn slow_track_keeps_a_prefetched_url_with_time_left_on_its_signature() {
+        let mut track = PreparedTrack {
+            url: format!("https://rr1.googlevideo.com/play?expire={}", now_secs() + 3600),
+            extension: ".m4a".into(),
+            resolved_at: Instant::now() - Duration::from_secs(135),
+        };
+        assert!(track.is_fresh());
+        track.url = format!("https://rr1.googlevideo.com/play?expire={}", now_secs() + 20);
+        assert!(!track.is_fresh());
     }
 }
 
@@ -102,6 +247,79 @@ pub struct PlaylistRuntime {
 
 /// Maximum number of retry passes for failed playlist tracks.
 const MAX_RETRIES: u32 = 3;
+
+struct PreparedTrack {
+    url: String,
+    extension: String,
+    resolved_at: Instant,
+}
+
+impl PreparedTrack {
+    fn is_fresh(&self) -> bool {
+        let age = self.resolved_at.elapsed();
+        if let Ok(url) = url::Url::parse(&self.url) {
+            let google_cdn = url.host_str().is_some_and(|host| host == "googlevideo.com" || host.ends_with(".googlevideo.com"));
+            if google_cdn {
+                if let Some(expire) = url.query_pairs().find(|(key, _)| key == "expire")
+                    .and_then(|(_, value)| value.parse::<i64>().ok()).filter(|&value| value > 0)
+                {
+                    return age <= Duration::from_secs(600) && expire > now_secs() + 30;
+                }
+            }
+        }
+        age <= Duration::from_secs(90)
+    }
+}
+
+struct TrackLookahead {
+    formats: Arc<Vec<String>>,
+    cancel: Arc<AtomicBool>,
+    pending: HashMap<i64, tokio::task::JoinHandle<Option<PreparedTrack>>>,
+}
+
+impl TrackLookahead {
+    fn start(&self, url: String) -> tokio::task::JoinHandle<Option<PreparedTrack>> {
+        let formats = self.formats.clone();
+        let cancel = self.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            let page_url = if url.starts_with("http") { url } else { format!("https://www.youtube.com/watch?v={url}") };
+            if !util::is_safe_download_url(&page_url) {
+                return None;
+            }
+            for format in formats.iter() {
+                if cancel.load(Ordering::Relaxed) {
+                    return None;
+                }
+                let Ok(url) = ytdlp::extract_url_with_format_cancel(&page_url, format, Some(&cancel), true) else { continue; };
+                if !crate::formats::is_manifest_format_url(&url) && util::is_safe_download_url(&url) {
+                    let extension = media_extension(&url, format.starts_with("ba"));
+                    return Some(PreparedTrack { url, extension, resolved_at: Instant::now() });
+                }
+            }
+            None
+        })
+    }
+
+    async fn resolve(&mut self, index: i64, url: &str, next_urls: Vec<(i64, String)>) -> (Option<PreparedTrack>, bool) {
+        self.pending.retain(|&position, pending| {
+            if position >= index { true } else { pending.abort(); false }
+        });
+        let pending = self.pending.remove(&index);
+        let prefetched = pending.is_some();
+        let current = pending.unwrap_or_else(|| self.start(url.to_string()));
+        for (position, next) in next_urls {
+            if !self.pending.contains_key(&position) {
+                let prepared = self.start(next);
+                self.pending.insert(position, prepared);
+            }
+        }
+        let result = current.await.ok().flatten();
+        if prefetched && !result.as_ref().is_some_and(PreparedTrack::is_fresh) {
+            return (self.start(url.to_string()).await.ok().flatten(), false);
+        }
+        (result, prefetched)
+    }
+}
 
 /// Running playlist state (not serialized — in-memory only).
 struct RunningPlaylist {
@@ -255,15 +473,39 @@ async fn run_playlist_job(state: Arc<AppState>, playlist_id: &str) {
     let config = Config::from_env();
     let save_dir = row.save_dir.clone();
     let referer = row.referer.clone();
+    let format_settings = row.settings.as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .map(|v| PlaylistFormatSettings::from_json(&v)).unwrap_or_default();
+    let cancel = RUNNING_PLAYLISTS.lock().unwrap().get(playlist_id).map(|run| run.cancel_flag.clone());
+    let Some(cancel) = cancel else { return; };
+    let mut lookahead = TrackLookahead {
+        formats: Arc::new(format_settings.format_attempts()), cancel, pending: HashMap::new(),
+    };
 
     let mut index = row.current_index;
-    let mut completed = row.completed_tracks;
-    let mut failed = row.failed_tracks;
+    let mut completed = 0;
     let mut failed_indices: Vec<i64> = row
         .failed_indices
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
+    let files = files_by_stem(&save_dir);
+    for (pos, entry) in entries.iter().enumerate().take(index.max(0) as usize) {
+        let candidates = files.get(&track_stem(entry, pos));
+        if candidates.is_some_and(|paths| paths.iter().any(|p| is_playable_track(p))) {
+            completed += 1;
+        } else if candidates.is_some() || !failed_indices.contains(&(pos as i64)) {
+            index = pos as i64;
+            failed_indices.retain(|&j| j < index || entries.get(j as usize)
+                .is_none_or(|entry| !files.contains_key(&track_stem(entry, j as usize))));
+            break;
+        }
+    }
+    let mut failed = failed_indices.len() as i64;
+    let _ = state.db.update_playlist_job(playlist_id, &serde_json::json!({
+        "current_index": index, "completed_tracks": completed, "failed_tracks": failed,
+        "failed_indices": serde_json::to_string(&failed_indices).unwrap_or_default(),
+    }));
 
     // ── Phase 1: Initial pass over all entries ──────────────────────────
     while index < entries.len() as i64 {
@@ -281,9 +523,11 @@ async fn run_playlist_job(state: Arc<AppState>, playlist_id: &str) {
             continue;
         }
 
+        let upcoming: Vec<i64> = [index + 1, index + 2].into_iter()
+            .filter(|position| !failed_indices.contains(position)).collect();
         let (ok, new_index, new_completed, new_failed) = process_single_track(
             &state, playlist_id, index, &entries, &save_dir, &referer, &config,
-            completed, failed,
+            completed, failed, &mut lookahead, &upcoming,
         )
         .await;
 
@@ -330,7 +574,7 @@ async fn run_playlist_job(state: Arc<AppState>, playlist_id: &str) {
 
             let (ok, _new_index, new_completed, new_failed) = process_single_track(
                 &state, playlist_id, idx, &entries, &save_dir, &referer, &config,
-                completed, failed,
+                completed, failed, &mut lookahead, &[],
             )
             .await;
 
@@ -429,6 +673,8 @@ async fn process_single_track(
     config: &Config,
     completed: i64,
     failed: i64,
+    lookahead: &mut TrackLookahead,
+    upcoming: &[i64],
 ) -> (bool, i64, i64, i64) {
     let entry_idx = index as usize;
     if entry_idx >= entries.len() {
@@ -439,8 +685,11 @@ async fn process_single_track(
         .title
         .clone()
         .unwrap_or_else(|| format!("Track {}", index + 1));
-    let num = format!("{:02}", entry.index.unwrap_or(entry_idx + 1));
-    let stem = util::sanitize_filename(&format!("{} - {}", num, track_title));
+    let stem = track_stem(entry, entry_idx);
+    let saved_files = files_by_stem(save_dir);
+    if saved_files.get(&stem).is_some_and(|paths| paths.iter().any(|p| is_playable_track(p))) {
+        return (true, index + 1, completed + 1, failed);
+    }
 
     let _ = state.db.update_playlist_job(
         playlist_id,
@@ -454,67 +703,36 @@ async fn process_single_track(
         &stem, &track_title,
     );
 
-    // Extract media URL.
-    let entry_url = if entry.url.starts_with("http") {
-        entry.url.clone()
-    } else {
-        format!("https://www.youtube.com/watch?v={}", entry.url)
-    };
-
-    let media_url = {
-        let fmt_settings = state
-            .db
-            .get_playlist_job(playlist_id)
-            .ok()
-            .flatten()
-            .and_then(|r| r.settings)
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-            .map(|v| PlaylistFormatSettings::from_json(&v))
-            .unwrap_or_default();
-        let mut extracted = None;
-        for attempt in fmt_settings.format_attempts() {
-            match ytdlp::extract_url_with_format(&entry_url, &attempt) {
-                Ok(url) => {
-                    extracted = Some(url);
-                    break;
-                }
-                Err(e) => {
-                    log::debug!("Playlist format attempt `{attempt}` failed: {e}");
-                }
-            }
+    let lookup_started = Instant::now();
+    let next_urls = upcoming.iter().filter_map(|&position| {
+        let next = entries.get(position as usize)?;
+        let stem = track_stem(next, position as usize);
+        let saved = saved_files.get(&stem).is_some_and(|paths| paths.iter().any(|p| is_playable_track(p)));
+        (!saved).then(|| (position, next.url.clone()))
+    }).collect();
+    let (prepared, prefetched) = lookahead.resolve(index, &entry.url, next_urls).await;
+    let lookup_ms = lookup_started.elapsed().as_millis();
+    let Some(PreparedTrack { url: media_url, extension: ext, .. }) = prepared else {
+        if !lookahead.cancel.load(Ordering::Relaxed) {
+            log::warn!("Failed to extract URL for playlist track {}", index + 1);
         }
-        match extracted {
-            Some(url) => url,
-            None => {
-                log::error!("Failed to extract URL for track {}", track_title);
-                return (false, index + 1, completed, failed + 1);
-            }
-        }
+        return (false, index + 1, completed, failed + 1);
     };
-
-    let ext = std::path::Path::new(&media_url)
-        .extension()
-        .map(|e| format!(".{}", e.to_string_lossy()))
-        .filter(|e| e.len() <= 5)
-        .unwrap_or_else(|| ".mp4".to_string());
+    if lookahead.cancel.load(Ordering::Relaxed) {
+        return (false, index + 1, completed, failed);
+    }
 
     let file_name = format!("{}{}", stem, ext);
     let save_path = std::path::Path::new(save_dir).join(&file_name);
-
-    // Check if already completed on disk.
-    if save_path.exists() && save_path.metadata().map(|m| m.len() > 0).unwrap_or(false) {
-        return (true, index + 1, completed + 1, failed);
+    let staging_dir = Path::new(save_dir).join(".veloce").join(playlist_id);
+    if let Err(error) = std::fs::create_dir_all(&staging_dir) {
+        log::error!("Could not prepare playlist track: {error}");
+        return (false, index + 1, completed, failed + 1);
     }
+    let staged_path = staging_dir.join(&file_name);
 
-    // Reset cancel flag.
-    {
-        let running = RUNNING_PLAYLISTS.lock().unwrap();
-        if let Some(rp) = running.get(playlist_id) {
-            rp.cancel_flag.store(false, Ordering::SeqCst);
-        }
-    }
-
-    let save_path_str = save_path.to_string_lossy().to_string();
+    log::info!("Playlist {playlist_id}: track {} engine start, lookup_wait_ms={lookup_ms} lookahead={prefetched}", index + 1);
+    let save_path_str = staged_path.to_string_lossy().to_string();
 
     let (track_completed, track_error) = download_track(
         state,
@@ -530,7 +748,10 @@ async fn process_single_track(
     )
     .await;
 
-    if track_completed {
+    if track_completed && publish_track(&staged_path, &save_path).unwrap_or_else(|error| {
+        log::error!("Could not publish playlist track: {error}");
+        false
+    }) {
         (true, index + 1, completed + 1, failed)
     } else {
         if let Some(err) = track_error {
@@ -767,6 +988,7 @@ pub fn pause_playlist_job(playlist_id: &str) {
     let mut running = RUNNING_PLAYLISTS.lock().unwrap();
     if let Some(rp) = running.get_mut(playlist_id) {
         rp.intent = "paused".to_string();
+        rp.cancel_flag.store(true, Ordering::SeqCst);
     }
 }
 

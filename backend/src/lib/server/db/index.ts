@@ -28,12 +28,23 @@ export async function migrateSchema() {
 			referer TEXT,
 			file_name TEXT NOT NULL,
 			save_path TEXT NOT NULL,
+			queued_at INTEGER,
 			status TEXT NOT NULL DEFAULT 'queued',
 			total_bytes INTEGER,
 			downloaded_bytes INTEGER DEFAULT 0
 		)`,
 		'ALTER TABLE downloads ADD COLUMN direct_url TEXT',
 		'ALTER TABLE downloads ADD COLUMN referer TEXT',
+		'ALTER TABLE downloads ADD COLUMN queued_at INTEGER',
+		'CREATE INDEX IF NOT EXISTS downloads_save_path_idx ON downloads(save_path)',
+		`CREATE TABLE IF NOT EXISTS chunks (
+			id TEXT PRIMARY KEY,
+			download_id TEXT NOT NULL REFERENCES downloads(id),
+			chunk_index INTEGER NOT NULL,
+			start_byte INTEGER NOT NULL,
+			end_byte INTEGER NOT NULL,
+			status TEXT NOT NULL DEFAULT 'pending'
+		)`,
 		'ALTER TABLE playlist_jobs ADD COLUMN failed_indices TEXT',
 		`CREATE TABLE IF NOT EXISTS playlist_jobs (
 			id TEXT PRIMARY KEY,

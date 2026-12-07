@@ -1,11 +1,12 @@
 import { WebSocketServer, WebSocket } from 'ws';
 import type { Server } from 'http';
 import { db, dbInit } from './db';
-import { downloads, devices, playlistJobs } from './db/schema';
+import { chunks, downloads, devices, playlistJobs } from './db/schema';
 import { getMacAddress } from './identity';
-import { eq, sql, inArray } from 'drizzle-orm';
+import { and, eq, sql, inArray } from 'drizzle-orm';
 import crypto from 'crypto';
 import path from 'path';
+import { pathToFileURL } from 'node:url';
 import os from 'os';
 import { statfs, unlink, writeFile, mkdir } from 'fs/promises';
 import { existsSync, statSync } from 'fs';
@@ -22,7 +23,7 @@ console.log = (...args) => logWithTime(origLog, ...args);
 console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
-import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache } from './extractor';
+import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, resolveMediafireDownload, isMediafireCdnForPage } from './extractor';
 import { detectMediaSource } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
@@ -35,8 +36,10 @@ import {
 	pausePlaylistJob,
 	cancelPlaylistJob,
 	resumePlaylistJob,
-	listPlaylistJobsForDevice,
+	listPlaylistJobs,
 	getPlaylistJob,
+	getPlaylistTrackDetails,
+	getPlaylistTrackFile,
 	isActivePlaylistJob,
 	type PlaylistRuntime
 } from './playlistRunner';
@@ -44,9 +47,9 @@ import { config } from './config';
 import { buildEngineCliArgs, coreEngineBinaryPath } from './engineCli';
 import { resolveGithubDownloadUrl } from './github';
 import { isSafeDownloadUrl, sanitizeFileName, safeJoin, categoryForExt, completedFileStillExists, sanitizeDownloadMediaUrl } from './util';
-import { isOrphanPlaylistDownloadRow, runDatabaseCleanup } from './dbCleanup';
 import {
 	reuseOrUniqueSavePath,
+	pathIsOccupied,
 	removeResumeSidecars,
 	sweepLegacySidecars,
 	hasResumeState,
@@ -75,6 +78,7 @@ function playlistJobToSnapshot(row: typeof import('./db/schema').playlistJobs.$i
 		downloaded: row.downloadedBytes ?? 0,
 		total: row.totalBytes ?? 0,
 		isPlaylist: true,
+		queuedAt: row.createdAt.getTime(),
 		playlistCurrent: row.currentIndex,
 		playlistTotal: row.totalTracks,
 		saveDir: row.saveDir
@@ -150,11 +154,14 @@ interface JobSpec {
 	referer?: string;
 	/** Internal: set once we have already re-extracted after a stale-CDN failure. */
 	cdnRetried?: boolean;
+	failedMediafireUrl?: string;
+	queuedAt?: number;
+	mediafireBrowserLink?: boolean;
 }
 
 /** Engine failure text that means "the direct URL we were given is dead" (expired token / ranges pulled). */
 function looksLikeStaleCdnFailure(log: string): boolean {
-	return /ignored Range|CDN token expired|ranges disabled|expired or ranges|\b403\b|forbidden/i.test(
+	return /ignored Range|mismatched Content-Range|CDN token expired|ranges disabled|expired or ranges|(?:HTTP|status|response:)\s+(?:403|410)\b|forbidden|MediaFire CDN rejected/i.test(
 		log || ''
 	);
 }
@@ -199,26 +206,30 @@ function isAllowedOrigin(origin?: string): boolean {
 
 // ── Filesystem / disk helpers ────────────────────────────────────────────────
 
-/**
- * Avoid silently overwriting an unrelated existing file: reuse incomplete
- * downloads with resume state, else append " (1)", " (2)", … like classic IDMs.
- */
-async function uniqueSavePath(savePath: string): Promise<string> {
-	const reused = reuseOrUniqueSavePath(savePath);
-	if (hasResumeState(reused)) return reused;
+const reservedSavePaths = new Set<string>();
 
+/** Reserve an unclaimed path, preserving a usable resume path when requested. */
+async function reserveSavePath(savePath: string, reusePartial: boolean): Promise<string> {
+	const reused = reusePartial ? reuseOrUniqueSavePath(savePath) : savePath;
 	const dir = path.dirname(savePath);
 	const ext = path.extname(savePath);
 	const stem = path.basename(savePath, ext);
-	let candidate = reused;
-	for (let i = 0; ; i++) {
-		if (i > 0) candidate = path.join(dir, `${stem} (${i})${ext}`);
+	for (let i = -1; ; i++) {
+		const candidate = i === -1 ? reused : i === 0 ? savePath : path.join(dir, `${stem} (${i})${ext}`);
+		if (i >= 0 && candidate === reused) continue;
 		migrateLegacySidecars(candidate);
-		const dbTaken =
-			(await db.select().from(downloads).where(eq(downloads.savePath, candidate))).length > 0;
-		if (hasResumeState(candidate)) return candidate;
-		if (!existsSync(candidate) && !dbTaken) return candidate;
-		if (i >= 99) return candidate;
+		if (pathIsOccupied(candidate) && !(i === -1 && reusePartial && hasResumeState(candidate))) continue;
+		if (reservedSavePaths.has(candidate)) continue;
+		reservedSavePaths.add(candidate);
+		try {
+			const [dbTaken] = await db.select({ id: downloads.id })
+				.from(downloads).where(eq(downloads.savePath, candidate)).limit(1);
+			if (!dbTaken) return candidate;
+		} catch (error) {
+			reservedSavePaths.delete(candidate);
+			throw error;
+		}
+		reservedSavePaths.delete(candidate);
 	}
 }
 
@@ -344,13 +355,14 @@ function xdgOpen(target: string): boolean {
 /** Reveal a file in the file manager, highlighting it when the DBus API exists. */
 function revealInFileManager(filePath: string): boolean {
 	try {
+		const uri = pathToFileURL(filePath).href.replaceAll(',', '%2C');
 		const child = spawn(
 			'dbus-send',
 			[
 				'--session', '--print-reply', '--dest=org.freedesktop.FileManager1',
 				'--type=method_call', '/org/freedesktop/FileManager1',
 				'org.freedesktop.FileManager1.ShowItems',
-				`array:string:file://${filePath}`, 'string:'
+				`array:string:${uri}`, 'string:'
 			],
 			{ stdio: 'ignore' }
 		);
@@ -367,13 +379,13 @@ function revealInFileManager(filePath: string): boolean {
 
 // ── Scheduler: cap concurrent engine processes ───────────────────────────────
 let activeDownloads = 0;
-const pendingJobs: Array<() => Promise<void>> = [];
+const pendingJobs: JobSpec[] = [];
 
 function pumpScheduler() {
 	while (activeDownloads < runtime.maxConcurrentDownloads && pendingJobs.length > 0) {
 		const job = pendingJobs.shift()!;
 		activeDownloads++;
-		job()
+		runDownloadJob(job)
 			.catch((e) => console.error('❌ Scheduled download job failed:', e))
 			.finally(() => {
 				activeDownloads--;
@@ -382,7 +394,8 @@ function pumpScheduler() {
 	}
 }
 
-function scheduleDownload(job: () => Promise<void>) {
+function scheduleDownload(job: JobSpec) {
+	if (pendingJobs.some((pending) => pending.id === job.id)) return;
 	pendingJobs.push(job);
 	pumpScheduler();
 }
@@ -473,12 +486,25 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			(!directUrl || igCdn || isInstagramSilentDashUrl(directUrl));
 
 		let finalUrl = directUrl || spec.pageUrl;
+		const isMediafire = pageSource === 'mediafire' || detectMediaSource(finalUrl) === 'mediafire';
 
-		if (finalUrl.includes('mediafire.com')) {
-			const fresh = await extractMediaUrl(finalUrl);
+		if (isMediafire) {
+			const page = pageSource === 'mediafire' ? spec.pageUrl : finalUrl;
+			const justQueued = !!spec.queuedAt && Date.now() - spec.queuedAt < 30_000;
+			// An existing checkpoint makes the engine's range probe the first
+			// validation of the saved CDN URL. Refresh only if the probe rejects it.
+			const resumeFromDisk = hasResumeState(savePath);
+			const useStored = !spec.cdnRetried && directUrl && isMediafireCdnForPage(page, directUrl)
+				&& (resumeFromDisk || (spec.mediafireBrowserLink && justQueued));
+			if (useStored && resumeFromDisk) {
+				console.info(`[Veloce] MediaFire resume ${id}: checking the stored CDN link with the engine range probe.`);
+			}
+			const fresh = useStored
+				? directUrl
+				: await resolveMediafireDownload(page, directUrl, spec.failedMediafireUrl);
 			if (!fresh) {
-				console.error(`❌ Mediafire link expired or unavailable: ${finalUrl}`);
-				await markError(id, 'MediaFire download link expired. Refresh the file page in your browser and try again.');
+				console.error(`[Veloce] MediaFire did not provide a usable CDN link for ${id}`);
+				await markError(id, 'MediaFire did not provide a usable download link. Try again from its file page when the Download button is available.');
 				return;
 			}
 			finalUrl = fresh;
@@ -519,7 +545,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 
 				if (intent === 'cancelled' || (!result.ok && result.error === 'cancelled')) {
 					await cleanupFiles(savePath);
-					await db.delete(downloads).where(eq(downloads.id, id));
+					await deleteDownloadRow(id);
 					broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
 					return;
 				}
@@ -573,7 +599,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 
 				if (intent === 'cancelled' || (!result.ok && result.error === 'cancelled')) {
 					await cleanupFiles(savePath);
-					await db.delete(downloads).where(eq(downloads.id, id));
+					await deleteDownloadRow(id);
 					broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
 					return;
 				}
@@ -620,10 +646,16 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 						betterName = decodeURIComponent(betterName.replace(/\+/g, ' '));
 						const baseDir = path.dirname(path.dirname(savePath));
 						const newPath = safeJoin(baseDir, spec.category, betterName);
-						if (newPath) {
-							fileName = sanitizeFileName(betterName);
-							savePath = newPath;
-							await db.update(downloads).set({ fileName, savePath }).where(eq(downloads.id, id));
+						if (newPath && newPath !== savePath) {
+							const reservedPath = await reserveSavePath(newPath, false);
+							try {
+								const resolvedName = path.basename(reservedPath);
+								await db.update(downloads).set({ fileName: resolvedName, savePath: reservedPath }).where(eq(downloads.id, id));
+								fileName = resolvedName;
+								savePath = reservedPath;
+							} finally {
+								reservedSavePaths.delete(reservedPath);
+							}
 						}
 					}
 				} catch {
@@ -663,6 +695,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			await markError(id, finalSafety.reason);
 			return;
 		}
+		if (isMediafire) await db.update(downloads).set({ directUrl: finalUrl }).where(eq(downloads.id, id));
 		const bin = coreEngineBinaryPath();
 		const engineArgs = buildEngineCliArgs({
 			id,
@@ -734,7 +767,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			if (settled) return;
 			settled = true;
 			await cleanupFiles(savePath);
-			await db.delete(downloads).where(eq(downloads.id, id));
+			await deleteDownloadRow(id);
 			broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
 			resolveProc();
 		};
@@ -757,6 +790,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				try {
 					const progress = JSON.parse(line);
 					if (progress.type === 'progress') {
+					if (settled || running.get(id)?.intent !== 'normal') continue;
 						const now = Date.now();
 						if (now - lastDbWrite > 5000) {
 							lastDbWrite = now;
@@ -764,6 +798,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 								.set({ downloadedBytes: progress.downloaded, totalBytes: progress.total })
 								.where(eq(downloads.id, id));
 						}
+					if (settled || running.get(id)?.intent !== 'normal') continue;
 						broadcast({
 							type: 'PROGRESS',
 							downloadId: id,
@@ -779,7 +814,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					} else if (progress.type === 'fatal') {
 						lastEngineError = progress.error || 'Engine fatal error';
 						console.error(`\n[Veloce] Engine fatal: ${lastEngineError}`);
-						await settle('error', lastEngineError);
+						// The close handler owns terminal status and can still retry a stale CDN URL.
 					}
 				} catch { /* non-JSON engine line */ }
 			}
@@ -810,7 +845,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				// before surfacing the failure to the user.
 				if (
 					code !== 0 &&
-					spec.directUrl &&
+					(spec.directUrl || isMediafire) &&
 					!spec.cdnRetried &&
 					looksLikeStaleCdnFailure(`${stderrTail}\n${errMsg ?? ''}`)
 				) {
@@ -823,6 +858,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 							...spec,
 							directUrl: undefined,
 							cdnRetried: true,
+							failedMediafireUrl: isMediafire ? finalUrl : undefined,
 							allowRename: false
 						});
 					} finally {
@@ -866,6 +902,8 @@ interface QueueOpts {
 	fileName: string;
 	baseDir: string;
 	threads: number;
+	queuedAt: number;
+	mediafireBrowserLink?: boolean;
 	directUrl?: string;
 	ext?: string;
 	referer?: string;
@@ -881,6 +919,7 @@ async function saveBlobDownload(opts: {
 	fileName: string;
 	mime?: string;
 	baseDir: string;
+	queuedAt: number;
 	/** Page URL or synthetic id for history/dedup. */
 	sourceUrl: string;
 }): Promise<{ ok: true; downloadId: string } | { ok: false; error: string }> {
@@ -911,26 +950,33 @@ async function saveBlobDownload(opts: {
 		return { ok: false, error: 'Insufficient disk space.' };
 	}
 
-	const savePath = await uniqueSavePath(desiredPath);
+	const savePath = await reserveSavePath(desiredPath, false);
 	const finalName = path.basename(savePath);
 	const downloadId = crypto.randomUUID();
-	const sourceUrl = opts.sourceUrl || `blob:local/${downloadId}`;
+	// Older extensions may still send the full inline URL. Save the file, but
+	// keep the encoded payload out of its history record.
+	const sourceUrl = /^data:/i.test(opts.sourceUrl) ? 'data:' : (opts.sourceUrl || `blob:local/${downloadId}`);
 
-	await db.insert(downloads).values({
-		id: downloadId,
-		deviceId: opts.macAddress,
-		url: sourceUrl,
-		fileName: finalName,
-		savePath,
-		status: 'downloading',
-		totalBytes: buf.length,
-		downloadedBytes: 0
-	});
-	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, status: 'downloading' });
+	try {
+		await db.insert(downloads).values({
+			id: downloadId,
+			deviceId: opts.macAddress,
+			url: sourceUrl,
+			fileName: finalName,
+			savePath,
+			queuedAt: opts.queuedAt,
+			status: 'downloading',
+			totalBytes: buf.length,
+			downloadedBytes: 0
+		});
+	} finally {
+		reservedSavePaths.delete(savePath);
+	}
+	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, status: 'downloading', queuedAt: opts.queuedAt });
 
 	try {
 		await mkdir(path.dirname(savePath), { recursive: true });
-		await writeFile(savePath, buf);
+		await writeFile(savePath, buf, { flag: 'wx' });
 		await db.update(downloads)
 			.set({ status: 'completed', downloadedBytes: buf.length, totalBytes: buf.length })
 			.where(eq(downloads.id, downloadId));
@@ -946,7 +992,7 @@ async function saveBlobDownload(opts: {
 		return { ok: true, downloadId };
 	} catch (e) {
 		console.error('SAVE_BLOB failed:', e);
-		await cleanupFiles(savePath);
+		if ((e as NodeJS.ErrnoException)?.code !== 'EEXIST') await cleanupFiles(savePath);
 		await db.delete(downloads).where(eq(downloads.id, downloadId));
 		broadcast({ type: 'DOWNLOAD_REMOVED', downloadId });
 		return { ok: false, error: 'Could not write blob to disk.' };
@@ -1021,42 +1067,49 @@ async function queueDownload(opts: QueueOpts): Promise<{ ok: true; downloadId: s
 		if (['paused', 'error', 'failed', 'cancelled'].includes(duplicate.status)) {
 			await setStatus(duplicate.id, 'queued');
 			migrateLegacySidecars(duplicate.savePath);
-			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: 'queued' });
-			scheduleDownload(() => runDownloadJob(specFromRow(duplicate!)));
+			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: 'queued', queuedAt: duplicate.queuedAt ?? 0 });
+			scheduleDownload(specFromRow(duplicate));
 			return { ok: true, downloadId: duplicate.id };
 		}
-		broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: duplicate.status });
+		broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: duplicate.status, queuedAt: duplicate.queuedAt ?? 0 });
 		return { ok: true, downloadId: duplicate.id };
 	}
 
-	const savePath = await uniqueSavePath(desiredPath);
+	const savePath = await reserveSavePath(desiredPath, true);
 	const finalName = path.basename(savePath);
 	const downloadId = crypto.randomUUID();
 	const storedReferer = opts.referer ||
 		refererForDownload(opts.rawUrl, directUrl || opts.rawUrl);
-	await db.insert(downloads).values({
-		id: downloadId,
-		deviceId: opts.macAddress,
-		url: opts.rawUrl,
-		directUrl: directUrl ?? null,
-		referer: storedReferer ?? null,
-		fileName: finalName,
-		savePath,
-		status: 'queued'
-	});
-	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, status: 'queued' });
+	try {
+		await db.insert(downloads).values({
+			id: downloadId,
+			deviceId: opts.macAddress,
+			url: opts.rawUrl,
+			directUrl: directUrl ?? null,
+			referer: storedReferer ?? null,
+			fileName: finalName,
+			savePath,
+			queuedAt: opts.queuedAt,
+			status: 'queued'
+		});
+	} finally {
+		reservedSavePaths.delete(savePath);
+	}
+	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, status: 'queued', queuedAt: opts.queuedAt });
 
-	scheduleDownload(() => runDownloadJob({
+	scheduleDownload({
 		id: downloadId,
 		pageUrl: opts.rawUrl,
 		fileName: finalName,
 		savePath,
 		category,
 		threads: opts.threads,
+		queuedAt: opts.queuedAt,
+		mediafireBrowserLink: opts.mediafireBrowserLink,
 		allowRename: !directUrl && !isDirectFileUrl(rawUrl),
 		directUrl,
 		referer: storedReferer
-	}));
+	});
 	return { ok: true, downloadId };
 }
 
@@ -1090,7 +1143,7 @@ async function reconcileInterrupted() {
 				continue;
 			}
 			await setStatus(row.id, 'queued');
-			scheduleDownload(() => runDownloadJob(specFromRow(row)));
+			scheduleDownload(specFromRow(row));
 		}
 	} catch (e) {
 		console.error('Failed to reconcile interrupted downloads:', e);
@@ -1098,9 +1151,66 @@ async function reconcileInterrupted() {
 }
 
 let reconciled = false;
-let dbCleaned = false;
 
 const WSS_SINGLETON_KEY = '__veloce_wss_attached';
+
+function requestTime(value: unknown): number {
+	const now = Date.now();
+	return typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+		? Math.min(value, now)
+		: now;
+}
+
+async function sendDownloadSnapshot(ws: WebSocket) {
+	// History belongs to the local coordinator. A network interface change
+	// may change the device ID used for settings, but the saved files stay here.
+	const [rows, playlists] = await Promise.all([
+		db.select({
+			id: downloads.id, fileName: downloads.fileName, savePath: downloads.savePath,
+			status: downloads.status, downloadedBytes: downloads.downloadedBytes,
+			totalBytes: downloads.totalBytes, queuedAt: downloads.queuedAt
+		}).from(downloads)
+			.orderBy(sql`coalesce(${downloads.queuedAt}, 0) desc, rowid desc`),
+		listPlaylistJobs()
+	]);
+	const completedPaths = new Set<string>();
+	const visible = rows.filter((row) => {
+		if (row.status === 'cancelled') return false;
+		if (row.status !== 'completed' || !row.savePath) return true;
+		if (completedPaths.has(row.savePath)) return false;
+		completedPaths.add(row.savePath);
+		return true;
+	});
+	const snapshot = [
+		...playlists.map(playlistJobToSnapshot),
+		...visible.map((d) => ({
+			downloadId: d.id,
+			fileName: d.fileName,
+			status: d.status,
+			downloaded: d.downloadedBytes ?? 0,
+			total: d.totalBytes ?? 0,
+			queuedAt: d.queuedAt ?? 0
+		}))
+	];
+	if (ws.readyState === WebSocket.OPEN) {
+		ws.send(JSON.stringify({ type: 'DOWNLOAD_SNAPSHOT', downloads: snapshot }));
+	}
+	return playlists;
+}
+
+async function deleteDownloadRow(id: string) {
+	await deleteDownloadRows([id]);
+}
+
+async function deleteDownloadRows(ids: string[]) {
+	await db.batch([
+		db.delete(chunks).where(inArray(chunks.downloadId, ids)),
+		db.delete(downloads).where(inArray(downloads.id, ids))
+	]);
+}
+
+export const coordinatorPort = config.port;
+export const coordinatorHost = config.host;
 
 export function setupWebSocketServer(server: Server) {
 	// Vite HMR re-runs this module — never attach a second WebSocketServer to the same HTTP server.
@@ -1124,77 +1234,79 @@ export function setupWebSocketServer(server: Server) {
 		reconciled = true;
 		dbInit.then(() => reconcileInterrupted());
 	}
-	if (!dbCleaned) {
-		dbCleaned = true;
-		dbInit.then(() => runDatabaseCleanup());
-	}
-
 	wss.on('connection', async (ws, req) => {
 		clients.add(ws);
 		const origin = req.headers.origin || 'native';
 		console.log(`[Veloce] client connected from ${origin} (${clients.size} total)`);
 		const macAddress = getMacAddress();
 
-		try {
-			await dbInit;
-			const deviceResult = await db.select().from(devices).where(eq(devices.id, macAddress));
-			if (deviceResult.length === 0) {
-				await db.insert(devices).values({ id: macAddress, createdAt: new Date(), lastActive: new Date(), settings: {} });
-			} else {
-				await db.update(devices).set({ lastActive: new Date() }).where(eq(devices.id, macAddress));
-			}
-			await loadSettings(macAddress);
-			if (ws.readyState === 1) {
-				ws.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: runtime.baseDirectory } }));
-				ws.send(JSON.stringify({ type: 'SETTINGS', settings: { ...runtime } }));
-			}
-		} catch (err) {
-			console.error('Failed to initialize device identity:', err);
-		}
-
-		// Rehydrate the popup with a snapshot of recent/active downloads.
-		try {
-			const recent = await db.select().from(downloads)
-				.where(eq(downloads.deviceId, macAddress))
-				.orderBy(sql`rowid desc`)
-				.limit(50);
-			const playlists = await listPlaylistJobsForDevice(macAddress);
-			const snapshot = [
-				...playlists.map(playlistJobToSnapshot),
-				...recent
-					.filter((d) => !isOrphanPlaylistDownloadRow(d))
-					.slice(0, 20)
-					.map((d) => ({
-						downloadId: d.id,
-						fileName: d.fileName,
-						status: d.status,
-						downloaded: d.downloadedBytes ?? 0,
-						total: d.totalBytes ?? 0
-					}))
-			];
-			if (ws.readyState === 1 && snapshot.length > 0) {
-				ws.send(JSON.stringify({ type: 'DOWNLOAD_SNAPSHOT', downloads: snapshot }));
-			}
-			for (const pl of playlists) {
-				if (['queued', 'downloading'].includes(pl.status) && !isActivePlaylistJob(pl.id)) {
-					if (pl.status === 'downloading') {
-						await db.update(playlistJobs).set({ status: 'queued' }).where(eq(playlistJobs.id, pl.id));
-					}
-					schedulePlaylistJob(pl.id, playlistRuntimeFromSettings(), broadcast);
+		const initialized = (async () => {
+			try {
+				await dbInit;
+				const deviceResult = await db.select().from(devices).where(eq(devices.id, macAddress));
+				if (deviceResult.length === 0) {
+					await db.insert(devices).values({ id: macAddress, createdAt: new Date(), lastActive: new Date(), settings: {} });
+				} else {
+					await db.update(devices).set({ lastActive: new Date() }).where(eq(devices.id, macAddress));
 				}
+				await loadSettings(macAddress);
+				if (ws.readyState === 1) {
+					ws.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: runtime.baseDirectory } }));
+					ws.send(JSON.stringify({ type: 'SETTINGS', settings: { ...runtime } }));
+				}
+			} catch (err) {
+				console.error('Failed to initialize device identity:', err);
 			}
-		} catch (err) {
-			console.error('Failed to send download snapshot:', err);
-		}
+
+			// Rehydrate the popup with a snapshot of recent/active downloads.
+			try {
+				const playlists = await sendDownloadSnapshot(ws);
+				for (const pl of playlists) {
+					if (['queued', 'downloading'].includes(pl.status) && !isActivePlaylistJob(pl.id)) {
+						if (pl.status === 'downloading') {
+							await db.update(playlistJobs).set({ status: 'queued' }).where(eq(playlistJobs.id, pl.id));
+						}
+						schedulePlaylistJob(pl.id, playlistRuntimeFromSettings(), broadcast);
+					}
+				}
+			} catch (err) {
+				console.error('Failed to send download snapshot:', err);
+			}
+		})();
 
 		ws.on('message', async (message) => {
 			try {
+				await initialized;
 				const data = JSON.parse(message.toString());
 
 				if (data.type === 'PING') {
 					if (ws.readyState === 1) {
 						ws.send(JSON.stringify({ type: 'PONG' }));
 					}
+					return;
+				}
+
+				if (data.type === 'GET_DOWNLOAD_SNAPSHOT') {
+					await sendDownloadSnapshot(ws);
+					return;
+				}
+
+				if (data.type === 'GET_PLAYLIST_TRACKS') {
+					const row = await getPlaylistJob(data.downloadId);
+					if (ws.readyState === WebSocket.OPEN) {
+						ws.send(JSON.stringify({
+							type: 'PLAYLIST_TRACKS', requestId: data.requestId,
+							tracks: row ? getPlaylistTrackDetails(row) : null
+						}));
+					}
+					return;
+				}
+
+				if (data.type === 'OPEN_PLAYLIST_TRACK') {
+					const row = await getPlaylistJob(data.downloadId);
+					const track = row && Number.isSafeInteger(data.index) ? getPlaylistTrackFile(row, data.index) : null;
+					if (track) xdgOpen(track);
+					else ws.send(JSON.stringify({ type: 'FILE_ACTION_ERROR', error: 'The playable track file is no longer available.' }));
 					return;
 				}
 
@@ -1210,7 +1322,8 @@ export function setupWebSocketServer(server: Server) {
 						fileName: payload.fileName ?? 'download',
 						mime: payload.mime,
 						baseDir,
-						sourceUrl: payload.sourceUrl ?? payload.pageUrl ?? 'blob:browser'
+						sourceUrl: payload.sourceUrl ?? payload.pageUrl ?? 'blob:browser',
+						queuedAt: requestTime(payload.queuedAt)
 					});
 					if (!result.ok) {
 						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
@@ -1219,6 +1332,7 @@ export function setupWebSocketServer(server: Server) {
 				}
 
 				if (data.type === 'NEW_DOWNLOAD') {
+					const queuedAt = requestTime(data.payload?.queuedAt);
 					console.log(`[Veloce] NEW_DOWNLOAD: ${data.payload?.fileName || 'file'} | ${data.payload?.directUrl || data.payload?.url || ''}`);
 					// Validate the URL up front (scheme + SSRF guard).
 					const safety = isSafeDownloadUrl(data.payload.url ?? '');
@@ -1280,7 +1394,8 @@ export function setupWebSocketServer(server: Server) {
 							count: result.total,
 							total: result.total,
 							folder: result.saveDir,
-							title: result.title
+							title: result.title,
+							queuedAt
 						}));
 						return;
 					}
@@ -1291,6 +1406,8 @@ export function setupWebSocketServer(server: Server) {
 						fileName: data.payload.fileName || 'download_file',
 						baseDir,
 						threads,
+						queuedAt,
+						mediafireBrowserLink: data.payload.mediafireBrowserLink === true,
 						directUrl: data.payload.directUrl,
 						ext: data.payload.ext,
 						referer: data.payload.referer || data.payload.pageUrl
@@ -1352,6 +1469,13 @@ export function setupWebSocketServer(server: Server) {
 					if (r) {
 						r.intent = 'paused';
 						r.proc.kill('SIGTERM');
+					} else {
+						const pending = pendingJobs.findIndex((job) => job.id === data.downloadId);
+						if (pending >= 0) {
+							pendingJobs.splice(pending, 1);
+							await setStatus(data.downloadId, 'paused');
+							broadcast({ type: 'DOWNLOAD_PAUSED', downloadId: data.downloadId });
+						}
 					}
 				} else if (data.type === 'RESUME_DOWNLOAD') {
 					const pl = await getPlaylistJob(data.downloadId);
@@ -1360,10 +1484,13 @@ export function setupWebSocketServer(server: Server) {
 						return;
 					}
 					const row = (await db.select().from(downloads).where(eq(downloads.id, data.downloadId)))[0];
-					if (row && ['paused', 'error', 'queued'].includes(row.status) && !running.has(row.id)) {
-						await setStatus(row.id, 'queued');
-						broadcast({ type: 'DOWNLOAD_ACK', downloadId: row.id, fileName: row.fileName, status: 'queued' });
-						scheduleDownload(() => runDownloadJob(specFromRow(row)));
+					if (row && ['paused', 'error', 'failed'].includes(row.status) && !running.has(row.id)) {
+						const [accepted] = await db.update(downloads).set({ status: 'queued' })
+							.where(and(eq(downloads.id, row.id), eq(downloads.status, row.status)))
+							.returning({ id: downloads.id });
+						if (!accepted) return;
+						broadcast({ type: 'DOWNLOAD_ACK', downloadId: row.id, fileName: row.fileName, status: 'queued', queuedAt: row.queuedAt ?? 0 });
+						scheduleDownload(specFromRow(row));
 					}
 				} else if (data.type === 'CANCEL_DOWNLOAD') {
 					const pl = await getPlaylistJob(data.downloadId);
@@ -1376,10 +1503,12 @@ export function setupWebSocketServer(server: Server) {
 						r.intent = 'cancelled';
 						r.proc.kill('SIGTERM'); // close handler does cleanup + row delete
 					} else {
+						const pending = pendingJobs.findIndex((job) => job.id === data.downloadId);
+						if (pending >= 0) pendingJobs.splice(pending, 1);
 						const row = (await db.select().from(downloads).where(eq(downloads.id, data.downloadId)))[0];
 						if (row) {
 							await cleanupFiles(row.savePath);
-							await db.delete(downloads).where(eq(downloads.id, row.id));
+							await deleteDownloadRow(row.id);
 						}
 						broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: data.downloadId });
 					}
@@ -1392,8 +1521,17 @@ export function setupWebSocketServer(server: Server) {
 					}
 					// Remove from history only (keeps any completed file on disk).
 					if (!running.has(data.downloadId)) {
-						await db.delete(downloads).where(eq(downloads.id, data.downloadId));
-						broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: data.downloadId });
+						const [row] = await db.select({ status: downloads.status, savePath: downloads.savePath })
+							.from(downloads).where(eq(downloads.id, data.downloadId));
+						if (row && ['queued', 'downloading', 'paused'].includes(row.status)) return;
+						const duplicates = row?.status === 'completed' && row.savePath
+							? await db.select({ id: downloads.id }).from(downloads).where(and(
+								eq(downloads.savePath, row.savePath), eq(downloads.status, 'completed')))
+							: [{ id: data.downloadId }];
+						const ids = duplicates.map(({ id }) => id);
+						if (ids.length === 0) return;
+						await deleteDownloadRows(ids);
+						for (const downloadId of ids) broadcast({ type: 'DOWNLOAD_REMOVED', downloadId });
 					}
 				} else if (data.type === 'REQUEST_DIRECTORY_PICKER') {
 					const result = pickDirectory();
@@ -1417,9 +1555,8 @@ export function setupWebSocketServer(server: Server) {
 						return;
 					}
 					const row = (await db.select().from(downloads).where(eq(downloads.id, data.downloadId)))[0];
-					if (!row) return;
-					if (!existsSync(row.savePath)) {
-						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: row.id, error: 'File no longer exists on disk.' }));
+					if (!row || !existsSync(row.savePath)) {
+						ws.send(JSON.stringify({ type: 'FILE_ACTION_ERROR', error: 'File no longer exists at its saved location.' }));
 						return;
 					}
 					if (data.type === 'OPEN_FILE') xdgOpen(row.savePath);

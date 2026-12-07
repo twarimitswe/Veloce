@@ -110,7 +110,11 @@ pub fn category_for_ext(ext: &str) -> &'static str {
 
 /// Generate a unique save path by appending (1), (2), etc. if the path exists.
 pub fn unique_save_path(save_path: &Path) -> PathBuf {
-    if !path_is_occupied(save_path) {
+    unique_save_path_where(save_path, |_| false)
+}
+
+pub fn unique_save_path_where(save_path: &Path, is_claimed: impl Fn(&Path) -> bool) -> PathBuf {
+    if !path_is_occupied(save_path) && !is_claimed(save_path) {
         return save_path.to_path_buf();
     }
     let parent = save_path.parent().unwrap_or(Path::new("."));
@@ -119,13 +123,13 @@ pub fn unique_save_path(save_path: &Path) -> PathBuf {
         .extension()
         .map(|e| format!(".{}", e.to_string_lossy()))
         .unwrap_or_default();
-    for i in 1..100 {
+    for i in 1u64.. {
         let candidate = parent.join(format!("{} ({}){}", stem, i, ext));
-        if !path_is_occupied(&candidate) {
+        if !path_is_occupied(&candidate) && !is_claimed(&candidate) {
             return candidate;
         }
     }
-    save_path.to_path_buf()
+    unreachable!("u64 filename suffixes exceed the possible files on disk")
 }
 
 /// True if a media path, resume state, or done marker already claims this slot.
@@ -415,13 +419,18 @@ pub fn pick_directory() -> Option<String> {
 /// Resolve the path to the core_engine binary, checking relative to executable first,
 /// then Tauri resource dir, then release build dir, then PATH.
 pub fn find_core_engine(manifest_dir: &str) -> PathBuf {
+    let binary = format!("core_engine{}", std::env::consts::EXE_SUFFIX);
     // 1. Relative to the running executable
     if let Ok(exe) = std::env::current_exe() {
-        let sibling = exe.parent().unwrap().join("binaries").join("core_engine");
-        if sibling.exists() { return sibling; }
+        if let Some(directory) = exe.parent() {
+            let sidecar = directory.join(&binary);
+            if sidecar.is_file() { return sidecar; }
+            let sibling = directory.join("binaries").join(&binary);
+            if sibling.is_file() { return sibling; }
+        }
     }
     // 2. Bundled with Tauri sidecar (dev path during cargo build)
-    let bundled = PathBuf::from(manifest_dir).join("binaries").join("core_engine");
+    let bundled = PathBuf::from(manifest_dir).join("binaries").join(&binary);
     if bundled.exists() { return bundled; }
     // 3. Project release build
     let project = PathBuf::from(manifest_dir)
@@ -430,33 +439,32 @@ pub fn find_core_engine(manifest_dir: &str) -> PathBuf {
         .join("core_engine")
         .join("target")
         .join("release")
-        .join("core_engine");
+        .join(&binary);
     if project.exists() { return project; }
     // 4. PATH
-    PathBuf::from("core_engine")
+    PathBuf::from(binary)
 }
 
 /// Resolve the path to the yt-dlp binary, checking relative to executable first,
 /// then bundled paths, then PATH.
 pub fn find_ytdlp(manifest_dir: &str) -> PathBuf {
+    let binary = format!("yt-dlp{}", std::env::consts::EXE_SUFFIX);
     let manifest = PathBuf::from(manifest_dir);
     let desktop_root = manifest.parent().unwrap(); // desktop/
     let project_root = desktop_root.parent().unwrap(); // repo root
 
     let candidates = [
         // 1. Relative to the running executable (packaged sidecar)
-        std::env::current_exe()
-            .ok()
-            .and_then(|exe| {
-                let p = exe.parent()?.join("bin").join("yt-dlp");
-                p.exists().then_some(p)
-            }),
-        // 2. desktop/bin/yt-dlp (Tauri bundle dev path)
-        Some(desktop_root.join("bin").join("yt-dlp")),
-        // 3. backend/bin/yt-dlp (shared with Node coordinator during dev)
-        Some(project_root.join("backend").join("bin").join("yt-dlp")),
-        // 4. repo/bin/yt-dlp (legacy layout)
-        Some(project_root.join("bin").join("yt-dlp")),
+        std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join(&binary))),
+        std::env::current_exe().ok().and_then(|exe| Some(exe.parent()?.join("bin").join(&binary))),
+        // 2. Local install shared with the Node coordinator
+        Some(project_root.join("backend").join("bin").join("yt-dlp.local")),
+        // 3. desktop/bin/yt-dlp (Tauri bundle dev path)
+        Some(desktop_root.join("bin").join(&binary)),
+        // 4. backend/bin/yt-dlp (shared with Node coordinator during dev)
+        Some(project_root.join("backend").join("bin").join(&binary)),
+        // 5. repo/bin/yt-dlp (legacy layout)
+        Some(project_root.join("bin").join(&binary)),
     ];
 
     for path in candidates.into_iter().flatten() {
@@ -465,7 +473,7 @@ pub fn find_ytdlp(manifest_dir: &str) -> PathBuf {
         }
     }
 
-    PathBuf::from("yt-dlp")
+    PathBuf::from(binary)
 }
 
 /// Returns the resolved yt-dlp path if the binary exists on disk.
@@ -619,7 +627,7 @@ pub fn reveal_in_folder(file_path: &str) -> Result<(), String> {
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let uri = file_url(path);
+        let uri = file_url(path).replace(',', "%2C");
         let dbus = Command::new("dbus-send")
             .args([
                 "--session",

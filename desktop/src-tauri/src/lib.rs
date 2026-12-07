@@ -39,6 +39,8 @@ async fn start_download(
     download::enqueue_download_job(
         state.inner().clone(),
         StartDownloadRequest {
+            queued_at: None,
+            mediafire_browser_link: false,
             url,
             direct_url,
             file_name,
@@ -396,7 +398,6 @@ pub fn run() {
     });
 
     tauri::Builder::default()
-        .plugin(tauri_plugin_shell::init())
         .manage(app_state)
         .manage(ws_clients)
         .invoke_handler(tauri::generate_handler![

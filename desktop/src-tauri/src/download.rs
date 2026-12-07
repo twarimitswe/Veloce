@@ -15,9 +15,13 @@ use crate::state::{AppState, DownloadStatus};
 use crate::util;
 use crate::ytdlp;
 
-static FORMAT_INFLIGHT: Lazy<
-    TokioMutex<HashMap<String, broadcast::Sender<Result<Vec<MediaFormat>, String>>>>,
-> = Lazy::new(|| TokioMutex::new(HashMap::new()));
+struct PendingFormatList {
+    force: bool,
+    response: broadcast::Sender<Result<Vec<MediaFormat>, String>>,
+}
+
+static FORMAT_INFLIGHT: Lazy<TokioMutex<HashMap<String, PendingFormatList>>> =
+    Lazy::new(|| TokioMutex::new(HashMap::new()));
 
 static FORMAT_FAIL_CACHE: Lazy<TokioMutex<HashMap<String, (String, u64)>>> =
     Lazy::new(|| TokioMutex::new(HashMap::new()));
@@ -107,28 +111,30 @@ pub async fn list_formats_for_url(
     }
 
     // Deduplicate concurrent LIST_FORMATS for the same URL (backend `inflight` map).
-    let waiter = {
-        let mut map = FORMAT_INFLIGHT.lock().await;
-        if let Some(tx) = map.get(&normalized) {
-            Some(tx.subscribe())
-        } else {
-            let (tx, _) = broadcast::channel(1);
-            map.insert(normalized.clone(), tx);
-            None
+    loop {
+        let waiter = {
+            let mut map = FORMAT_INFLIGHT.lock().await;
+            if let Some(pending) = map.get(&normalized) {
+                Some((pending.force, pending.response.subscribe()))
+            } else {
+                let (response, _) = broadcast::channel(1);
+                map.insert(normalized.clone(), PendingFormatList { force, response });
+                None
+            }
+        };
+        let Some((pending_force, mut rx)) = waiter else { break };
+        let result = rx.recv().await
+            .map_err(|_| "Format list request was cancelled".to_string())?;
+        if result.is_ok() || !force || pending_force {
+            return result;
         }
-    };
-
-    if let Some(mut rx) = waiter {
-        return rx
-            .recv()
-            .await
-            .unwrap_or_else(|_| Err("Format list request was cancelled".to_string()));
+        // A failed prefetch still owes the badge click its full retry.
     }
 
     let result = list_formats_uncached(state, url, &normalized, source, force).await;
 
-    if let Some(tx) = FORMAT_INFLIGHT.lock().await.remove(&normalized) {
-        let _ = tx.send(result.clone());
+    if let Some(pending) = FORMAT_INFLIGHT.lock().await.remove(&normalized) {
+        let _ = pending.response.send(result.clone());
     }
 
     result
@@ -223,10 +229,17 @@ async fn list_formats_uncached(
             }
         }
         _ => {
-            let normalized = normalized.to_string();
-            tokio::task::spawn_blocking(move || ytdlp::list_formats(&normalized, force))
+            let key = normalized.to_string();
+            match tokio::task::spawn_blocking(move || ytdlp::list_formats(&key, force))
                 .await
-                .map_err(|e| format!("yt-dlp task failed: {e}"))??
+                .map_err(|e| format!("yt-dlp task failed: {e}"))?
+            {
+                Ok(formats) => formats,
+                Err(reason) => {
+                    record_format_fail(normalized, &reason).await;
+                    return Err(reason);
+                }
+            }
         }
     };
 
@@ -253,7 +266,14 @@ async fn list_formats_uncached(
     Ok(formats)
 }
 
+pub fn request_time(value: Option<i64>) -> i64 {
+    let now = chrono::Utc::now().timestamp_millis();
+    value.filter(|time| *time > 0).map_or(now, |time| time.min(now))
+}
+
 pub struct StartDownloadRequest {
+    pub queued_at: Option<i64>,
+    pub mediafire_browser_link: bool,
     pub url: String,
     pub direct_url: Option<String>,
     pub file_name: String,
@@ -424,7 +444,7 @@ pub async fn enqueue_download_job(
             let final_dl = if tot > 0 { tot } else { dl };
             state
                 .ws_clients
-                .broadcast_ack(&done.id, &done.file_name, "completed");
+                .broadcast_ack(&done.id, &done.file_name, "completed", done.queued_at.unwrap_or(0));
             state.emit_download_added(
                 &done.id,
                 &done.url,
@@ -497,6 +517,7 @@ pub async fn enqueue_download_job(
     }
 
     // Reuse existing incomplete path for this URL instead of creating (1)/(2).
+    let save_path_guard = state.save_path_lock.lock().unwrap();
     let mut reused_row: Option<db::DownloadRow> = None;
     let save_path = if let Some(path) = req.save_path.as_ref() {
         let p = std::path::PathBuf::from(path);
@@ -516,14 +537,17 @@ pub async fn enqueue_download_job(
         p
     } else {
         let desired = save_dir.join(&safe_name);
-        util::reuse_or_unique_save_path(&desired)
+        let claimed = state.db.claimed_save_paths().map_err(|e| format!("DB error: {e}"))?;
+        let suggested = util::reuse_or_unique_save_path(&desired);
+        if claimed.contains(suggested.to_string_lossy().as_ref()) {
+            util::unique_save_path_where(&desired, |p| claimed.contains(p.to_string_lossy().as_ref()))
+        } else {
+            suggested
+        }
     };
     let save_path_str = save_path.to_string_lossy().to_string();
-    if safe_name.is_empty() {
-        safe_name = save_path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "download".into());
+    if let Some(name) = save_path.file_name() {
+        safe_name = name.to_string_lossy().into_owned();
     }
 
     let min_free_bytes = config.min_free_disk_mb * 1024 * 1024;
@@ -556,18 +580,25 @@ pub async fn enqueue_download_job(
         0.0
     };
 
-    if let Ok(Some(_)) = state.db.get_download(&download_id) {
+    let stored_direct_url = if merge_via_ytdlp {
+        None
+    } else if page_source == formats::MediaSource::MediaFire {
+        req.direct_url.clone()
+    } else {
+        Some(download_url.clone())
+    };
+    let queued_at;
+    if let Ok(Some(existing)) = state.db.get_download(&download_id) {
+        queued_at = existing.queued_at.unwrap_or(0);
         let _ = state.db.update_download_status(&download_id, "queued");
     } else {
+        queued_at = request_time(req.queued_at);
         let row = db::DownloadRow {
+            queued_at: Some(queued_at),
             id: download_id.clone(),
             device_id: req.device_id.clone(),
             url: req.url.clone(),
-            direct_url: if page_source == formats::MediaSource::MediaFire || merge_via_ytdlp {
-                None
-            } else {
-                Some(download_url.clone())
-            },
+            direct_url: stored_direct_url.clone(),
             referer: req.referer.clone(),
             file_name: safe_name.clone(),
             save_path: save_path_str.clone(),
@@ -584,6 +615,7 @@ pub async fn enqueue_download_job(
             .insert_download(&row)
             .map_err(|e| format!("DB error: {}", e))?;
     }
+    drop(save_path_guard);
 
     state.emit_download_added(
         &download_id,
@@ -611,16 +643,12 @@ pub async fn enqueue_download_job(
     state.track_download(status).await;
     state
         .ws_clients
-        .broadcast_ack(&download_id, &safe_name, "queued");
+        .broadcast_ack(&download_id, &safe_name, "queued", queued_at);
 
     let job_state = crate::scheduler::JobState {
         id: download_id.clone(),
         url: req.url.clone(),
-        direct_url: if page_source == formats::MediaSource::MediaFire || merge_via_ytdlp {
-            None
-        } else {
-            Some(download_url.clone())
-        },
+        direct_url: stored_direct_url,
         file_name: safe_name.clone(),
         save_path: save_path_str.clone(),
         status: "queued".to_string(),
@@ -632,6 +660,8 @@ pub async fn enqueue_download_job(
         error: None,
         threads: Some(job_threads),
         merge_via_ytdlp,
+        failed_mediafire_url: None,
+        mediafire_browser_link: req.mediafire_browser_link,
     };
 
     state.scheduler.enqueue(job_state);
@@ -650,9 +680,15 @@ pub fn pump_scheduler(state: Arc<AppState>) {
         dequeued_count += 1;
         let state_clone = state.clone();
         tokio::spawn(async move {
+            let id = job.id.clone();
             let referer = state_clone.db.get_download(&job.id).ok().flatten().and_then(|r| r.referer);
-            if let Err(e) = start_engine_for_job(state_clone, job, referer).await {
+            if let Err(e) = start_engine_for_job(state_clone.clone(), job, referer).await {
                 log::error!("[Step 3: Pump Scheduler] Engine spawn error: {}", e);
+                state_clone.scheduler.finish(&id);
+                let _ = state_clone.db.update_download_status(&id, "failed");
+                state_clone.emit_status(&id, "failed", Some(e)).await;
+                state_clone.remove_active(&id).await;
+                pump_scheduler(state_clone);
             }
         });
     }
@@ -686,7 +722,6 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
         let page_url = job.url.clone();
         let save_path = save_path_str.clone();
         let id = download_id.clone();
-        let state_merge = state.clone();
         let result = tokio::task::spawn_blocking(move || {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Err("cancelled".to_string());
@@ -729,30 +764,49 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                 state.emit_status(&id, "failed", Some(e.clone())).await;
                 state.remove_active(&id).await;
                 pump_scheduler(state.clone());
-                Err(e)
+                Ok(())
             }
         }
     } else {
     // MediaFire CDN tokens expire while jobs wait in the queue — re-scrape at engine
     // start (backend runDownloadJob parity), not only at enqueue time.
-    let download_url = if formats::detect_source(&job.url) == formats::MediaSource::MediaFire {
-        log::info!("[MediaFire] Re-resolving CDN URL at engine start for {}", download_id);
-        match formats::resolve_mediafire(&job.url).await {
-            Ok(info) => info.direct_url,
-            Err(e) => {
-                // Token refresh failed (network blip) — fall back to URL from enqueue scrape.
-                if let Some(cached) = job.direct_url.clone().filter(|u| !u.is_empty()) {
-                    log::warn!(
-                        "[MediaFire] Re-resolve failed ({e}); using cached CDN URL from enqueue"
-                    );
-                    cached
-                } else {
-                    return Err(e);
+    let page_is_mediafire = formats::detect_source(&job.url) == formats::MediaSource::MediaFire;
+    let candidate = job.direct_url.as_deref().unwrap_or(&job.url);
+    let is_mediafire = page_is_mediafire || formats::detect_source(candidate) == formats::MediaSource::MediaFire;
+    let download_url = if is_mediafire {
+        let media_page = if page_is_mediafire { &job.url } else { candidate };
+        let just_queued = state.db.get_download(&download_id).ok().flatten()
+            .and_then(|row| row.queued_at)
+            .is_some_and(|time| chrono::Utc::now().timestamp_millis().saturating_sub(time) < 30_000);
+        let previous_failure = job.failed_mediafire_url.as_deref();
+        let resume_from_disk = util::has_resume_state(std::path::Path::new(&job.save_path));
+        if (resume_from_disk || (job.mediafire_browser_link && just_queued)) && previous_failure.is_none()
+            && formats::is_mediafire_cdn_for_page(media_page, candidate)
+        {
+            log::info!("[MediaFire] Checking the stored CDN URL with the engine for {download_id}");
+            candidate.to_string()
+        } else {
+            log::info!("[MediaFire] Resolving the CDN URL at engine start for {download_id}");
+            match formats::refresh_mediafire(media_page).await {
+                Ok(info) if previous_failure != Some(info.direct_url.as_str()) => info.direct_url,
+                Ok(_) => return Err("MediaFire returned the same rejected CDN link.".into()),
+                Err(e) => {
+                    // The landing page may return 403 while the earlier CDN URL still works.
+                    if previous_failure != Some(candidate)
+                        && formats::is_mediafire_cdn_for_page(media_page, candidate)
+                        && formats::probe_mediafire_cdn(candidate).await {
+                        log::warn!(
+                            "[MediaFire] Re-resolve failed ({e}); using cached CDN URL from enqueue"
+                        );
+                        candidate.to_string()
+                    } else {
+                        return Err(e);
+                    }
                 }
             }
         }
     } else {
-        job.direct_url.unwrap_or(job.url.clone())
+        candidate.to_string()
     };
     let download_url = util::sanitize_download_media_url(&download_url);
     if formats::is_manifest_format_url(&download_url) {
@@ -761,7 +815,13 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                 .to_string(),
         );
     }
-    let save_path_str = job.save_path;
+    let save_path_str = job.save_path.clone();
+    if !util::is_safe_download_url(&download_url) {
+        return Err("Blocked: download URL points to a private or local network address".to_string());
+    }
+    if is_mediafire {
+        let _ = state.db.update_download_url(&download_id, &download_url);
+    }
 
     let _ = state.db.update_download_status(&download_id, "downloading");
 
@@ -840,10 +900,6 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                 | formats::MediaSource::Direct
                 | formats::MediaSource::GitHub
         );
-
-    if !util::is_safe_download_url(&download_url) {
-        return Err("Blocked: download URL points to a private or local network address".to_string());
-    }
 
     match EngineProcess::spawn(
         download_id.clone(),
@@ -1001,7 +1057,6 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                                 entry.eta_secs = 0;
                             }
                         }
-                        state_mon.scheduler.finish(&id_mon);
                         {
                             let mut engines = state_mon.active_engines.lock().unwrap();
                             engines.remove(&id_mon);
@@ -1010,6 +1065,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                             let mut flags = state_mon.cancellation_flags.lock().unwrap();
                             flags.remove(&id_mon);
                         }
+                        state_mon.scheduler.finish(&id_mon);
                         pump_scheduler(state_mon.clone());
                     } else if current_status == "cancelled" || exit_status == "cancelled" {
                         log::info!("[Step 5: Engine Exit] {} is cancelled, cleaning up files", id_mon);
@@ -1025,6 +1081,17 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                         state_mon.scheduler.finish(&id_mon);
                         state_mon.remove_active(&id_mon).await;
                         pump_scheduler(state_mon.clone());
+                    } else if is_mediafire && job.failed_mediafire_url.is_none()
+                        && exit_status == "failed" && error.as_deref().is_some_and(formats::is_stale_mediafire_error)
+                    {
+                        let mut retry = job;
+                        retry.failed_mediafire_url = Some(download_url);
+                        state_mon.cancellation_flags.lock().unwrap().remove(&id_mon);
+                        let _ = state_mon.db.update_download_status(&id_mon, "queued");
+                        state_mon.emit_status(&id_mon, "queued", None).await;
+                        log::info!("[MediaFire] Refreshing rejected CDN link for {id_mon}");
+                        state_mon.scheduler.retry(retry);
+                        pump_scheduler(state_mon.clone());
                     } else {
                         let _ = state_mon.db.update_download_status(&id_mon, &exit_status);
                         state_mon.scheduler.finish(&id_mon);
@@ -1038,14 +1105,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
             Ok(())
         }
         Err(e) => {
-            {
-                let mut flags = state.cancellation_flags.lock().unwrap();
-                flags.remove(&download_id);
-            }
-            state.scheduler.finish(&download_id);
-            let _ = state.db.update_download_status(&download_id, "failed");
-            state.emit_status(&download_id, "failed", Some(e.clone())).await;
-            pump_scheduler(state.clone());
+            state.cancellation_flags.lock().unwrap().remove(&download_id);
             Err(format!("Failed to start engine: {}", e))
         }
     }
@@ -1059,9 +1119,11 @@ pub async fn save_blob_download(
     file_name: &str,
     _mime: Option<&str>,
     source_url: &str,
+    requested_at: Option<i64>,
 ) -> Result<String, String> {
     const MAX_BLOB_BYTES: usize = 80 * 1024 * 1024;
     use base64::Engine as _;
+    use std::io::Write;
 
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(base64_data.trim())
@@ -1080,30 +1142,46 @@ pub async fn save_blob_download(
 
     let download_id = Uuid::new_v4().to_string();
     let safe_name = util::sanitize_filename(file_name);
-    let save_path = util::unique_save_path(&save_dir.join(&safe_name));
-    std::fs::write(&save_path, &bytes).map_err(|e| format!("Failed to write file: {}", e))?;
+    let (save_path, mut file) = {
+        let _guard = state.save_path_lock.lock().unwrap();
+        let claimed = state.db.claimed_save_paths().map_err(|e| format!("DB error: {e}"))?;
+        let path = util::unique_save_path_where(&save_dir.join(&safe_name),
+            |p| claimed.contains(p.to_string_lossy().as_ref()));
+        let file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path)
+            .map_err(|e| format!("Failed to create file: {e}"))?;
+        (path, file)
+    };
+    let result = file.write_all(&bytes);
+    drop(file);
+    if let Err(e) = result {
+        let _ = std::fs::remove_file(&save_path);
+        return Err(format!("Failed to write file: {e}"));
+    }
 
     let save_path_str = save_path.to_string_lossy().to_string();
+    let file_name = save_path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or(safe_name);
+    let queued_at = request_time(requested_at);
     let row = db::DownloadRow {
+        queued_at: Some(queued_at),
         id: download_id.clone(),
         device_id: "extension".to_string(),
         url: source_url.to_string(),
         direct_url: None,
         referer: None,
-        file_name: safe_name.clone(),
+        file_name: file_name.clone(),
         save_path: save_path_str.clone(),
         status: "completed".to_string(),
         total_bytes: Some(bytes.len() as i64),
         downloaded_bytes: Some(bytes.len() as i64),
     };
-    state
-        .db
-        .insert_download(&row)
-        .map_err(|e| format!("DB error: {}", e))?;
+    if let Err(e) = state.db.insert_download(&row) {
+        let _ = std::fs::remove_file(&save_path);
+        return Err(format!("DB error: {e}"));
+    }
 
     state
         .ws_clients
-        .broadcast_ack(&download_id, &safe_name, "completed");
+        .broadcast_ack(&download_id, &file_name, "completed", queued_at);
     state.ws_clients.broadcast_completed(
         &download_id,
         "completed",
@@ -1135,13 +1213,14 @@ pub async fn cancel_download_job(state: &AppState, id: &str) -> Result<(), Strin
 }
 
 pub async fn pause_download_job(state: &AppState, id: &str) -> Result<(), String> {
+    state.scheduler.remove_queued(id);
+    let _ = state.db.update_download_status(id, "paused");
     {
         let mut engines = state.active_engines.lock().unwrap();
         if let Some(engine) = engines.get_mut(id) {
             engine.pause();
         }
     }
-    let _ = state.db.update_download_status(id, "paused");
     // Clear sticky error; keep downloaded/total already in progress + DB.
     {
         let mut progress = state.progress.lock().await;
@@ -1157,6 +1236,15 @@ pub async fn pause_download_job(state: &AppState, id: &str) -> Result<(), String
 }
 
 pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), String> {
+    // A paused download becomes visible just before its previous process is
+    // reaped. Wait for the slot to finish releasing before enqueueing it.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(3);
+    while state.scheduler.is_active(id) {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("The previous download is still stopping. Resume again shortly.".into());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
     let row = state
         .db
         .get_download(id)
@@ -1218,7 +1306,7 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
     let _ = state.scheduler.remove_queued(id);
 
     let _ = state.db.update_download_status(id, "queued");
-    state.ws_clients.broadcast_ack(id, &row.file_name, "queued");
+    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0));
     state.emit_status(id, "queued", None).await;
     state.emit_download_added(
         id,
@@ -1230,16 +1318,13 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
 
     // MediaFire tokens expire — clear so resolve/engine start re-scrapes.
     // OmniSave / intercept CDNs must keep the stored direct_url (page URL is not downloadable).
-    let page_source = formats::detect_source(&row.url);
-    let direct_url = if page_source == formats::MediaSource::MediaFire {
-        None
-    } else {
-        row.direct_url.clone().filter(|u| !u.is_empty())
-    };
+    let direct_url = row.direct_url.clone().filter(|u| !u.is_empty());
 
     if let Err(e) = enqueue_download_job(
         state.clone(),
         StartDownloadRequest {
+            queued_at: row.queued_at,
+            mediafire_browser_link: false,
             url: row.url.clone(),
             direct_url,
             file_name: row.file_name.clone(),
@@ -1320,7 +1405,7 @@ mod tests {
         .expect("direct formats");
         assert_eq!(formats.len(), 1);
         assert_eq!(formats[0].id, "0");
-        assert!(formats[0].label.contains("Direct"));
+        assert_eq!(formats[0].kind.as_deref(), Some("direct"));
         assert_eq!(formats[0].url, "https://cdn.example.com/video.mp4");
         assert_eq!(formats[0].source.as_deref(), Some("direct"));
     }

@@ -56,8 +56,10 @@ function list(key: string): string[] {
 }
 
 export const config = {
-	/** Port the Local Coordinator (WebSocket + dev server) listens on. */
+	/** Loopback port for the coordinator WebSocket and web dashboard. */
 	port: num('VELOCE_PORT', 14921),
+	/** Listen on all container interfaces only when explicitly configured. */
+	host: env['VELOCE_HOST']?.trim() || '127.0.0.1',
 	/** Max engine processes running at once. */
 	maxConcurrentDownloads: num('VELOCE_MAX_CONCURRENT_DOWNLOADS', 10),
 	/** Default per-download connection count when the client doesn't specify. */

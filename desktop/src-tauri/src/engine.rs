@@ -185,12 +185,14 @@ impl EngineProcess {
         let stderr = child.stderr.take();
         let child_arc = Arc::new(Mutex::new(Some(child)));
 
-        if let (Some(stderr), Some(err_slot)) = (stderr, last_error.clone()) {
+        if let Some(stderr) = stderr {
+            let error_slot = last_error.clone();
             std::thread::spawn(move || {
                 use std::io::{BufRead, BufReader};
                 let reader = BufReader::new(stderr);
                 for line in reader.lines().flatten() {
                     eprintln!("{line}");
+                    let Some(err_slot) = &error_slot else { continue };
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
@@ -200,6 +202,7 @@ impl EngineProcess {
                         || lower.contains("discovered file size is zero")
                         || lower.contains("insufficient disk")
                         || lower.contains("file too large")
+                        || crate::formats::is_stale_mediafire_error(&lower)
                         || trimmed.contains('✗');
                     if interesting {
                         let clean: String = trimmed
@@ -211,18 +214,12 @@ impl EngineProcess {
                             .take(280)
                             .collect();
                         if !clean.is_empty() {
-                            *err_slot.lock().unwrap() = Some(clean);
+                            let mut last = err_slot.lock().unwrap();
+                            if !last.as_deref().is_some_and(crate::formats::is_stale_mediafire_error) {
+                                *last = Some(clean);
+                            }
                         }
                     }
-                }
-            });
-        } else if let Some(stderr) = stderr {
-            // Keep journal visibility when no error slot was provided.
-            std::thread::spawn(move || {
-                use std::io::{BufRead, BufReader};
-                let reader = BufReader::new(stderr);
-                for line in reader.lines().flatten() {
-                    eprintln!("{line}");
                 }
             });
         }
