@@ -4,15 +4,16 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "pnpm tauri dev --config src-tauri/tauri.dev.conf.json",
-    "start": "pnpm build && cd src-tauri && RUST_LOG=info cargo run",
-    "build": "vite build",
+    "dev": "pnpm icons && tauri dev --config src-tauri/tauri.dev.conf.json",
+    "dev:frontend": "vite dev --host 127.0.0.1 --port 1420 --strictPort",
+    "icons": "tauri icon src-tauri/icons/icon.svg",
+    "start": "pnpm build && cd src-tauri && cargo run",
+    "build": "pnpm icons && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },
   "dependencies": {
-    "@tauri-apps/api": "^2.0.0",
-    "@tauri-apps/plugin-shell": "^2.0.0"
+    "@tauri-apps/api": "^2.0.0"
   },
   "devDependencies": {
     "@sveltejs/vite-plugin-svelte": "^4.0.0",

@@ -1,0 +1,5 @@
+{
+  "bundle": {
+    "externalBin": ["binaries/core_engine", "binaries/yt-dlp"]
+  }
+}

@@ -5,9 +5,8 @@
 
 [Unit]
 Description=Veloce Desktop App (Tauri)
-# Start after the backend coordinator so the desktop can connect to it
-After=veloce.service network-online.target
-Wants=veloce.service
+After=network-online.target
+Conflicts=veloce.service
 
 [Service]
 Type=simple
@@ -18,6 +17,7 @@ Restart=on-failure
 RestartSec=5
 # Desktop apps need display environment — pass through from the user session
 Environment=DISPLAY=:0
+Environment=RUST_LOG=info
 PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 StandardOutput=journal
 StandardError=journal

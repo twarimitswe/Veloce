@@ -1,0 +1,129 @@
+name: Build Veloce release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    name: Desktop ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            bundles: deb
+            ytdlp: yt-dlp_linux
+            checksum: babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046
+          - runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            ytdlp: yt-dlp.exe
+            checksum: ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            bundles: dmg
+            ytdlp: yt-dlp_macos
+            checksum: 4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: dmg
+            ytdlp: yt-dlp_macos
+            checksum: 4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.2
+      - name: Install Linux build libraries
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+      - name: Build sidecars
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          YTDLP_ASSET: ${{ matrix.ytdlp }}
+          YTDLP_SHA256: ${{ matrix.checksum }}
+        run: |
+          rustup target add "$TARGET"
+          cargo build --locked --release --target "$TARGET" --manifest-path core_engine/Cargo.toml
+          suffix=
+          if [[ $TARGET == *windows* ]]; then suffix=.exe; fi
+          sidecars=desktop/src-tauri/binaries
+          mkdir -p "$sidecars"
+          cp "core_engine/target/$TARGET/release/core_engine$suffix" "$sidecars/core_engine-$TARGET$suffix"
+          file="$sidecars/yt-dlp-$TARGET$suffix"
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/$YTDLP_ASSET" -o "$file"
+          printf '%s  %s\n' "$YTDLP_SHA256" "$file" | sha256sum --check
+          chmod +x "$file"
+      - name: Build native installer
+        working-directory: desktop
+        env:
+          TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+        shell: bash
+        run: |
+          npm install --global pnpm@11.15.1 --ignore-scripts
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm tauri build --target "$TARGET" --bundles "$BUNDLES" --config src-tauri/tauri.release.conf.json
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: desktop-${{ matrix.target }}
+          if-no-files-found: error
+          path: |
+            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.deb
+            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.exe
+            desktop/src-tauri/target/${{ matrix.target }}/release/bundle/**/*.dmg
+
+  extension:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24.22.2
+      - name: Build Chromium extension
+        working-directory: extension
+        run: |
+          npm install --global pnpm@11.15.1 --ignore-scripts
+          pnpm install --frozen-lockfile --ignore-scripts
+          pnpm build
+          cd build
+          zip -r ../../veloce-extension.zip .
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: extension
+          path: veloce-extension.zip
+          if-no-files-found: error
+
+  publish:
+    if: github.ref == 'refs/heads/main'
+    needs: [desktop, extension]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@018cc2cf5baa6db3ef3c5f8a56943fffe632ef53 # v6
+        with:
+          path: artifacts
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -er '.version' extension/static/manifest.json)
+          mapfile -d '' artifacts < <(find artifacts -type f -print0)
+          gh release create "v$version" --target "$GITHUB_SHA" --title "Veloce v$version" --generate-notes "${artifacts[@]}"
