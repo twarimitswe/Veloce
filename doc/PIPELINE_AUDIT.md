@@ -1,5 +1,7 @@
 # Veloce pipeline audit — memory, modularity, reliability
 
+Historical audit notes. See the [current setup and features](../README.md).
+
 **Scope:** extension → coordinator (Node `backend/` and Rust `desktop/`) → `core_engine`.
 **Date:** 2026-08-31.
 **Companion doc:** [`CHANGES_APPLIED.md`](CHANGES_APPLIED.md) — before / change / after for every item fixed here.

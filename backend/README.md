@@ -1,29 +1,28 @@
-# Veloce local coordinator
+# Veloce Node coordinator
 
-SvelteKit app: WebSocket server, download queue (SQLite), yt-dlp extraction, Rust engine orchestration, web dashboard at `http://localhost:14921`.
+The coordinator serves the web dashboard at `http://127.0.0.1:14921` and the extension WebSocket at `/ws`. It manages the SQLite queue and launches yt-dlp and the Rust engine as needed.
 
-**Project docs:** [../README.md](../README.md) · [../doc/CONTRIBUTING.md](../doc/CONTRIBUTING.md) · [../AGENTS.md](../AGENTS.md)
+## Run
+
+Run the [Linux setup](../README.md#setup-on-linux) for the engine, yt-dlp, extension, and systemd service. The service starts the built app directly with Node.
+
+To build and run it manually from `backend/`:
+
+```bash
+pnpm install
+pnpm build
+pnpm start
+```
+
+Copy `.env.example` to `.env` to override defaults. The Node and desktop coordinators share `~/.local/share/Veloce/veloce.db` by default. Run one coordinator at a time.
 
 ## Develop
 
-```bash
-cp .env.example .env   # if needed
-npm install
-npm run dev            # coordinator + dashboard on port 14921
-```
-
-## Test
-
-```bash
-pnpm test
-pnpm exec svelte-check --threshold error
-```
-
-## Key paths
+Use `pnpm dev` for dashboard hot reload. Restart it after changes to `src/lib/server/`. Run `pnpm test` and `pnpm check` before submitting changes. [Contributor guide](../doc/CONTRIBUTING.md)
 
 | Path | Role |
-|------|------|
-| `src/lib/server/ws.ts` | WebSocket protocol, job queue, engine spawn |
-| `src/lib/server/extractor.ts` | `listFormats`, yt-dlp, MediaFire, GitHub |
-| `src/lib/server/formatSources.ts` | Platform detection and error messages |
-| `src/lib/server/engineCli.ts` | `core_engine` CLI argument builder |
+| --- | --- |
+| `start.mjs` | Starts the built dashboard and WebSocket server |
+| `src/lib/server/ws.ts` | Queue, WebSocket protocol, and engine jobs |
+| `src/lib/server/extractor.ts` | Platform extraction and MediaFire link resolution |
+| `src/lib/server/playlistRunner.ts` | Playlist handoff, resume, and file validation |

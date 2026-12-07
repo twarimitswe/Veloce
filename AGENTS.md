@@ -39,7 +39,7 @@ Detected in `formatSources.ts` → `detectMediaSource(url)`:
 | `instagram` | `instagram.com` | yt-dlp + cookies; try **Chrome first**, then Chromium; `/p/` and `/reel/` variants | Carousel = playlist; cookies must match browser user actually uses |
 | `tiktok` | `tiktok.com` | Generic yt-dlp race | Login often required |
 | `twitter` | `twitter.com`, `x.com` | Generic yt-dlp race | |
-| `mediafire` | `mediafire.com`, `download*.mediafire.com` | Page scrape → CDN direct URL | **Re-resolve on every download** (tokens expire) |
+| `mediafire` | `mediafire.com`, `download*.mediafire.com` | Visible Download button → CDN URL, with page scrape as fallback | Validate a freshly selected CDN link during engine discovery, or re-resolve at job start. Refresh once if the CDN rejects it. |
 | `direct` | `.mp4`, `.mkv`, etc. on any host | Single “Direct” row | Rust engine range download |
 | `generic` | Everything else | yt-dlp Chrome → Chromium → no cookies | Fallback |
 
@@ -108,8 +108,8 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 ### C — MediaFire
 
 - **Signature:** `mediafire`
-- **List:** Scrape file page → CDN URL (`resolveMediafireDownload` in `extractor.ts`)
-- **Download:** Always refresh CDN URL in `runDownloadJob` before engine spawn
+- **List:** Use the visible Download button when its CDN URL has the same file key. Fall back to the coordinator's page resolver when the button has no usable URL.
+- **Download:** The engine checks a freshly selected browser URL or the stored CDN URL for a saved checkpoint. The coordinator resolves other links at job start and tries one fresh URL on CDN rejection, with saved bytes preserved.
 - **Never** treat `www.mediafire.com/file/...` as direct
 
 ### D — OmniSave / MovieBox / netfilm (Class D intercept)
@@ -160,7 +160,7 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 | Instagram | `instagram` | A | yt-dlp + cookies | **Feed:** `main article`. **Post/reel page** (`/p/ID`, `/reel/ID`): badge on main viewer `video` (URL from address bar). **Stories:** `/stories/user/ID`. Photo-only = no badge. **No prefetch** on feed. |
 | TikTok | `tiktok` | A | yt-dlp | Dedicated handler `sites/tiktok.js`: card-scoped permalink anchor (not center hit-testing, which TikTok's overlay UI blocks); feed-scroll prefetch like YouTube sidebar |
 | X/Twitter | `twitter` | A | yt-dlp | Dedicated `sites/twitter.js` resolves `blob:`-sourced timeline/permalink video to the tweet's `/status/ID` URL |
-| MediaFire | `mediafire` | C | HTML scrape | Re-resolve each download |
+| MediaFire | `mediafire` | C | Visible Download button or HTML scrape | Validate the selected browser link at engine start. Refresh older links and retry a rejected CDN URL once. |
 | OmniSave / videodownloader.site | — | D | Site API (XHR/fetch) | `inject-intercept.js` + modal |
 | MovieBox / netfilm.world | — | D | `subject/download` API | Same as OmniSave; player page + Download Options modal |
 | Generic CDN `.mp4` | `direct` | B | Direct | |
@@ -225,7 +225,7 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 | File page | `www.mediafire.com/file/{key}/{name}/file` | `#downloadButton`, `#click_download`, `.download_link`, or `.dl-info` | Same file page URL (backend scrapes CDN) |
 | CDN link | `download{N}.mediafire.com/...` | N/A (intercept only) | Map back to file page URL |
 
-**Note:** Download button appears after "Preparing Download" — poll every 600ms until visible. Do not treat CDN URLs as the badge key.
+**Note:** The download button appears after "Preparing Download". Foreground mutation events rescan when the file UI changes. Do not treat CDN URLs as the badge key.
 
 ---
 
@@ -364,10 +364,11 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 
 ---
 
-## Version
+## Current status and setup
 
-Extension manifest version and notable behavior changes should be noted in commit messages. Current format-handling architecture: **v1.4.7+** (platform signatures in `formatSources.ts`).
+- Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
+- Extension **v1.8.6** has filename and playlist search, per-track search, persistent history, file reveal, and small completion checks. The offscreen document holds the socket. Foreground events drive capture and hidden tabs suspend observation.
+- Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
+- Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
-Desktop native app (Phase 3): **v0.1.0** (Tauri 2 + Rust coordinator rewrite).
-
-Core engine hardening: **redirect SSRF, thread clamp, base-dir, size caps, quieter logs** (see `core_engine/README.md`).
+Record extension manifest versions and behavior changes in commit messages.

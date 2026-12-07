@@ -33,12 +33,15 @@ Coordinators must still re-validate **post-extract** URLs (yt-dlp / MediaFire) b
 
 | Feature | Notes |
 |---------|--------|
-| Multi-range workers | Host profiles cap threads / piece size |
+| Multi-range workers | Host profiles cap threads and set piece size. MediaFire uses one connection and 32 MiB pieces to reduce the wait between requests. Existing partial downloads resume with their saved piece size. |
+| Resume checkpoints | Save completed ranges and the written prefix of an unfinished range. The next request starts after the saved prefix when the server supports ranges. |
+| Server backoff | HTTP 429 and 503 stop new range requests for the download until `Retry-After` passes. Connection growth waits for the recovery window. |
+| Slow Google CDN streams | Sustained low throughput may trigger one reconnect from the saved offset when the user has no speed cap and the server supports ranges. |
 | Auto-tune Memory | Tracks historic max speed and aggressively re-probes instead of permanent decay on throttling |
-| Sequential Probe | Early exit on optimum connection count (better TTFB than all-at-once) |
+| Sequential probe | Skips files up to 32 MiB. For larger files, the initial result sets the starting connection count within the configured ceiling. |
 | `--quiet` | Suppresses diagnostic `eprintln`; JSON progress stays on stdout |
 | `--origin` | Set from referer by desktop + backend (CDN parity) |
-| Linux io_uring | Batched positioned writes; `write_at_owned` avoids extra buffer copy |
+| Linux io_uring | Batched positioned writes submit on demand so the kernel sleeps between batches. |
 
 ## CLI (selected)
 

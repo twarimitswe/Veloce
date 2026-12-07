@@ -10,14 +10,15 @@ Thanks for helping improve Veloce. Most real-world issues are **site-specific** 
 ./scripts/linux/setup.sh
 
 # Terminal 1 — coordinator + dashboard
-cd backend && npm run dev
+veloce stop
+pnpm --dir backend dev
 
 # Terminal 2 — after changing extension code
-cd extension && npm run build
+pnpm --dir extension build
 # Then reload the extension in chrome://extensions and refresh open tabs
 ```
 
-**Prerequisites:** Rust, Node.js, `yt-dlp` (for YouTube/Instagram/TikTok), Chrome or Chromium.
+**Prerequisites:** Rust, Node.js 20.19+ or 22.12+, pnpm, yt-dlp, and Chrome or Chromium.
 
 ---
 
@@ -29,8 +30,8 @@ Please include:
 2. **What you expected** — badge appears, format menu opens, download completes
 3. **What happened** — no badge, wrong format, HTML saved instead of video, stuck “Loading formats…”
 4. **Layer** if you know it — extension badge vs backend extraction vs engine download
-5. **Browser + extension version** — from `chrome://extensions` (e.g. 1.8.1)
-6. **Coordinator log** — terminal running `npm run dev`, or dashboard at `http://localhost:14921`
+5. **Browser and extension versions** — check `chrome://extensions`
+6. **Coordinator log** — `veloce logs`, `veloce logs --desktop`, or the development terminal
 
 Screenshots or a short screen recording of DevTools → Console (`[Veloce]` lines) are very helpful.
 

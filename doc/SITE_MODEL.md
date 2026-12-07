@@ -39,17 +39,8 @@ share a cache entry if both produce the **same string**.
 6. A string that does not parse as a URL is returned unchanged.
 7. `normalize(normalize(x)) === normalize(x)` for every input.
 
-### Known deviation (fix before relying on cross-layer key equality)
-
-`desktop/src-tauri/src/formats.rs` `normalize_url` currently rewrites
-`youtube.com/shorts/ID` → `https://www.youtube.com/watch?v=ID` (pinned by its own
-test `test_normalize_url_youtube_shorts`), and drops the query string for the
-generic case. The extension and Node keep `/shorts/` and keep the query. Each layer
-re-normalises on entry so this is self-consistent *within* a layer, but it violates
-rule 3/5 above. Decision needed: either change `normalize_url` (and its test) to
-match rules 3 and 5, or change the Node/extension implementations and this spec.
-Until then, do not assume a raw normalized key from one layer is byte-equal to
-another's.
+Desktop tests cover Shorts, tracking parameters on YouTube and Instagram, and
+preservation of signed queries and trailing slashes on generic URLs.
 
 ---
 
@@ -65,7 +56,7 @@ another platform's URL.
 | `instagram` | `instagram.com` | yt-dlp `-J` + cookies, `/p/` and `/reel/` variants, carousel = playlist expand | merge via yt-dlp+ffmpeg (CDN often has no Content-Length); audio-only keeps a direct CDN path |
 | `tiktok` | `tiktok.com` | generic yt-dlp race | direct/muxed |
 | `twitter` | `twitter.com`, `x.com` | generic yt-dlp race | direct/muxed |
-| `mediafire` | `mediafire.com`, `download*.mediafire.com` | HTML scrape → CDN URL | **re-scrape on every download** (tokens expire) |
+| `mediafire` | `mediafire.com`, `download*.mediafire.com` | The browser Download button supplies the CDN URL when available. The coordinators can also scrape the page. | Engine discovery checks fresh browser links. The coordinator refreshes other links at start and retries a rejected CDN URL once. |
 | `direct` | file extension in path on any host | single "Direct" row, no yt-dlp | range engine |
 | `generic` | anything else | yt-dlp chrome→chromium→none | range engine / muxed |
 

@@ -1,5 +1,7 @@
 # Veloce pipeline audit — changes applied
 
+Historical audit notes. See the [current setup and features](../README.md).
+
 Companion to [`PIPELINE_AUDIT.md`](PIPELINE_AUDIT.md) (the issue catalogue) and
 [`SITE_MODEL.md`](SITE_MODEL.md) (the cross-layer contract).
 

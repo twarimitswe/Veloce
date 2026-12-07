@@ -1,5 +1,7 @@
 # Veloce — Next Session Plan
 
+Historical session notes. See the [current setup and features](../README.md).
+
 > Updated: 2026-07-05
 > Status: **Desktop ↔ extension wiring complete (P0)**
 

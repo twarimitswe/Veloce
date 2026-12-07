@@ -1,24 +1,23 @@
 # Veloce browser extension
 
-Chrome Manifest V3 extension: in-page badges, format picker, download intercept, and popup UI.
+Chromium Manifest V3 extension for page capture and download management. It uses the local Node or Tauri coordinator for format lookup, queue state, and downloads.
 
-**Project docs:** [../README.md](../README.md) · [../doc/CONTRIBUTING.md](../doc/CONTRIBUTING.md) · [../AGENTS.md](../AGENTS.md)
+## Build and install
 
-## Develop
+From `extension/`, run `pnpm install` and `pnpm build`. Load the generated `extension/build` directory through **Load unpacked** at `chrome://extensions`. After rebuilding, reload the extension and refresh open tabs as needed. [Coordinator setup](../README.md#setup-on-linux)
 
-```bash
-npm install
-npm run build    # output → extension/build/ (load this folder in chrome://extensions)
-```
+## Use the popup
 
-After code changes: rebuild, reload the extension, refresh open tabs (active tab re-injects automatically on update in v1.8.1+).
+- Search by filename or playlist name. Results update as you type.
+- Expand **Show tracks** to search track titles, check progress, or open a completed track.
+- A small green check marks completed files and tracks. Click **Done** or **Folder** on a completed download to reveal it.
+- **Remove** clears the history entry. **Intercept** toggles page capture.
 
-## Key paths
+The offscreen document holds the shared WebSocket. Page capture and prefetch work on the foreground tab. Hidden tabs suspend their capture scans.
 
 | Path | Role |
-|------|------|
-| `static/content.js` | Badge scan, format menu, link intercept |
-| `static/background.js` | WebSocket to coordinator, format cache, foreground tab |
-| `static/sites/*.js` | Per-site handlers (YouTube, Instagram, MediaFire, OmniSave) |
-| `static/inject-intercept.js` | MAIN-world XHR hook for API-driven sites |
-| `src/` | Svelte popup UI |
+| --- | --- |
+| `src/routes/+page.svelte` | Popup UI and search |
+| `static/background.js`, `static/offscreen.js` | Coordinator messaging |
+| `static/content.js`, `static/sites/` | Badges, format picker, and site handlers |
+| `static/inject-intercept.js` | In-page hooks for API-driven sites |
