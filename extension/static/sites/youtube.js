@@ -41,7 +41,6 @@
 		const focusPrefetch = setPrefetchFocus || setReelsPrefetchFocus;
 
 		let scrollScanTimer = null;
-		let watchPoll = null;
 		let lastWatchVideoId = null;
 		let lastWatchUrl = '';
 
@@ -383,35 +382,8 @@
 			if (url) {
 				if (isRealChange) focusPrefetch?.(url, prevUrl || null);
 				processWatchPage();
-				if (!watchPoll) startWatchPoll();
 			}
 			ctx.invokeScan?.();
-		}
-
-		function startWatchPoll() {
-			if (watchPoll) return;
-			if (!isWatchPage()) return;
-			lastWatchVideoId = currentWatchVideoId();
-			lastWatchUrl = canonicalUrl() || '';
-			watchPoll = setInterval(() => {
-				if (!captureActive() || !isHost()) {
-					stopWatchPoll();
-					return;
-				}
-				if (!isWatchPage()) {
-					stopWatchPoll();
-					return;
-				}
-				const vid = currentWatchVideoId();
-				if (vid && vid !== lastWatchVideoId) onWatchVideoChanged();
-			}, 400);
-		}
-
-		function stopWatchPoll() {
-			if (watchPoll) {
-				clearInterval(watchPoll);
-				watchPoll = null;
-			}
 		}
 
 		function processFeedCard(card) {
@@ -495,7 +467,6 @@
 
 		function resetCapture() {
 			closeMenu();
-			stopWatchPoll();
 			lastWatchVideoId = null;
 			lastWatchUrl = '';
 			for (const key of [...badgeKeys]) removeBadge(key);
@@ -524,6 +495,7 @@
 			};
 
 			window.addEventListener('popstate', onRoute);
+			window.navigation?.addEventListener('currententrychange', onRoute);
 			const push = history.pushState.bind(history);
 			const replace = history.replaceState.bind(history);
 			history.pushState = (...args) => { push(...args); onRoute(); };
@@ -544,8 +516,9 @@
 			}
 			if (isWatchPage()) {
 				processWatchPage();
-				startWatchPoll();
 				const watchUrl = canonicalUrl();
+				lastWatchVideoId ??= currentWatchVideoId();
+				lastWatchUrl ||= watchUrl || '';
 				if (watchUrl) {
 					focusPrefetch?.(watchUrl, null);
 					eagerPrefetch(watchUrl);

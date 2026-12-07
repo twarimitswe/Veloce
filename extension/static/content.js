@@ -87,7 +87,7 @@
 			clearTimeout(suspendTimer);
 			suspendTimer = null;
 		}
-		tabPort = null;
+		stopCaptureObservation();
 	}
 
 	function showReloadBanner() {
@@ -230,6 +230,9 @@
 	}
 
 	function resolveInterceptListUrl(pageUrl, interceptUrl) {
+		if (mf?.isHost?.() && mf.isFilePage(pageUrl)) {
+			return mf.canonicalFilePageUrl(pageUrl) || pageUrl;
+		}
 		if (interceptUrl && isInterceptableMediaUrl(interceptUrl) && !isInterceptTrapUrl(interceptUrl)) {
 			return interceptUrl;
 		}
@@ -633,7 +636,6 @@
 	let pendingLinkIntercept = null;
 	let menuDownloadChosen = false;
 	let linkInterceptBypassUntil = 0;
-	let tabPort = null;
 	// Cached coordinator state so the link-click handler can preventDefault()
 	// synchronously — otherwise the native download starts before an async check
 	// returns, and chrome.downloads.onCreated would create a second copy.
@@ -641,14 +643,25 @@
 	/** Whether the popup intercept toggle is enabled. */
 	let interceptEnabled = true;
 	/** Only the active tab in the focused window may show badges or prefetch. */
-	let isForegroundTab = !document.hidden;
+	let isForegroundTab = false;
 	let suspendTimer = null;
+	let scanTimer = null;
+	let pendingMutations = [];
+	let captureObserver = null;
 
 	function captureActive() {
-		return interceptEnabled && isForegroundTab && !document.hidden;
+		return !extensionDead && interceptEnabled && isForegroundTab && !document.hidden;
+	}
+
+	function stopCaptureObservation() {
+		captureObserver?.disconnect();
+		clearTimeout(scanTimer);
+		scanTimer = null;
+		pendingMutations = [];
 	}
 
 	function suspendCapture() {
+		stopCaptureObservation();
 		closeMenu({ resume: false });
 		for (const key of [...badgeKeys]) removeBadge(key);
 		document.querySelectorAll(`[${WATCH_ATTR}], [${SCANNED_ATTR}]`).forEach((el) => {
@@ -656,12 +669,15 @@
 			el.removeAttribute(WATCH_ATTR);
 			el.removeAttribute(SCANNED_ATTR);
 		});
-		if (!tabPort) connectTabPort();
 	}
 
 	function resumeCapture() {
 		if (!captureActive()) return;
-		connectTabPort();
+		captureObserver?.observe(document.documentElement, {
+			childList: true,
+			subtree: true,
+			...(mf?.isHost?.() ? { attributeFilter: ['href', 'hidden', 'style', 'class'] } : {})
+		});
 		scan();
 	}
 
@@ -673,9 +689,7 @@
 		}
 		if (active === true) {
 			isForegroundTab = true;
-			if (!was || document.visibilityState === 'visible') {
-				resumeCapture();
-			}
+			if (!was) resumeCapture();
 			return;
 		}
 		if (document.hidden) return;
@@ -710,19 +724,8 @@
 					if (changes.veloce_intercept) {
 						const enabled = changes.veloce_intercept.newValue !== false;
 						interceptEnabled = enabled;
-						if (enabled) {
-							// Re-enable: rescan and show all badges.
-							isForegroundTab = !document.hidden;
-							scan();
-						} else {
-							// Disable: hide all badges immediately.
-							for (const key of [...badgeKeys]) removeBadge(key);
-							document.querySelectorAll(`[${WATCH_ATTR}], [${SCANNED_ATTR}]`).forEach((el) => {
-								try { mediaIo.unobserve(el); } catch { /* ignore */ }
-								el.removeAttribute(WATCH_ATTR);
-								el.removeAttribute(SCANNED_ATTR);
-							});
-						}
+						if (enabled) resumeCapture();
+						else suspendCapture();
 					}
 				}
 			});
@@ -731,36 +734,22 @@
 		}
 	}
 
-	function connectTabPort() {
-		if (extensionDead) return;
-		try {
-			if (tabPort) return;
-			tabPort = safeConnect('veloce-tab');
-			if (!tabPort) return;
-			tabPort.onMessage.addListener((msg) => {
-				if (msg?.type === 'VELOCE_FOREGROUND_STATE') {
-					syncForegroundState(msg.active === true);
-				}
-			});
-			tabPort.onDisconnect.addListener(() => {
-				tabPort = null;
-				if (extensionAlive()) setTimeout(connectTabPort, 800);
-			});
-		} catch (e) {
-			if (isExtensionInvalidatedError(e)) markExtensionDead(e);
-			else if (extensionAlive()) setTimeout(connectTabPort, 1500);
-		}
+	function requestForegroundState() {
+		if (document.hidden) return;
+		safeSendMessage({ type: 'VELOCE_AM_I_FOREGROUND' }, (response) => {
+			if (response && !document.hidden) syncForegroundState(response.active === true);
+		});
 	}
 
 	document.addEventListener('visibilitychange', () => {
 		if (document.visibilityState === 'visible') {
-			if (!extensionDead) connectTabPort();
+			requestForegroundState();
 		} else {
 			isForegroundTab = false;
 			suspendCapture();
 		}
 	});
-	window.addEventListener('pageshow', () => { if (!extensionDead) connectTabPort(); });
+	window.addEventListener('pageshow', requestForegroundState);
 
 	function markBadgeReady(badgeKey) {
 		const entry = badges.get(badgeKey);
@@ -958,7 +947,8 @@
 		}
 
 		const vis = mediaVisibleRect(el);
-		if (!vis || vis.width < 48 || vis.height < 48) return false;
+		const minSize = tag === 'a' && (el.hasAttribute('download') || FILE_EXT.test(el.href)) ? 12 : 48;
+		if (!vis || vis.width < minSize || vis.height < minSize) return false;
 
 		if (isDedicatedMediaPage() && !overlay) return true;
 
@@ -1032,7 +1022,7 @@
 		for (const h of siteHandlers) {
 			if (!h.isHost?.() || !h.shouldStartPrefetch) continue;
 			const r = h.shouldStartPrefetch(resolvedUrl, anchor);
-			if (r === true) return true;
+			if (r !== null && r !== undefined) return r;
 		}
 		return isNearViewport(anchor, PREFETCH_MARGIN_PX);
 	}
@@ -1138,7 +1128,7 @@
 		const { href, download, source } = detail || {};
 		interceptLog('step 4: page hook → content script', { href, download, source, coordinatorOnline });
 		if (!coordinatorOnline) {
-			interceptLog('step 4b: ABORT — coordinator offline (pnpm dev + open Veloce popup, refresh tab)');
+			interceptLog('step 4b: ABORT — coordinator offline (veloce start + open Veloce popup, refresh tab)');
 			return;
 		}
 		const fake = {
@@ -1402,10 +1392,11 @@
 	}
 
 	function scheduleBadgeLayout() {
-		if (badgeLayoutQueued || badges.size === 0) return;
+		if (badgeLayoutQueued || badges.size === 0 || !captureActive()) return;
 		badgeLayoutQueued = true;
 		requestAnimationFrame(() => {
 			badgeLayoutQueued = false;
+			if (!captureActive() || badges.size === 0) return;
 			const overlay = findMediaOverlay();
 			cullBackgroundBadges(overlay);
 
@@ -1435,6 +1426,9 @@
 		ig?.scheduleScrollScan?.();
 	}, { passive: true });
 	window.addEventListener('resize', scheduleBadgeLayout, { passive: true });
+	document.addEventListener('transitionend', scheduleBadgeLayout, true);
+	document.addEventListener('animationend', scheduleBadgeLayout, true);
+	document.addEventListener('load', scheduleBadgeLayout, true);
 
 	function placeBadge(resolvedUrl, anchor, rawUrl, startPrefetch = false) {
 		const badgeKey = normalizeBadgeKey(resolvedUrl);
@@ -1486,10 +1480,11 @@
 					return;
 				}
 			} catch { /* ignore */ }
-			openFormatMenu(resolvedUrl, anchor, el);
+			const currentAnchor = badges.get(badgeKey)?.anchor || anchor;
+			openFormatMenu(resolvedUrl, currentAnchor, el, mf?.formatsForAnchor?.(currentAnchor));
 		});
 		el.addEventListener('mouseenter', () => {
-			if (shouldPrefetchUrl(resolvedUrl)) eagerPrefetch(resolvedUrl);
+			if (shouldStartPrefetch(resolvedUrl, anchor)) eagerPrefetch(resolvedUrl);
 		}, { passive: true });
 
 		shadow.appendChild(el);
@@ -1552,19 +1547,11 @@
 
 		menu.insertBefore(status, closeBtn);
 
-		const t0 = Date.now();
-		const timer = setInterval(() => {
-			const secs = Math.floor((Date.now() - t0) / 1000);
-			if (secs > 0) text.textContent = `Loading formats… ${secs}s`;
-		}, 400);
-
 		return {
 			stop() {
-				clearInterval(timer);
 				status.remove();
 			},
 			setInstant() {
-				clearInterval(timer);
 				text.textContent = 'Ready';
 			}
 		};
@@ -1644,7 +1631,7 @@
 		return name.replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'download.mp4';
 	}
 
-	function renderFormatButtons(menu, closeBtn, formats, url) {
+	function renderFormatButtons(menu, closeBtn, formats, url, anchor) {
 		for (const fmt of formats) {
 			const btn = document.createElement('button');
 			btn.className = 'menu-item';
@@ -1676,14 +1663,16 @@
 					});
 					// Skip chrome.storage on the hot path — background fills baseDirectory
 					// from in-memory selectedDirectory / settings.
+					const browserFormat = fmt.source === 'mediafire' && mf?.formatsForAnchor?.(anchor)?.[0];
 					const payload = {
 						url: sourceUrl,
-						directUrl: useDirect ? fmt.url : undefined,
+						directUrl: browserFormat?.url || (useDirect ? fmt.url : undefined),
+						mediafireBrowserLink: !!browserFormat,
 						pageUrl,
 						referer: pageUrl,
 						fileName,
 						ext: fmt.ext,
-						threads: 8
+						queuedAt: Date.now()
 					};
 					safeSendMessage({ type: 'VELOCE_NEW_DOWNLOAD', payload }, (resp) => {
 						if (!resp?.ok) {
@@ -1692,7 +1681,7 @@
 								return;
 							}
 							interceptLog('step 7: FAILED — coordinator not reached', { resp });
-							showVeloceToast('Veloce: backend offline — run desktop or: cd backend && pnpm dev', true);
+							showVeloceToast('Veloce: backend offline — run desktop or: veloce start', true);
 							return;
 						}
 						interceptLog('step 7: download queued OK', { fileName, directUrl: fmt.url });
@@ -1707,12 +1696,12 @@
 		}
 	}
 
-	function showFormatsInMenu(menu, closeBtn, formats, url, loading) {
+	function showFormatsInMenu(menu, closeBtn, formats, url, loading, anchor) {
 		if (loading) loading.stop();
 		const pageUrl = location.href.split('#')[0];
 		const named = applyInstagramPageNames(formats, url);
 		appendPlaylistDownloadOption(menu, closeBtn, pageUrl);
-		renderFormatButtons(menu, closeBtn, named, url);
+		renderFormatButtons(menu, closeBtn, named, url, anchor);
 	}
 
 	/**
@@ -1813,7 +1802,7 @@
 
 		if (preloadedFormats?.length) {
 			interceptLog('step E2: preloaded formats (no yt-dlp)', { count: preloadedFormats.length, labels: preloadedFormats.map((f) => f.label) });
-			showFormatsInMenu(menu, closeBtn, preloadedFormats, url || pageUrl);
+			showFormatsInMenu(menu, closeBtn, preloadedFormats, url || pageUrl, null, anchor);
 			return;
 		}
 
@@ -1841,11 +1830,10 @@
 			return;
 		}
 
-		interceptLog('step F: loading formats (peek → LIST_FORMATS)', { badgeKey, url });
+		interceptLog('step F: loading formats', { badgeKey, url });
 		const loading = showLoadingStatus(menu, closeBtn);
 		pendingMenuUrl = badgeKey;
 		pendingMenuEpoch = epoch;
-		eagerPrefetch(url);
 
 		const finishWithFormats = (formats, fromCache = false) => {
 			if (epoch !== menuEpoch || !openMenu || pendingMenuUrl !== badgeKey) return;
@@ -1882,48 +1870,16 @@
 			busyPort = safeConnect('veloce-busy');
 		}
 
-		// Background SW may already have formats from prefetch — show instantly without a new yt-dlp run.
-		safeSendMessage({ type: 'VELOCE_PEEK_FORMATS', url: badgeKey }, (peek) => {
-			interceptLog('step F1: peek response', { badgeKey, hit: !!peek?.formats?.length, count: peek?.formats?.length ?? 0 });
-			if (peek?.formats?.length) {
-				if (busyPort) {
-					try { busyPort.disconnect(); } catch { /* ignore */ }
-					busyPort = null;
-				}
-				finishWithFormats(peek.formats, true);
-				return;
+		// The background already checks its prefetch cache before making this request.
+		safeSendMessage({ type: 'VELOCE_LIST_FORMATS', url: badgeKey, force: true }, (resp) => {
+			if (busyPort) {
+				try { busyPort.disconnect(); } catch { /* ignore */ }
 			}
-
-			if (!extensionAlive()) {
-				interceptLog('step F1: ABORT — extension invalidated (refresh page)', { badgeKey });
-				if (busyPort) {
-					try { busyPort.disconnect(); } catch { /* ignore */ }
-				}
-				finishWithError('Veloce was updated — refresh this page (F5).');
-				return;
+			if (resp?.formats?.length) {
+				finishWithFormats(resp.formats, !!resp.cached);
+			} else {
+				finishWithError(resp?.error || (extensionDead ? 'Veloce was updated — refresh this page (F5).' : undefined));
 			}
-
-			interceptLog('step F2: LIST_FORMATS force=true', { badgeKey });
-			safeSendMessage({ type: 'VELOCE_LIST_FORMATS', url: badgeKey, force: true }, (resp) => {
-				interceptLog('step G: LIST_FORMATS response', {
-					badgeKey,
-					type: resp?.type,
-					count: resp?.formats?.length ?? 0,
-					cached: !!resp?.cached,
-					error: resp?.error
-				});
-				if (busyPort) {
-					try { busyPort.disconnect(); } catch { /* ignore */ }
-					busyPort = null;
-				}
-				if (epoch !== menuEpoch || !openMenu || pendingMenuUrl !== badgeKey) return;
-
-				if (resp?.type === 'FORMATS_ERROR' || !resp?.formats?.length) {
-					finishWithError(resp?.error);
-					return;
-				}
-				finishWithFormats(resp.formats, !!resp?.cached);
-			});
 		});
 	}
 
@@ -2114,9 +2070,10 @@
 		e.preventDefault();
 		e.stopPropagation();
 		const pageUrl = location.href.split('#')[0];
-		const preloaded = (a.hasAttribute('download') || FILE_EXT.test(href)) && !isInterceptTrapUrl(href)
+		const mediafireFormats = mf?.formatsForAnchor?.(a);
+		const preloaded = mediafireFormats || ((a.hasAttribute('download') || FILE_EXT.test(href)) && !isInterceptTrapUrl(href)
 			? (omni?.renameInterceptFormats?.(formatsFromDownloadAnchor(a)) || formatsFromDownloadAnchor(a))
-			: null;
+			: null);
 		const listUrl = resolveInterceptListUrl(pageUrl, resolveDownloadUrl(href, a) || href);
 		interceptLog('step 2: opening format menu from link click', { listUrl, preloaded: !!preloaded });
 		openFormatMenu(listUrl, a, a, preloaded || undefined, {
@@ -2125,21 +2082,18 @@
 		});
 	}, true);
 
-	let scanTimer = null;
-	let pendingMutations = [];
-
 	function scheduleScan() {
 		if (!captureActive()) return;
-		clearTimeout(scanTimer);
+		if (scanTimer !== null) return;
 		let debounceMs = 200;
 		for (const h of siteHandlers) {
 			const ms = h.getScanDebounceMs?.();
 			if (ms != null) debounceMs = ms;
 		}
 		scanTimer = setTimeout(() => {
-			if (!captureActive()) return;
 			scanTimer = null;
-			cullBackgroundBadges();
+			if (!captureActive()) return;
+			pruneBadges();
 			watchBudget = 80;
 			for (const h of siteHandlers) {
 				const budget = h.getWatchBudget?.();
@@ -2194,29 +2148,6 @@
 		}
 		if (captureActive()) scan();
 	});
-	const badgeLayoutTimer = setInterval(() => {
-		if (!captureActive()) return;
-		cullBackgroundBadges();
-		scheduleBadgeLayout();
-	}, 800);
-	teardownFns.push(() => clearInterval(badgeLayoutTimer));
-
-	document.addEventListener('visibilitychange', () => {
-		if (document.hidden) {
-			if (suspendTimer) {
-				clearTimeout(suspendTimer);
-				suspendTimer = null;
-			}
-			isForegroundTab = false;
-			suspendCapture();
-		} else {
-			isForegroundTab = true;
-			if (!extensionDead) connectTabPort();
-			scan();
-		}
-	});
-	if (!extensionDead) connectTabPort();
-
 	initSiteHandlers({
 		captureActive,
 		placeBadge,
@@ -2264,22 +2195,22 @@
 	mf?.hookNavigation?.();
 	tt?.hookNavigation?.();
 
-	if (!document.hidden) scan();
-	const observer = new MutationObserver((mutations) => {
+	captureObserver = new MutationObserver((mutations) => {
 		if (!captureActive()) return;
-		pendingMutations.push(...mutations);
-		scheduleScan();
+		for (const mutation of mutations) {
+			if (mutation.type === 'attributes' && (
+				!mf?.isFilePage?.() ||
+				!mutation.target.closest?.('#downloadButton, #click_download, .download_link, .dl-info, #download-btn, .download-section, .dl-btn-wrap')
+			)) continue;
+			pendingMutations.push(mutation);
+		}
+		if (pendingMutations.length) scheduleScan();
 	});
-	observer.observe(document.documentElement, { childList: true, subtree: true });
-	teardownFns.push(() => observer.disconnect());
-	const pruneBadgesTimer = setInterval(pruneBadges, 30000);
-	teardownFns.push(() => clearInterval(pruneBadgesTimer));
+	requestForegroundState();
 
 	window.__veloceContentTeardown = () => {
 		extensionDead = true;
 		stopExtensionTimers();
-		try { tabPort?.disconnect(); } catch { /* ignore */ }
-		tabPort = null;
 		for (const fn of teardownFns) {
 			try { fn(); } catch { /* ignore */ }
 		}

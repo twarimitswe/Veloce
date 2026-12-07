@@ -35,7 +35,6 @@
 		let lastReelsWatchKey = '';
 		let lastReelsWatchUrl = '';
 		let previousReelsWatchUrl = '';
-		let igViewerPoll = null;
 		let igScrollTimer = null;
 
 		function isHost() {
@@ -503,28 +502,6 @@
 			}
 		}
 
-		function startViewerPoll() {
-			if (igViewerPoll) return;
-			if (!isStoriesPage() && !isPostPage() && !isReelsViewerPage()) return;
-			igViewerPoll = setInterval(() => {
-				if (!captureActive() || !isHost()) {
-					stopViewerPoll();
-					return;
-				}
-				if (isStoriesPage()) processStoryViewer();
-				else if (isPostPage()) processPostPage();
-				else if (isReelsViewerPage()) processReelsViewer();
-				else stopViewerPoll();
-			}, 500);
-		}
-
-		function stopViewerPoll() {
-			if (igViewerPoll) {
-				clearInterval(igViewerPoll);
-				igViewerPoll = null;
-			}
-		}
-
 		function processFeedArticle(article) {
 			if (!captureActive() || !article || isStoriesPage()) return null;
 
@@ -642,7 +619,6 @@
 
 		function resetCapture() {
 			closeMenu();
-			stopViewerPoll();
 			lastStoryBadgeKey = null;
 			lastPostBadgeKey = null;
 			lastReelsBadgeKey = null;
@@ -666,6 +642,10 @@
 				if (captureActive()) ctx.invokeScan?.();
 			};
 			window.addEventListener('popstate', onRoute);
+			window.navigation?.addEventListener('currententrychange', onRoute);
+			document.addEventListener('playing', (event) => {
+				if (event.target?.tagName === 'VIDEO' && isReelsViewerPage()) processReelsViewer();
+			}, true);
 			const push = history.pushState.bind(history);
 			const replace = history.replaceState.bind(history);
 			history.pushState = (...args) => { push(...args); onRoute(); };
@@ -831,12 +811,10 @@
 			if (!isHost()) return false;
 			if (isPostPage()) {
 				scanPostPage();
-				startViewerPoll();
 				return true;
 			}
 			if (isReelsViewerPage()) {
 				scanReelsViewer();
-				startViewerPoll();
 				return true;
 			}
 			if (!isStoriesPage()) {
@@ -844,7 +822,6 @@
 				return true;
 			}
 			scanStoryViewer();
-			startViewerPoll();
 			return true;
 		}
 
@@ -862,17 +839,14 @@
 			if (!isHost()) return false;
 			if (isStoriesPage()) {
 				scanStoryViewer();
-				startViewerPoll();
 				return true;
 			}
 			if (isPostPage()) {
 				scanPostPage();
-				startViewerPoll();
 				return true;
 			}
 			if (isReelsViewerPage()) {
 				scanReelsViewer();
-				startViewerPoll();
 				return true;
 			}
 			for (const node of nodes) {
@@ -926,7 +900,6 @@
 			scheduleScrollScan,
 			resetCapture,
 			hookNavigation,
-			startViewerPoll,
 			scanStoryViewer: scanStoryViewer,
 			scanPostPage
 		};

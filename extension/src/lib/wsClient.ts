@@ -3,6 +3,7 @@ import { writable } from 'svelte/store';
 export const isConnected = writable(false);
 export const selectedDirectory = writable<string | null>(null);
 export const pickerError = writable<string | null>(null);
+export const downloadActionError = writable<string | null>(null);
 export const interceptEnabled = writable(true);
 
 export interface PlaylistFormatSettings {
@@ -34,34 +35,19 @@ export interface DownloadItem {
 	etaSecs: number;
 	error?: string;
 	updatedAt: number;
-	order: number;
+	queuedAt?: number;
 	isPlaylist?: boolean;
+	playlistCurrent?: number;
+	playlistTotal?: number;
+}
+
+export interface PlaylistTrack {
+	index: number;
+	title: string;
+	status: DownloadStatus;
 }
 
 export const downloads = writable<Record<string, DownloadItem>>({});
-
-// Monotonic counter assigned once per download (on first sight) and never changed,
-// so progress updates can't reorder the queue.
-let orderSeq = 0;
-const orderById = new Map<string, number>();
-
-function orderFor(id: string): number {
-	let o = orderById.get(id);
-	if (o === undefined) {
-		o = orderSeq++;
-		orderById.set(id, o);
-	}
-	return o;
-}
-
-/** Rebuild the store from a backend snapshot while preserving stable per-id order. */
-function setDownloadsFromSnapshot(entries: Record<string, DownloadItem>) {
-	const map: Record<string, DownloadItem> = {};
-	for (const [id, d] of Object.entries(entries)) {
-		map[id] = { ...d, id, order: orderFor(id) };
-	}
-	downloads.set(map);
-}
 
 function upsertDownload(id: string, patch: Partial<DownloadItem>) {
 	downloads.update((map) => {
@@ -73,11 +59,9 @@ function upsertDownload(id: string, patch: Partial<DownloadItem>) {
 			total: 0,
 			speedBps: 0,
 			etaSecs: 0,
-			updatedAt: Date.now(),
-			order: orderFor(id)
+			updatedAt: Date.now()
 		};
-		// Never let an incoming patch overwrite the stable order.
-		return { ...map, [id]: { ...prev, ...patch, order: prev.order, updatedAt: Date.now() } };
+		return { ...map, [id]: { ...prev, ...patch, updatedAt: Date.now() } };
 	});
 }
 
@@ -100,6 +84,7 @@ function chromeSend<T>(msg: object): Promise<T> {
 class VeloceWebSocketClient {
 	private keepalivePort: { disconnect(): void } | null = null;
 	private listening = false;
+	private downloadRevision = 0;
 
 	private handleRuntimeMessage(msg: { type?: string; [key: string]: unknown }) {
 		switch (msg.type) {
@@ -109,17 +94,20 @@ class VeloceWebSocketClient {
 					selectedDirectory.set((msg.selectedDirectory as string | null) ?? null);
 				}
 				if (msg.downloads && typeof msg.downloads === 'object') {
-					setDownloadsFromSnapshot(msg.downloads as Record<string, DownloadItem>);
+					this.downloadRevision++;
+					downloads.set(msg.downloads as Record<string, DownloadItem>);
 				}
 				break;
 			case 'VELOCE_DOWNLOAD_UPDATE':
 				if (msg.download) {
 					const d = msg.download as DownloadItem;
+					this.downloadRevision++;
 					upsertDownload(d.id, d);
 				}
 				break;
 			case 'VELOCE_DOWNLOAD_REMOVED':
 				if (msg.downloadId) {
+					this.downloadRevision++;
 					downloads.update((m) => {
 						const next = { ...m };
 						delete next[msg.downloadId as string];
@@ -133,6 +121,9 @@ class VeloceWebSocketClient {
 				break;
 			case 'VELOCE_PICKER_ERROR':
 				pickerError.set((msg.error as string) ?? 'Folder picker unavailable.');
+				break;
+			case 'VELOCE_FILE_ACTION_ERROR':
+				downloadActionError.set((msg.error as string) ?? 'Could not open the saved file.');
 				break;
 			case 'VELOCE_SETTINGS':
 				if (msg.settings) settings.set(msg.settings as VeloceSettings);
@@ -163,13 +154,14 @@ class VeloceWebSocketClient {
 			isConnected.set(!!r.veloce_connected);
 		});
 
+		const downloadRevision = this.downloadRevision;
 		void chromeSend<{ connected: boolean; downloads: Record<string, DownloadItem>; selectedDirectory: string | null; settings: VeloceSettings | null }>({
 			type: 'VELOCE_CONNECT'
 		}).then((state) => {
 			isConnected.set(!!state?.connected);
 			if (state?.selectedDirectory) selectedDirectory.set(state.selectedDirectory);
-			if (state?.downloads) {
-				setDownloadsFromSnapshot(state.downloads);
+			if (state?.downloads && downloadRevision === this.downloadRevision) {
+				downloads.set(state.downloads);
 			}
 			if (state?.settings) settings.set(state.settings);
 		}).catch(() => {
@@ -197,13 +189,29 @@ class VeloceWebSocketClient {
 		void chromeSend({ type: 'VELOCE_CONTROL', action: 'CANCEL_DOWNLOAD', downloadId: id });
 	}
 	removeDownload(id: string) {
-		void chromeSend({ type: 'VELOCE_CONTROL', action: 'REMOVE_DOWNLOAD', downloadId: id });
+		downloadActionError.set(null);
+		void chromeSend<{ ok: boolean }>({ type: 'VELOCE_CONTROL', action: 'REMOVE_DOWNLOAD', downloadId: id })
+			.then((response) => {
+				if (!response?.ok) throw new Error();
+			})
+			.catch(() => downloadActionError.set('Could not remove the item. Check the coordinator connection and try again.'));
 	}
 	openFile(id: string) {
+		downloadActionError.set(null);
 		void chromeSend({ type: 'VELOCE_CONTROL', action: 'OPEN_FILE', downloadId: id });
 	}
 	revealFile(id: string) {
+		downloadActionError.set(null);
 		void chromeSend({ type: 'VELOCE_CONTROL', action: 'REVEAL_FILE', downloadId: id });
+	}
+
+	playlistTracks(id: string) {
+		return chromeSend<PlaylistTrack[] | null>({ type: 'VELOCE_PLAYLIST_TRACKS', downloadId: id });
+	}
+
+	openPlaylistTrack(id: string, index: number) {
+		downloadActionError.set(null);
+		void chromeSend({ type: 'VELOCE_OPEN_PLAYLIST_TRACK', downloadId: id, index });
 	}
 
 	requestDirectoryPicker() {

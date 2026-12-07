@@ -4,14 +4,15 @@
 
 const WS_URL = 'ws://127.0.0.1:14921/ws';
 const RECONNECT_MS = 2000;
-const PING_MS = 25000;
+const RECONNECT_MAX_MS = 30000;
 /** Delay CLOSE notify so a fast reconnect does not flash "disconnected" in the UI/logs. */
 const CLOSE_NOTIFY_MS = 2500;
 
 let ws = null;
 let reconnectTimer = null;
-let pingTimer = null;
 let closeNotifyTimer = null;
+let reconnectDelay = RECONNECT_MS;
+let wasConnected = false;
 let connectGen = 0;
 
 function audit(_event, _detail = '') {
@@ -20,7 +21,7 @@ function audit(_event, _detail = '') {
 
 function notify(type, extra = {}) {
 	try {
-		chrome.runtime.sendMessage({ type, ...extra });
+		chrome.runtime.sendMessage({ type, ...extra }).catch(() => {});
 	} catch { /* background may be asleep */ }
 }
 
@@ -42,33 +43,17 @@ function scheduleCloseNotify() {
 	}, CLOSE_NOTIFY_MS);
 }
 
-function stopPing() {
-	if (pingTimer) {
-		clearInterval(pingTimer);
-		pingTimer = null;
-	}
-}
-
-function startPing() {
-	stopPing();
-	pingTimer = setInterval(() => {
-		if (ws?.readyState === WebSocket.OPEN) {
-			try {
-				ws.send(JSON.stringify({ type: 'PING' }));
-			} catch { /* ignore */ }
-		}
-	}, PING_MS);
-}
-
 function scheduleReconnect() {
 	clearTimeout(reconnectTimer);
-	reconnectTimer = setTimeout(connect, RECONNECT_MS);
+	reconnectTimer = setTimeout(connect, reconnectDelay);
+	reconnectDelay = Math.min(reconnectDelay * 2, RECONNECT_MAX_MS);
 }
 
 function connect() {
 	if (ws?.readyState === WebSocket.OPEN) return;
 	if (ws?.readyState === WebSocket.CONNECTING) return;
 	if (ws?.readyState === WebSocket.CLOSING) return;
+	clearTimeout(reconnectTimer);
 
 	const gen = ++connectGen;
 	audit('WS_CONNECTING', `gen=${gen}`);
@@ -84,9 +69,10 @@ function connect() {
 	ws.onopen = () => {
 		if (gen !== connectGen) return;
 		cancelCloseNotify();
+		reconnectDelay = RECONNECT_MS;
+		wasConnected = true;
 		audit('WS_OPEN', `gen=${gen}`);
 		notify('VELOCE_WS_OPEN');
-		startPing();
 	};
 
 	ws.onmessage = (event) => {
@@ -98,8 +84,10 @@ function connect() {
 		if (gen !== connectGen) return;
 		audit('WS_ONCLOSE', `gen=${gen} code=${ev.code}`);
 		ws = null;
-		stopPing();
-		scheduleCloseNotify();
+		if (wasConnected) {
+			wasConnected = false;
+			scheduleCloseNotify();
+		}
 		scheduleReconnect();
 	};
 

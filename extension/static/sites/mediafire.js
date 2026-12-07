@@ -17,12 +17,9 @@
 			clipRectToViewport,
 			closeMenu,
 			resetScanStateDeep,
-			watchElement,
-			eagerPrefetch,
 			invokeScan
 		} = ctx;
 
-		let filePagePoll = null;
 		let lastBadgeKey = null;
 
 		function isHost() {
@@ -127,13 +124,24 @@
 			if (!href || href.startsWith('#') || href.startsWith('javascript:')) {
 				return a?.id === 'downloadButton' || a?.id === 'click_download';
 			}
-			if (isFilePage(href) || isCdnDownloadUrl(href)) return true;
-			return true;
+			return isFilePage(href) || isCdnDownloadUrl(href);
 		}
 
 		function shouldPrefetchUrl(url) {
 			if (!isHost()) return null;
-			return !!canonicalFilePageUrl(url);
+			return !canonicalFilePageUrl(url);
+		}
+
+		function formatsForAnchor(anchor) {
+			const page = canonicalFilePageUrl();
+			const href = anchor?.href;
+			if (!page || !isCdnDownloadUrl(href)) return null;
+			const parts = new URL(href).pathname.split('/').filter(Boolean);
+			if (parts.at(-2) !== new URL(page).pathname.split('/')[2]) return null;
+			let fileName = parts.at(-1) || 'download';
+			try { fileName = decodeURIComponent(fileName.replace(/\+/g, ' ')); } catch { /* keep encoded name */ }
+			const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')) : '';
+			return [{ id: 'mediafire', url: href, fileName, label: fileName, ext, source: 'mediafire', kind: 'direct' }];
 		}
 
 		function processFilePage() {
@@ -151,55 +159,16 @@
 			lastBadgeKey = urlKey;
 
 			if (!shouldAttemptBadge?.(urlKey, anchor)) return null;
-			if (anchor.getAttribute(SCANNED_ATTR) && badges.has(urlKey)) {
-				stopFilePagePoll();
-				return url;
-			}
+			if (anchor.getAttribute(SCANNED_ATTR) && badges.has(urlKey)) return url;
 
-			const placed = placeBadge(url, anchor, url, true);
+			const placed = placeBadge(url, anchor, url);
 			if (!placed) return null;
 			anchor.setAttribute(SCANNED_ATTR, '1');
-			stopFilePagePoll();
 			return url;
-		}
-
-		function scanFilePage() {
-			if (!captureActive() || !isFilePage()) return;
-			processFilePage();
-			for (const a of document.querySelectorAll('a[href]')) {
-				if (shouldWatchLink(a)) watchElement(a);
-			}
-		}
-
-		function startFilePagePoll() {
-			if (filePagePoll) return;
-			if (!isFilePage()) return;
-			const url = canonicalFilePageUrl();
-			const anchor = url && findDownloadAnchor();
-			if (anchor?.getAttribute(SCANNED_ATTR) && badges.has(normalizeBadgeKey(url))) return;
-			filePagePoll = setInterval(() => {
-				if (!captureActive() || !isHost()) {
-					stopFilePagePoll();
-					return;
-				}
-				if (!isFilePage()) {
-					stopFilePagePoll();
-					return;
-				}
-				processFilePage();
-			}, 600);
-		}
-
-		function stopFilePagePoll() {
-			if (filePagePoll) {
-				clearInterval(filePagePoll);
-				filePagePoll = null;
-			}
 		}
 
 		function resetCapture() {
 			closeMenu();
-			stopFilePagePoll();
 			lastBadgeKey = null;
 			dismissedBadges?.clear?.();
 			for (const key of [...badgeKeys]) removeBadge(key);
@@ -218,6 +187,7 @@
 				if (captureActive()) invokeScan?.();
 			};
 			window.addEventListener('popstate', onRoute);
+			window.navigation?.addEventListener('currententrychange', onRoute);
 			const push = history.pushState.bind(history);
 			const replace = history.replaceState.bind(history);
 			history.pushState = (...args) => { push(...args); onRoute(); };
@@ -227,10 +197,7 @@
 		function scan() {
 			if (!isHost()) return false;
 			if (!isFilePage()) return false;
-			scanFilePage();
-			startFilePagePoll();
-			const url = canonicalFilePageUrl();
-			if (url) eagerPrefetch(url);
+			processFilePage();
 			return true;
 		}
 
@@ -242,8 +209,7 @@
 
 		function handleMutationNodes(nodes) {
 			if (!isHost() || !isFilePage()) return false;
-			scanFilePage();
-			startFilePagePoll();
+			processFilePage();
 			return true;
 		}
 
@@ -268,6 +234,7 @@
 			isElementForeground,
 			shouldWatchLink,
 			shouldPrefetchUrl,
+			formatsForAnchor,
 			processFilePage,
 			processMediaElement,
 			scan,

@@ -1,19 +1,21 @@
-// Veloce background service worker — sole owner of the WebSocket to the Local Coordinator.
-// Popup and content scripts route through here so only one connection exists.
+// Route popup and tab events through the coordinator WebSocket held offscreen.
 
 const WS_URL = 'ws://127.0.0.1:14921/ws';
 const RECONNECT_BASE_MS = 2000;
 const RECONNECT_MAX_MS = 30000;
 
 let ws = null;
-let connected = false;
+let connected = null;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_BASE_MS;
 let wsPingTimer = null;
 const livePorts = new Set();
+const connectionWaiters = new Set();
 /** Tab id of the active tab in the last-focused window — only it gets badges/prefetch. */
 let foregroundTabId = null;
-let previousForegroundTabId = null;
+let foregroundRefresh = null;
+const savedForegroundTab = chrome.storage.session.get('veloce_foreground_tab')
+	.then((state) => state.veloce_foreground_tab ?? null, () => null);
 
 const CONTENT_SCRIPT_FILES = [
 	'sites/registry.js',
@@ -27,6 +29,7 @@ const downloads = {};
 let selectedDirectory = null;
 let settings = null;
 const pendingFormatRequests = new Map(); // requestId -> { sendResponse, url? }
+const pendingPlaylistTracks = new Map();
 const NOTIF_ICON = 'icons/icon-128.png';
 
 /**
@@ -67,15 +70,6 @@ const WS_PING_MS = 25000;
 /** True when the offscreen document (or legacy SW socket) is linked to the coordinator. */
 let useOffscreenWs = false;
 let coordinatorConnectInFlight = null;
-let offscreenHealthTimer = null;
-
-/** Backstop between user-triggered connectCoordinator() calls — the 1-min keepalive alarm alone can leave a dead offscreen socket undetected for up to 60s. */
-function startOffscreenHealthCheck() {
-	if (offscreenHealthTimer) return;
-	offscreenHealthTimer = setInterval(() => {
-		if (useOffscreenWs) void connectCoordinator();
-	}, WS_PING_MS);
-}
 
 function retireLegacySocket() {
 	if (!ws) return;
@@ -193,35 +187,35 @@ function isForegroundTab(tabId) {
 	return tabId != null && tabId === foregroundTabId;
 }
 
-async function refreshForegroundTab() {
-	const prev = foregroundTabId;
-	try {
-		const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-		foregroundTabId = tab?.id ?? null;
-	} catch {
-		foregroundTabId = null;
-	}
-	broadcastForegroundState(prev);
-}
-
 function notifyTabForegroundState(tabId, active) {
 	if (tabId == null) return;
-	const msg = { type: 'VELOCE_FOREGROUND_STATE', active };
-	chrome.tabs.sendMessage(tabId, msg).catch(() => {});
-	for (const port of livePorts) {
-		if (port.name !== 'veloce-tab' || port.sender?.tab?.id !== tabId) continue;
-		try { port.postMessage(msg); } catch { /* ignore */ }
-	}
+	chrome.tabs.sendMessage(tabId, { type: 'VELOCE_FOREGROUND_STATE', active }).catch(() => {});
 }
 
-/** Only the active tab (and the tab that just lost focus) are notified — not every open tab. */
-function broadcastForegroundState(previousId = previousForegroundTabId) {
-	previousForegroundTabId = foregroundTabId;
-	const targets = new Set();
-	if (foregroundTabId != null) targets.add(foregroundTabId);
-	if (previousId != null && previousId !== foregroundTabId) targets.add(previousId);
-	for (const tabId of targets) {
-		notifyTabForegroundState(tabId, tabId === foregroundTabId);
+function refreshForegroundTab() {
+	const refresh = chrome.tabs.query({ active: true, lastFocusedWindow: true })
+		.then(([tab]) => tab?.id ?? null, () => null)
+		.then(async (tabId) => {
+			const previousId = foregroundTabId ?? await savedForegroundTab;
+			if (foregroundRefresh !== refresh) return foregroundRefresh;
+			foregroundRefresh = null;
+			foregroundTabId = tabId;
+			if (previousId !== tabId) {
+				void chrome.storage.session.set({ veloce_foreground_tab: tabId }).catch(() => {});
+				prefetchQueue.length = 0;
+				prefetchQueued.clear();
+				notifyTabForegroundState(previousId, false);
+				notifyTabForegroundState(tabId, true);
+			}
+		});
+	foregroundRefresh = refresh;
+	return refresh;
+}
+
+async function prefetchForForegroundTab(tabId, callback) {
+	if (foregroundRefresh) await foregroundRefresh;
+	if (isForegroundTab(tabId)) {
+		callback();
 	}
 }
 
@@ -251,9 +245,7 @@ async function reinjectContentOnActiveTab() {
 }
 
 function drainPrefetchQueue() {
-	if (!hasLiveClients()) return;
 	if (foregroundTabId == null) return;
-	connectWs();
 	while (prefetchRunning < PREFETCH_LIMIT && prefetchQueue.length > 0) {
 		const url = prefetchQueue.shift();
 		prefetchQueued.delete(url);
@@ -315,6 +307,8 @@ function broadcastToExtension(msg) {
 	chrome.runtime.sendMessage(msg).catch(() => {});
 }
 
+const COMPLETION_NOTIFICATION_PREFIX = 'veloce-done-';
+
 function notify(id, title, message) {
 	if (!chrome.notifications) return;
 	try {
@@ -327,7 +321,20 @@ function notify(id, title, message) {
 	} catch { /* notifications may be unavailable */ }
 }
 
+async function revealCompletedDownload(notificationId) {
+	if (!notificationId.startsWith(COMPLETION_NOTIFICATION_PREFIX)) return;
+	const downloadId = notificationId.slice(COMPLETION_NOTIFICATION_PREFIX.length);
+	if (downloadId && await sendDownloadControl('REVEAL_FILE', downloadId)) {
+		await chrome.notifications.clear(notificationId);
+	}
+}
+
+chrome.notifications?.onClicked.addListener(revealCompletedDownload);
+
 function setConnected(val) {
+	if (val) {
+		for (const ready of connectionWaiters) ready(true);
+	}
 	if (connected === val) return;
 	connected = val;
 	chrome.storage.local.set({ veloce_connected: val });
@@ -335,6 +342,7 @@ function setConnected(val) {
 }
 
 function upsertDownload(id, patch) {
+	if (!id || removedDownloads.has(id)) return;
 	const prev = downloads[id] ?? {
 		id,
 		fileName: 'Unknown file',
@@ -345,40 +353,62 @@ function upsertDownload(id, patch) {
 		etaSecs: 0,
 		updatedAt: Date.now()
 	};
-	downloads[id] = { ...prev, ...patch, updatedAt: Date.now() };
+	const next = { ...prev, ...patch, updatedAt: Date.now() };
+	if (next.status === 'failed' || next.status === 'cancelled') next.status = 'error';
+	downloads[id] = next;
 	broadcastToExtension({ type: 'VELOCE_DOWNLOAD_UPDATE', download: downloads[id] });
+}
+
+const removedDownloads = new Set();
+
+function forgetDownload(id) {
+	if (!id) return;
+	removedDownloads.add(id);
+	if (removedDownloads.size > 500) removedDownloads.delete(removedDownloads.values().next().value);
+	delete downloads[id];
+	broadcastToExtension({ type: 'VELOCE_DOWNLOAD_REMOVED', downloadId: id });
 }
 
 function handleWsMessage(data) {
 	switch (data.type) {
 		case 'DOWNLOAD_SNAPSHOT':
 			if (Array.isArray(data.downloads)) {
+				const snapshot = {};
 				for (const d of data.downloads) {
+					if (!d.downloadId || removedDownloads.has(d.downloadId)) continue;
 					const raw = d.status ?? 'queued';
 					const status = raw === 'failed' || raw === 'cancelled' ? 'error' : raw;
 					const prev = downloads[d.downloadId];
 					const downloaded = d.downloaded ?? prev?.downloaded ?? 0;
 					const total = d.total ?? prev?.total ?? 0;
-					upsertDownload(d.downloadId, {
+					snapshot[d.downloadId] = {
+						id: d.downloadId,
 						fileName: d.fileName ?? prev?.fileName ?? 'Unknown file',
 						status,
 						downloaded,
 						total,
-						speedBps: 0,
-						etaSecs: 0,
+						speedBps: status === 'downloading' ? (prev?.speedBps ?? 0) : 0,
+						etaSecs: status === 'downloading' ? (prev?.etaSecs ?? 0) : 0,
 						error:
 							status === 'error'
-								? d.error || 'Download failed — click Retry'
+								? d.error || prev?.error || 'Download failed — click Retry'
 								: undefined,
-						isPlaylist: d.isPlaylist === true
-					});
+						isPlaylist: d.isPlaylist === true,
+						playlistCurrent: d.playlistCurrent,
+						playlistTotal: d.playlistTotal,
+						queuedAt: d.queuedAt ?? prev?.queuedAt ?? 0
+					};
 				}
+				for (const id of Object.keys(downloads)) delete downloads[id];
+				Object.assign(downloads, snapshot);
+				broadcastToExtension({ type: 'VELOCE_STATE', connected, downloads, selectedDirectory });
 			}
 			break;
 		case 'DOWNLOAD_ACK':
 			upsertDownload(data.downloadId, {
 				fileName: data.fileName,
 				status: data.status ?? 'queued',
+				queuedAt: data.queuedAt ?? downloads[data.downloadId]?.queuedAt ?? Date.now(),
 				error: undefined,
 				speedBps: 0,
 				etaSecs: 0
@@ -411,7 +441,7 @@ function handleWsMessage(data) {
 				etaSecs: 0,
 				error: undefined
 			});
-			notify(`veloce-done-${data.downloadId}`, 'Download complete', name);
+			notify(COMPLETION_NOTIFICATION_PREFIX + data.downloadId, 'Download complete', name);
 			break;
 		}
 		case 'DOWNLOAD_PAUSED':
@@ -419,14 +449,12 @@ function handleWsMessage(data) {
 			break;
 		case 'DOWNLOAD_CANCELLED': {
 			const name = downloads[data.downloadId]?.fileName ?? 'Download';
-			delete downloads[data.downloadId];
 			broadcastToExtension({ type: 'VELOCE_DOWNLOAD_CANCELLED', fileName: name });
-			broadcastToExtension({ type: 'VELOCE_DOWNLOAD_REMOVED', downloadId: data.downloadId });
+			forgetDownload(data.downloadId);
 			break;
 		}
 		case 'DOWNLOAD_REMOVED':
-			delete downloads[data.downloadId];
-			broadcastToExtension({ type: 'VELOCE_DOWNLOAD_REMOVED', downloadId: data.downloadId });
+			forgetDownload(data.downloadId);
 			break;
 		case 'DOWNLOAD_ERROR': {
 			const name = downloads[data.downloadId]?.fileName ?? 'Download';
@@ -439,6 +467,12 @@ function handleWsMessage(data) {
 			notify(`veloce-err-${data.downloadId ?? Date.now()}`, 'Download failed', `${name}: ${data.error ?? 'Unknown error'}`);
 			break;
 		}
+		case 'FILE_ACTION_ERROR': {
+			const error = data.error || 'Could not open the saved file.';
+			broadcastToExtension({ type: 'VELOCE_FILE_ACTION_ERROR', error });
+			notify('veloce-file-action-error', 'Could not show file', error);
+			break;
+		}
 		case 'SETTINGS':
 			settings = data.settings ?? null;
 			broadcastToExtension({ type: 'VELOCE_SETTINGS', settings });
@@ -449,6 +483,9 @@ function handleWsMessage(data) {
 				upsertDownload(data.playlistId, {
 					fileName: `${data.title || 'Playlist'} (0/${data.total} tracks)`,
 					status: 'queued',
+					queuedAt: data.queuedAt ?? Date.now(),
+					playlistCurrent: 0,
+					playlistTotal: data.total,
 					isPlaylist: true
 				});
 			}
@@ -457,29 +494,41 @@ function handleWsMessage(data) {
 			if (data.playlistId) {
 				upsertDownload(data.playlistId, {
 					fileName: data.fileName || 'Playlist',
-					status: data.status === 'cancelled' ? 'error' : (data.status || 'downloading'),
+					status: data.status || 'downloading',
 					downloaded: data.downloaded ?? 0,
 					total: data.totalBytes ?? 0,
 					speedBps: data.speedBps ?? 0,
 					etaSecs: data.etaSecs ?? 0,
 					isPlaylist: true,
+					playlistCurrent: data.current,
+					playlistTotal: data.total,
 					error: data.error
 				});
 			}
 			break;
 		case 'PLAYLIST_REMOVED':
 			if (data.playlistId) {
-				delete downloads[data.playlistId];
-				broadcastToExtension({ type: 'VELOCE_DOWNLOAD_REMOVED', downloadId: data.playlistId });
+				forgetDownload(data.playlistId);
 			}
 			break;
 		case 'PLAYLIST_FINISHED':
 			if (data.playlistId) {
 				const msg = `"${data.title || 'Playlist'}" done — ${data.completed ?? 0} saved, ${data.failed ?? 0} skipped`;
-				notify(`veloce-pl-done-${data.playlistId}`, 'Playlist finished', msg);
-				delete downloads[data.playlistId];
-				broadcastToExtension({ type: 'VELOCE_DOWNLOAD_REMOVED', downloadId: data.playlistId });
+				notify(COMPLETION_NOTIFICATION_PREFIX + data.playlistId, 'Playlist finished', msg);
+				upsertDownload(data.playlistId, {
+					fileName: data.title || 'Playlist',
+					status: 'completed',
+					playlistCurrent: data.total,
+					playlistTotal: data.total,
+					speedBps: 0,
+					etaSecs: 0,
+					isPlaylist: true,
+					error: undefined
+				});
 			}
+			break;
+		case 'PLAYLIST_TRACKS':
+			pendingPlaylistTracks.get(data.requestId)?.(data.tracks);
 			break;
 		case 'DIRECTORY_SELECTED':
 			selectedDirectory = data.payload?.path ?? null;
@@ -614,12 +663,13 @@ async function connectCoordinator() {
 	coordinatorConnectInFlight = (async () => {
 		const offscreen = await ensureOffscreenDocument();
 		if (offscreen) {
-			startOffscreenHealthCheck();
 			try {
 				const status = await chrome.runtime.sendMessage({ type: 'VELOCE_WS_STATUS' });
 				if (!status?.ready) {
-					await chrome.runtime.sendMessage({ type: 'VELOCE_WS_ENSURE' });
-				}
+					const ensured = await chrome.runtime.sendMessage({ type: 'VELOCE_WS_ENSURE' });
+					if (ensured?.ready) setConnected(true);
+					else if (connected === null) setConnected(false);
+				} else setConnected(true);
 			} catch { /* offscreen still starting */ }
 			return;
 		}
@@ -636,19 +686,16 @@ function connectWs() {
 
 function ensureConnected(maxWaitMs = 3000) {
 	return new Promise((resolve) => {
+		const finish = (ready) => {
+			connectionWaiters.delete(finish);
+			clearTimeout(deadline);
+			resolve(ready);
+		};
+		const deadline = setTimeout(() => finish(false), maxWaitMs);
+		connectionWaiters.add(finish);
 		void connectCoordinator().then(async () => {
-			if (await isCoordinatorLinkedAsync()) {
-				resolve(true);
-				return;
-			}
-			const start = Date.now();
-			const poll = async () => {
-				if (await isCoordinatorLinkedAsync()) resolve(true);
-				else if (Date.now() - start >= maxWaitMs) resolve(false);
-				else setTimeout(poll, 80);
-			};
-			poll();
-		});
+			if (connectionWaiters.has(finish) && await isCoordinatorLinkedAsync()) finish(true);
+		}, () => finish(false));
 	});
 }
 
@@ -760,6 +807,7 @@ async function enrichDownloadPayload(payload, tabId) {
 }
 
 async function startDownload(payload, tabId) {
+	payload = { ...payload, queuedAt: payload?.queuedAt ?? Date.now() };
 	interceptLog('step 6: queue download requested', {
 		fileName: payload?.fileName,
 		url: payload?.url,
@@ -768,9 +816,9 @@ async function startDownload(payload, tabId) {
 	const enriched = await enrichDownloadPayload(payload, tabId);
 	let linked = await ensureConnected(6000);
 	if (!linked) {
-		interceptLog('step 6b: FAILED — coordinator offline (run: cd backend && pnpm dev)');
-		console.error('[Veloce] Cannot download — coordinator offline. Start backend: cd backend && pnpm dev');
-		notify('veloce-offline', 'Veloce offline', 'Start the backend: cd backend && pnpm dev');
+		interceptLog('step 6b: FAILED — coordinator offline (run: veloce start)');
+		console.error('[Veloce] Cannot download — coordinator offline. Start backend: veloce start');
+		notify('veloce-offline', 'Veloce offline', 'Start the backend: veloce start');
 		return false;
 	}
 	let sent = await wsSendAsync({ type: 'NEW_DOWNLOAD', payload: enriched });
@@ -781,7 +829,7 @@ async function startDownload(payload, tabId) {
 	}
 	if (!sent) {
 		interceptLog('step 6b: FAILED — could not reach coordinator WebSocket');
-		console.error('[Veloce] WS send failed — reload extension and ensure pnpm dev is running on port 14921');
+		console.error('[Veloce] WS send failed — reload extension and ensure Veloce is running on port 14921');
 		notify('veloce-ws-fail', 'Veloce connection failed', 'Reload the extension and check backend on port 14921');
 		return false;
 	}
@@ -815,14 +863,15 @@ async function requestFormatsFromCoordinator(url, sendResponse, prefetch = false
 		sendResponse({ type: 'FORMATS_ERROR', error: 'Local Coordinator offline' });
 		return;
 	}
+	const timeoutMs = prefetch ? 22000 : 55000;
 	setTimeout(() => {
 		if (pendingFormatRequests.has(requestId)) {
-			traceFormats('WS TIMEOUT (22s)', { requestId, url: key, prefetch });
+			traceFormats('WS format timeout', { requestId, url: key, prefetch, timeoutMs });
 			inflightFormatUrls.delete(key);
 			pendingFormatRequests.delete(requestId);
 			sendResponse({ type: 'FORMATS_ERROR', error: 'Format list timed out' });
 		}
-	}, 22000);
+	}, timeoutMs);
 }
 
 async function listFormats(url, sendResponse, sender, force = false) {
@@ -864,10 +913,6 @@ async function listFormats(url, sendResponse, sender, force = false) {
 	await requestFormatsFromCoordinator(key, sendResponse, false, force);
 }
 
-function scheduleKeepaliveAlarm() {
-	chrome.alarms.create('veloce-keepalive', { periodInMinutes: 1 });
-}
-
 function interceptLog(step, detail) {
 	// Debug logging moved to Rust backend
 }
@@ -907,6 +952,16 @@ function isInterceptTrapUrl(url) {
 
 /** Pick the URL we ask the coordinator to list formats for. */
 function resolveInterceptListUrl(pageUrl, interceptUrl) {
+	try {
+		const page = new URL(pageUrl);
+		const file = new URL(interceptUrl);
+		if (/(^|\.)mediafire\.com$/i.test(page.hostname) &&
+			/^download\d+\.mediafire\.com$/i.test(file.hostname) &&
+			/^\/file\//i.test(page.pathname) &&
+			page.pathname.split('/')[2] === file.pathname.split('/').filter(Boolean).at(-2)) {
+			return pageUrl;
+		}
+	} catch { /* fall through */ }
 	if (interceptUrl && isInterceptableMediaUrl(interceptUrl) && !isInterceptTrapUrl(interceptUrl)) {
 		return interceptUrl;
 	}
@@ -980,7 +1035,7 @@ function extFromMime(mime) {
 /** Parse a data: URL in the service worker (no tab required). */
 function parseDataUrl(url) {
 	try {
-		const m = url.match(/^data:([^;,]*)(;base64)?,([\s\S]*)$/);
+		const m = url.match(/^data:([^;,]*)(;base64)?,([\s\S]*)$/i);
 		if (!m) return null;
 		const mime = m[1] || 'application/octet-stream';
 		const payload = m[3];
@@ -1035,6 +1090,7 @@ async function materializeBlobUrl(tabId, blobUrl) {
 }
 
 async function startBlobDownload({ base64, mime, fileName, baseDirectory, sourceUrl, pageUrl }) {
+	const queuedAt = Date.now();
 	const ok = await ensureConnected();
 	if (!ok) {
 		console.error('[Veloce] Cannot save blob — coordinator offline');
@@ -1051,8 +1107,9 @@ async function startBlobDownload({ base64, mime, fileName, baseDirectory, source
 			mime,
 			fileName: name,
 			baseDirectory,
-			sourceUrl: sourceUrl || pageUrl || 'blob:browser',
-			pageUrl
+			sourceUrl: /^data:/i.test(sourceUrl || '') ? 'blob:browser' : (sourceUrl || pageUrl || 'blob:browser'),
+			pageUrl,
+			queuedAt
 		}
 	});
 }
@@ -1060,6 +1117,8 @@ async function startBlobDownload({ base64, mime, fileName, baseDirectory, source
 // ── Intercept native browser downloads when coordinator is online ─────────────
 chrome.downloads.onCreated.addListener(async (item) => {
 	const url = item.url || item.finalUrl;
+	// Inline exports stay with Chrome unless the user explicitly sends them to Veloce.
+	if (!url || BROWSER_ONLY_URL.test(url) || BROWSER_ONLY_URL.test(item.finalUrl || '')) return;
 	interceptLog('step A: chrome.downloads.onCreated', {
 		url,
 		id: item.id,
@@ -1073,7 +1132,7 @@ chrome.downloads.onCreated.addListener(async (item) => {
 		await ensureConnected(2000);
 	}
 	if (!connected) {
-		interceptLog('step A2: SKIP — coordinator offline (start backend: pnpm dev)');
+		interceptLog('step A2: SKIP — coordinator offline (veloce start)');
 		return;
 	}
 
@@ -1083,13 +1142,6 @@ chrome.downloads.onCreated.addListener(async (item) => {
 		return;
 	}
 
-	if (!url) {
-		interceptLog('step A2: SKIP — empty url');
-		return;
-	}
-
-	const { veloce_base_dir } = await chrome.storage.local.get('veloce_base_dir');
-	const baseDirectory = veloce_base_dir || selectedDirectory || undefined;
 	let pageUrl = item.referrer || undefined;
 	if (!pageUrl && item.tabId >= 0) {
 		try {
@@ -1116,36 +1168,6 @@ chrome.downloads.onCreated.addListener(async (item) => {
 		} catch {
 			fileName = 'download';
 		}
-	}
-
-	if (BROWSER_ONLY_URL.test(url)) {
-		interceptLog('blob/data url — materializing in browser', { url: url.slice(0, 80) });
-		let materialized = null;
-		if (url.startsWith('data:')) {
-			materialized = parseDataUrl(url);
-		} else if (url.startsWith('blob:')) {
-			materialized = await materializeBlobUrl(item.tabId, url);
-		}
-		if (!materialized?.base64) {
-			interceptLog('blob read failed — leaving native download alone');
-			return;
-		}
-		try {
-			await chrome.downloads.cancel(item.id);
-			interceptLog('cancelled native download', { id: item.id });
-		} catch (e) {
-			interceptLog('cancel failed', e?.message);
-		}
-		await startBlobDownload({
-			base64: materialized.base64,
-			mime: materialized.mime,
-			fileName,
-			baseDirectory,
-			sourceUrl: url,
-			pageUrl
-		});
-		interceptLog('blob queued to coordinator', { fileName, bytes: materialized.size });
-		return;
 	}
 
 	const listUrl = resolveInterceptListUrl(pageUrl, url);
@@ -1189,12 +1211,18 @@ chrome.runtime.onMessage.addListener((msg, sender) => {
 	handleOffscreenWsRelay(msg);
 });
 
+async function sendDownloadControl(action, downloadId) {
+	const command = { type: action, downloadId };
+	if (await ensureConnected() && await wsSendAsync(command)) return true;
+	return await ensureConnected(3000) && await wsSendAsync(command);
+}
+
 // ── Messages from popup & content scripts ─────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	switch (msg.type) {
 		case 'VELOCE_CONNECT':
 			(async () => {
-				await ensureConnected();
+				if (await ensureConnected()) await wsSendAsync({ type: 'GET_DOWNLOAD_SNAPSHOT' });
 				sendResponse({ connected, downloads, selectedDirectory, settings });
 			})();
 			return true;
@@ -1247,13 +1275,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		}
 
 		case 'VELOCE_PREFETCH_FORMATS':
-			if (!isForegroundTab(_sender.tab?.id)) return false;
-			prefetchFormats(msg.url);
+			void prefetchForForegroundTab(_sender.tab?.id, () => prefetchFormats(msg.url));
 			return false;
 
 		case 'VELOCE_PREFETCH_BATCH':
-			if (!isForegroundTab(_sender.tab?.id)) return false;
-			prefetchBatch(msg.urls);
+			void prefetchForForegroundTab(_sender.tab?.id, () => prefetchBatch(msg.urls));
 			return false;
 
 		case 'VELOCE_PREFETCH_FOCUS': {
@@ -1276,7 +1302,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 		case 'VELOCE_AM_I_FOREGROUND':
 			(async () => {
-				if (foregroundTabId == null) await refreshForegroundTab();
+				if (foregroundRefresh) await foregroundRefresh;
 				sendResponse({ active: isForegroundTab(_sender.tab?.id) });
 			})();
 			return true;
@@ -1286,9 +1312,32 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			return false;
 
 		case 'VELOCE_CONTROL':
+			void sendDownloadControl(msg.action, msg.downloadId).then((ok) => sendResponse({ ok }));
+			return true;
+
+		case 'VELOCE_PLAYLIST_TRACKS':
 			(async () => {
-				await ensureConnected();
-				sendResponse({ ok: wsSend({ type: msg.action, downloadId: msg.downloadId }) });
+				if (!await ensureConnected()) return sendResponse(null);
+				const requestId = crypto.randomUUID();
+				const finish = (tracks) => {
+					clearTimeout(timer);
+					pendingPlaylistTracks.delete(requestId);
+					sendResponse(tracks);
+				};
+				const timer = setTimeout(() => finish(null), 5000);
+				pendingPlaylistTracks.set(requestId, finish);
+				if (!await wsSendAsync({ type: 'GET_PLAYLIST_TRACKS', requestId, downloadId: msg.downloadId })) {
+					pendingPlaylistTracks.get(requestId)?.(null);
+				}
+			})();
+			return true;
+
+		case 'VELOCE_OPEN_PLAYLIST_TRACK':
+			(async () => {
+				if (await ensureConnected()) await wsSendAsync({
+					type: 'OPEN_PLAYLIST_TRACK', downloadId: msg.downloadId, index: msg.index
+				});
+				sendResponse(null);
 			})();
 			return true;
 
@@ -1455,7 +1504,8 @@ async function downloadFromContext(url, tabId, opts = {}) {
 			directUrl = resolved.directUrl;
 			pageUrl = resolved.pageUrl || pageUrl;
 		} else {
-			const blob = await materializeBlobUrl(tabId, url);
+			const inline = /^data:/i.test(url) ? parseDataUrl(url) : null;
+			const blob = inline ?? await materializeBlobUrl(tabId, url);
 			if (blob) {
 				await startBlobDownload({
 					...blob,
@@ -1547,7 +1597,7 @@ if (chrome.contextMenus) {
 
 chrome.runtime.onInstalled.addListener((details) => {
 	chrome.storage.local.set({ veloce_intercept: true });
-	scheduleKeepaliveAlarm();
+	void chrome.alarms.clear('veloce-keepalive');
 	setupContextMenus();
 	void connectCoordinator();
 	if (details.reason === 'update' || details.reason === 'install') {
@@ -1559,19 +1609,11 @@ chrome.runtime.onStartup.addListener(() => {
 	void connectCoordinator();
 });
 
-chrome.alarms.onAlarm.addListener((alarm) => {
-	if (alarm.name === 'veloce-keepalive' && !connected) void connectCoordinator();
-});
-
 chrome.runtime.onConnect.addListener((port) => {
-	if (!['veloce-popup', 'veloce-busy', 'veloce-tab'].includes(port.name)) return;
+	if (!['veloce-popup', 'veloce-busy'].includes(port.name)) return;
 
 	livePorts.add(port);
 	if (!connected) connectWs();
-	// Prefetch only when the connecting tab is the foreground tab.
-	if (port.name === 'veloce-tab' && isForegroundTab(port.sender?.tab?.id)) {
-		drainPrefetchQueue();
-	}
 
 	port.onMessage.addListener((msg) => {
 		if (msg?.type === 'ping') {
@@ -1579,27 +1621,9 @@ chrome.runtime.onConnect.addListener((port) => {
 		}
 	});
 
-	// Tell this tab whether it is the foreground capture target.
-	if (port.name === 'veloce-tab' && port.sender?.tab?.id != null) {
-		const tabId = port.sender.tab.id;
-		void (async () => {
-			if (foregroundTabId == null) await refreshForegroundTab();
-			try {
-				port.postMessage({
-					type: 'VELOCE_FOREGROUND_STATE',
-					active: isForegroundTab(tabId)
-				});
-			} catch { /* ignore */ }
-		})();
-	}
-
 	port.onDisconnect.addListener(() => {
 		livePorts.delete(port);
 	});
-});
-
-chrome.tabs.onRemoved.addListener(() => {
-	// tab closed — foreground refresh handles prefetch gating
 });
 
 chrome.tabs.onActivated.addListener(() => { void refreshForegroundTab(); });
@@ -1607,6 +1631,3 @@ chrome.windows.onFocusChanged.addListener((windowId) => {
 	if (windowId !== chrome.windows.WINDOW_ID_NONE) void refreshForegroundTab();
 });
 void refreshForegroundTab();
-
-scheduleKeepaliveAlarm();
-void connectCoordinator();

@@ -4,10 +4,12 @@
 		wsClient,
 		selectedDirectory,
 		downloads,
+		downloadActionError,
 		pickerError,
 		interceptEnabled,
 		settings,
 		type DownloadItem,
+		type PlaylistTrack,
 		type VeloceSettings
 	} from '$lib/wsClient';
 	import { onMount } from 'svelte';
@@ -57,11 +59,57 @@
 		});
 	}
 
-	// Sort by stable first-seen order so rows keep their position and never reshuffle
-	// while multiple downloads report progress concurrently.
+	// Keep the request timestamp across progress updates and reconnects.
 	let downloadList = $derived(
-		Object.values($downloads).sort((a, b) => a.order - b.order)
+		Object.values($downloads).sort((a, b) => (b.queuedAt ?? 0) - (a.queuedAt ?? 0))
 	);
+	let downloadSearch = $state('');
+	let downloadSearchTerms = $derived(searchTerms(downloadSearch));
+	let matchingDownloads = $derived(
+		downloadSearchTerms.length ? downloadList.filter((item) => matchesSearch(item.fileName, downloadSearchTerms)) : downloadList
+	);
+	let openPlaylist = $state<string | null>(null);
+	let playlistTracks = $state<PlaylistTrack[] | null>(null);
+	let trackSearch = $state('');
+	let trackSearchTerms = $derived(searchTerms(trackSearch));
+	let matchingTracks = $derived(
+		trackSearchTerms.length ? playlistTracks?.filter((track) => matchesSearch(track.title, trackSearchTerms)) ?? [] : playlistTracks ?? []
+	);
+	let tracksUnavailable = $state(false);
+	let openedPlaylistRevision = $derived.by(() => {
+		const job = openPlaylist ? $downloads[openPlaylist] : undefined;
+		return job ? `${job.id}/${job.playlistCurrent ?? 0}/${job.status}` : '';
+	});
+
+	function togglePlaylist(id: string) {
+		openPlaylist = openPlaylist === id ? null : id;
+		playlistTracks = null;
+		trackSearch = '';
+		tracksUnavailable = false;
+	}
+
+	function searchTerms(query: string): string[] {
+		return query.trim().toLocaleLowerCase().split(/\s+/).filter(Boolean);
+	}
+
+	function matchesSearch(title: string, terms: string[]): boolean {
+		const name = title.toLocaleLowerCase();
+		return terms.every((term) => name.includes(term));
+	}
+
+	$effect(() => {
+		const id = openPlaylist;
+		if (!id || !openedPlaylistRevision) return;
+		let cancelled = false;
+		void wsClient.playlistTracks(id).then((tracks) => {
+			if (cancelled) return;
+			if (tracks) playlistTracks = tracks;
+			tracksUnavailable = tracks === null;
+		}).catch(() => {
+			if (!cancelled) tracksUnavailable = true;
+		});
+		return () => { cancelled = true; };
+	});
 
 	const inputClass =
 		'w-full bg-[#000d1f] border border-white/30 px-3 py-2 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-white';
@@ -140,8 +188,7 @@
 
 	{#if !$isConnected}
 		<p class="text-xs opacity-60 leading-relaxed">
-			Start the backend (<code class="opacity-80">cd backend && npm run dev</code>) then reload this popup.
-			When online, page badges and native download clicks are routed to Veloce.
+			Run <code class="opacity-80">veloce start</code> or open Veloce Desktop to connect.
 		</p>
 	{/if}
 
@@ -270,18 +317,39 @@
 		{/if}
 	</div>
 
+	{#snippet completedIcon()}
+		<span data-completed-icon aria-hidden="true"
+			class="inline-flex size-3 shrink-0 items-center justify-center rounded-full bg-emerald-400 text-[9px] leading-none font-bold text-[#052919]">✓</span>
+	{/snippet}
+
 	<!-- Queue -->
+	{#if $downloadActionError}
+		<p class="text-xs" role="alert">{$downloadActionError}</p>
+	{/if}
 	{#if downloadList.length > 0}
 		<div class="flex flex-col gap-2">
-			<span class="text-[10px] uppercase tracking-widest opacity-60">Queue ({downloadList.length})</span>
-			{#each downloadList as d (d.id)}
+			<div class="flex items-baseline justify-between gap-2">
+				<label for="download-search" class="text-[10px] uppercase tracking-widest opacity-60">Search downloads</label>
+				<span class="text-[10px] opacity-60" aria-live="polite">
+					{downloadSearchTerms.length ? `${matchingDownloads.length} of ${downloadList.length}` : `${downloadList.length} items`}
+				</span>
+			</div>
+			<input id="download-search" type="search" autocomplete="off" bind:value={downloadSearch}
+				placeholder="Filename or playlist name" class={inputClass} />
+			{#if matchingDownloads.length === 0}
+				<p class="py-2 text-xs opacity-70">No matching downloads.</p>
+			{/if}
+			{#each matchingDownloads as d (d.id)}
 				<div class="border border-white/20 p-2 flex flex-col gap-1.5">
 					<div class="flex justify-between gap-2 items-start">
-						<span class="text-xs truncate flex-1" title={d.fileName}>{d.fileName}</span>
+						<div class="flex min-w-0 flex-1 items-center gap-1.5">
+							{#if d.status === 'completed'}{@render completedIcon()}{/if}
+							<span class="text-xs truncate flex-1" title={d.fileName}>{d.fileName}</span>
+						</div>
 						<span class="text-[9px] uppercase tracking-wider opacity-70 shrink-0">{d.status}</span>
 					</div>
 
-					{#if d.status === 'error' || d.status === 'failed'}
+					{#if d.status === 'error'}
 						<p class="text-[11px] opacity-80">{d.error || 'Download failed'}</p>
 					{:else}
 						<div class="h-1 w-full bg-white/15">
@@ -300,13 +368,23 @@
 							</span>
 							{#if d.status === 'downloading'}
 								<span>{formatBytes(d.speedBps)}/s · {formatEta(d.etaSecs)}</span>
+							{:else if d.status === 'completed'}
+								<button type="button" title="Show in folder" onclick={() => wsClient.revealFile(d.id)}
+									class="cursor-pointer hover:underline">Done</button>
 							{:else}
-								<span>{d.status === 'completed' ? 'Done' : `${pct(d)}%`}</span>
+								<span>{pct(d)}%</span>
 							{/if}
 						</div>
 					{/if}
 
 					<div class="flex gap-1 flex-wrap">
+						{#if d.isPlaylist}
+							<button type="button" onclick={() => togglePlaylist(d.id)} aria-expanded={openPlaylist === d.id}
+								aria-controls={`tracks-${d.id}`}
+								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">
+								{openPlaylist === d.id ? 'Hide tracks' : 'Show tracks'}
+							</button>
+						{/if}
 						{#if d.status === 'downloading' || d.status === 'queued'}
 							<button type="button" onclick={() => wsClient.pauseDownload(d.id)}
 								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Pause</button>
@@ -317,7 +395,7 @@
 								class="text-[10px] px-2 py-0.5 border border-white hover:bg-[#002a55] cursor-pointer">Resume</button>
 							<button type="button" onclick={() => wsClient.cancelDownload(d.id)}
 								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Cancel</button>
-						{:else if d.status === 'error' || d.status === 'failed'}
+						{:else if d.status === 'error'}
 							{#if d.isPlaylist}
 								<button type="button" onclick={() => wsClient.removeDownload(d.id)}
 									class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Remove</button>
@@ -336,6 +414,44 @@
 								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Remove</button>
 						{/if}
 					</div>
+					{#if d.isPlaylist && openPlaylist === d.id}
+						<div id={`tracks-${d.id}`} class="border-t border-white/20 pt-1">
+							{#if tracksUnavailable}
+								<p class="text-xs py-1">Could not load the tracks. Close and reopen this list to retry.</p>
+							{:else if playlistTracks === null}
+								<p class="text-xs py-1">Loading tracks…</p>
+							{:else if playlistTracks.length === 0}
+								<p class="text-xs py-1">No tracks are available.</p>
+							{:else}
+								<div class="flex items-baseline justify-between gap-2 pb-1">
+									<label for={`track-search-${d.id}`} class="text-[10px] opacity-70">Search tracks</label>
+									{#if trackSearchTerms.length}
+										<span class="text-[10px] opacity-70" aria-live="polite">{matchingTracks.length} of {playlistTracks.length}</span>
+									{/if}
+								</div>
+								<input id={`track-search-${d.id}`} type="search" autocomplete="off" bind:value={trackSearch}
+									placeholder="Track title" class={inputClass} />
+								{#if matchingTracks.length === 0}
+									<p class="py-2 text-xs opacity-70">No matching tracks.</p>
+								{/if}
+								<ol class="max-h-60 overflow-y-auto divide-y divide-white/10" aria-label="Playlist tracks">
+									{#each matchingTracks as track (track.index)}
+										<li class="flex items-center gap-2 py-1.5 text-[11px]">
+											<span class="w-5 shrink-0 text-right opacity-60">{track.index + 1}</span>
+											{#if track.status === 'completed'}{@render completedIcon()}{/if}
+											<span class="flex-1 min-w-0 break-words">{track.title}</span>
+											<span class="shrink-0 opacity-70 capitalize">{track.status}</span>
+											{#if track.status === 'completed'}
+												<button type="button" onclick={() => wsClient.openPlaylistTrack(d.id, track.index)}
+													aria-label={`Open ${track.title}`}
+													class="shrink-0 border border-white/25 px-1.5 hover:bg-[#002a55] cursor-pointer">Open</button>
+											{/if}
+										</li>
+									{/each}
+								</ol>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/each}
 		</div>

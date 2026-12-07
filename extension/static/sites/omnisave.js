@@ -334,8 +334,8 @@
 			}
 
 			if (!ctx.coordinatorOnline) {
-				interceptLog('step 1b: coordinator OFFLINE — pnpm dev + click Veloce icon');
-				showVeloceToast('Veloce offline — run: cd backend && pnpm dev', true);
+				interceptLog('step 1b: coordinator OFFLINE — veloce start + click Veloce icon');
+				showVeloceToast('Veloce offline — run: veloce start', true);
 			}
 			return true;
 		}
@@ -345,7 +345,7 @@
 			const { href, download, source } = detail || {};
 			interceptLog('step 4: page hook → content script', { href, download, source, coordinatorOnline: ctx.coordinatorOnline });
 			if (!ctx.coordinatorOnline) {
-				interceptLog('step 4b: ABORT — coordinator offline (pnpm dev + open Veloce popup, refresh tab)');
+				interceptLog('step 4b: ABORT — coordinator offline (veloce start + open Veloce popup, refresh tab)');
 				return true;
 			}
 			const fake = {
