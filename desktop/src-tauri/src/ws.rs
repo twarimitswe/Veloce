@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -208,7 +209,7 @@ pub async fn start_ws_server(app: Arc<AppState>, clients: Arc<WsClients>, port: 
         .route("/ws", get(ws_handler))
         .with_state(ws_state);
 
-    let listener = tokio::net::TcpListener::bind(([127, 0, 0, 1], port))
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, port))
         .await
         .expect("Failed to bind Veloce on loopback; check for another coordinator");
     log::info!("WebSocket server listening on ws://127.0.0.1:{}/ws", port);
