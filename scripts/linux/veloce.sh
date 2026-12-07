@@ -146,7 +146,7 @@ cmd_status() {
 }
 
 cmd_start_backend() {
-    have_systemd || die "systemd required for managed start. Install systemd or run manually: cd backend && pnpm run dev"
+    have_systemd || die "systemd required for managed start. To run manually, use cd backend && pnpm start"
     if svc_active "veloce"; then
         ok "Backend coordinator is already running."
         ok "Dashboard: http://localhost:14921"
@@ -226,7 +226,7 @@ cmd_logs() {
 cmd_kill_all() {
     # Hard kill without systemd — useful if services are stuck
     info "Killing all Veloce processes..."
-    # backend: pnpm run dev / node coordinator
+    # backend: standalone Node coordinator or Vite development process
     pkill -f "veloce.*backend" 2>/dev/null || true
     pkill -f "node.*backend" 2>/dev/null || true
     # desktop: tauri app binary

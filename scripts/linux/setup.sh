@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Veloce one-command setup: installs all prerequisites, builds the Rust engine,
-# installs JS deps, and builds the browser extension.
+# installs JS deps, and builds the coordinator and browser extension.
 # Run from anywhere: ./scripts/linux/setup.sh
 set -euo pipefail
 
@@ -65,6 +65,10 @@ if ! need node; then
 else
 	info "node found: $(node --version)"
 fi
+if ! node -e 'const [major, minor] = process.versions.node.split(".").map(Number); process.exit((major === 20 && minor >= 19) || (major === 22 && minor >= 12) || major > 22 ? 0 : 1)'; then
+	error "Install Node.js 20.19+, 22.12+, or a newer major release, then rerun setup."
+	exit 1
+fi
 
 # ---- pnpm (required – backend uses workspace: protocol) ---------------------
 if ! need pnpm; then
@@ -88,23 +92,43 @@ PM="pnpm"
 info "Using package manager: $PM ($(pnpm --version))"
 
 # ---- yt-dlp -----------------------------------------------------------------
-# yt-dlp is needed by BOTH the Node backend (backend/bin/yt-dlp) and the
-# Tauri desktop app (desktop/bin/yt-dlp → candidate 2 in find_ytdlp).  We
-# install the binary once into backend/bin and symlink it into desktop/bin.
+# Both coordinators prefer the current local install over the bundled fallback.
 install_ytdlp() {
-	info "yt-dlp not found – downloading latest binary..."
+	local asset release stage
+	case "$(uname -m)" in
+		x86_64) asset=yt-dlp_linux ;;
+		aarch64|arm64) asset=yt-dlp_linux_aarch64 ;;
+		*) warn "No standalone yt-dlp release configured for $(uname -m)."; return 1 ;;
+	esac
+	info "Downloading yt-dlp with its bundled JavaScript components..."
 	mkdir -p "$ROOT/backend/bin"
-	YTDLP_URL="https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp"
+	stage="$(mktemp -d "$ROOT/backend/bin/.yt-dlp.XXXXXX")" || return 1
+	release="https://github.com/yt-dlp/yt-dlp/releases/latest/download"
+	if (cd "$stage" &&
+		fetch_ytdlp_asset "$release/$asset" "$asset" &&
+		fetch_ytdlp_asset "$release/SHA2-256SUMS" SHA2-256SUMS &&
+		awk -v name="$asset" '$2 == name' SHA2-256SUMS | sha256sum --check --status &&
+		chmod +x "$asset" &&
+		mv "$asset" "$ROOT/backend/bin/yt-dlp.local"); then
+		info "yt-dlp installed: $("$ROOT/backend/bin/yt-dlp.local" --version)"
+	else
+		rm -f "$stage/$asset" "$stage/SHA2-256SUMS"
+		rmdir "$stage"
+		return 1
+	fi
+	rm -f "$stage/SHA2-256SUMS"
+	rmdir "$stage"
+}
+
+fetch_ytdlp_asset() {
 	if need curl; then
-		curl -fsSL "$YTDLP_URL" -o "$ROOT/backend/bin/yt-dlp"
+		curl -fsSL "$1" -o "$2"
 	elif need wget; then
-		wget -qO "$ROOT/backend/bin/yt-dlp" "$YTDLP_URL"
+		wget -qO "$2" "$1"
 	else
 		warn "Neither curl nor wget available – cannot download yt-dlp."
 		return 1
 	fi
-	chmod +x "$ROOT/backend/bin/yt-dlp"
-	info "yt-dlp installed: $($ROOT/backend/bin/yt-dlp --version 2>/dev/null || echo 'ok')"
 }
 
 link_ytdlp_desktop() {
@@ -117,12 +141,10 @@ link_ytdlp_desktop() {
 	fi
 }
 
-if need yt-dlp; then
-	info "yt-dlp found on PATH: $(yt-dlp --version 2>/dev/null || true)"
-elif [ -x "$ROOT/backend/bin/yt-dlp" ]; then
-	info "yt-dlp found at backend/bin/yt-dlp."
+if [ -x "$ROOT/backend/bin/yt-dlp.local" ]; then
+	info "yt-dlp found at backend/bin/yt-dlp.local."
 else
-	install_ytdlp || warn "yt-dlp install skipped – video extraction will not work until it is installed."
+	install_ytdlp || warn "yt-dlp update skipped. Veloce will use the bundled fallback if available."
 fi
 # Always ensure the desktop symlink exists (even if the binary was pre-existing)
 [ -x "$ROOT/backend/bin/yt-dlp" ] && link_ytdlp_desktop
@@ -198,6 +220,9 @@ info "Engine built: core_engine/target/release/core_engine"
 info "Installing backend dependencies..."
 ( cd backend && $PM install )
 
+info "Building the coordinator and web dashboard..."
+( cd backend && $PM run build )
+
 info "Installing extension dependencies..."
 ( cd extension && $PM install )
 
@@ -216,7 +241,8 @@ SVC_SRC="$ROOT/scripts/linux/veloce.service"
 SVC_DEST="$HOME/.config/systemd/user/veloce.service"
 SVC_DESKTOP_SRC="$ROOT/scripts/linux/veloce-desktop.service"
 SVC_DESKTOP_DEST="$HOME/.config/systemd/user/veloce-desktop.service"
-PM_BIN="$(command -v "$PM")"   # absolute path to pnpm/npm
+PM_BIN="$(command -v "$PM")"
+NODE_BIN="$(command -v node)"
 
 install_cli_manager() {
 	mkdir -p "$HOME/.local/bin"
@@ -232,7 +258,7 @@ install_services() {
 	if [ -f "$SVC_SRC" ]; then
 		sed \
 			-e "s|__VELOCE_WORKDIR__|$ROOT/backend|g" \
-			-e "s|__VELOCE_EXECSTART__|$PM_BIN run dev|g" \
+			-e "s|__VELOCE_EXECSTART__|\"$NODE_BIN\" \"$ROOT/backend/start.mjs\"|g" \
 			"$SVC_SRC" > "$SVC_DEST"
 	fi
 
@@ -291,7 +317,7 @@ if command -v systemctl >/dev/null 2>&1; then
 	fi
 else
 	printf "${CYAN}Step 1 — Start the coordinator${RESET}\n"
-	printf "  cd backend && $PM run dev\n\n"
+	printf "  cd backend && $PM start\n\n"
 	printf "${CYAN}Start the desktop app${RESET}\n"
 	printf "  cd desktop && $PM run start\n\n"
 fi
