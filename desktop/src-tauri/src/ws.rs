@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::net::{Ipv6Addr, SocketAddr};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -209,32 +208,14 @@ pub async fn start_ws_server(app: Arc<AppState>, clients: Arc<WsClients>, port: 
         .route("/ws", get(ws_handler))
         .with_state(ws_state);
 
-    let listener = bind_ws_listener(port).await;
-    log::info!(
-        "WebSocket server listening on ws://127.0.0.1:{}/ws (also ws://localhost:{}/ws)",
-        port,
-        port
-    );
+    let listener = tokio::net::TcpListener::bind(([127, 0, 0, 1], port))
+        .await
+        .expect("Failed to bind Veloce on loopback; check for another coordinator");
+    log::info!("WebSocket server listening on ws://127.0.0.1:{}/ws", port);
 
     axum::serve(listener, router)
         .await
         .expect("WebSocket server exited with error");
-}
-
-/// Bind dual-stack `[::]:port` so `localhost` works when it resolves to `::1`.
-/// Falls back to `0.0.0.0` when IPv6 is unavailable.
-async fn bind_ws_listener(port: u16) -> tokio::net::TcpListener {
-    let v6 = SocketAddr::from((Ipv6Addr::UNSPECIFIED, port));
-    match tokio::net::TcpListener::bind(v6).await {
-        Ok(listener) => listener,
-        Err(e) => {
-            log::warn!("IPv6 bind on port {} failed ({}), using 0.0.0.0", port, e);
-            let v4 = SocketAddr::from(([0, 0, 0, 0], port));
-            tokio::net::TcpListener::bind(v4)
-                .await
-                .expect("Failed to bind WebSocket server — is port 14921 already in use?")
-        }
-    }
 }
 
 fn verify_origin(headers: &HeaderMap) -> bool {
