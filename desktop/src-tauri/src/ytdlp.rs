@@ -12,6 +12,8 @@ pub use crate::formats::MediaFormat;
 /// Match extension prefetch limit — avoids Chrome cookie DB lock contention.
 static YTDLP_SLOTS: Lazy<Mutex<usize>> = Lazy::new(|| Mutex::new(0));
 const YTDLP_MAX_CONCURRENT: usize = 2;
+const YTDLP_MAX_STDOUT_BYTES: u64 = 24 * 1024 * 1024;
+const YTDLP_MAX_STDERR_BYTES: u64 = 256 * 1024;
 
 #[derive(Clone)]
 pub struct YtAttempt {
@@ -142,6 +144,55 @@ fn parse_stderr_error(stderr: &str, code: i32) -> String {
     }
 }
 
+fn read_process_output(reader: impl Read, limit: u64) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err("yt-dlp output exceeded the size limit".into());
+    }
+    Ok(bytes)
+}
+
+fn collect_process_output(
+    mut child: std::process::Child,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    let stdout = child.stdout.take().expect("yt-dlp stdout is piped");
+    let stderr = child.stderr.take().expect("yt-dlp stderr is piped");
+
+    // Read both pipes while the child runs. Large format JSON can fill a pipe
+    // before the child is able to exit.
+    std::thread::scope(|scope| {
+        let output = scope.spawn(move || read_process_output(stdout, YTDLP_MAX_STDOUT_BYTES));
+        let errors = scope.spawn(move || read_process_output(stderr, YTDLP_MAX_STDERR_BYTES));
+        let start = Instant::now();
+        let result = loop {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                break Err("yt-dlp cancelled".to_string());
+            }
+            match child.try_wait() {
+                Ok(Some(status)) => break Ok(status),
+                Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) => break Err("yt-dlp timed out".to_string()),
+                Err(e) => break Err(format!("yt-dlp wait failed: {e}")),
+            }
+        };
+        if result.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let status = result?;
+        let stdout = output.join().map_err(|_| "Could not read yt-dlp output")??;
+        let stderr = errors.join().map_err(|_| "Could not read yt-dlp errors")??;
+        let stdout = String::from_utf8_lossy(&stdout);
+        if status.success() && !stdout.trim().is_empty() {
+            return Ok(stdout.into_owned());
+        }
+        Err(parse_stderr_error(&String::from_utf8_lossy(&stderr), status.code().unwrap_or(-1)))
+    })
+}
+
 fn execute_ytdlp(
     args: &[String],
     timeout_secs: u64,
@@ -159,44 +210,10 @@ fn execute_ytdlp(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
 
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
-
-        let start = Instant::now();
-        let timeout = Duration::from_secs(timeout_secs);
-
-        loop {
-            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-                let _ = child.kill();
-                return Err("yt-dlp cancelled".to_string());
-            }
-
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    let mut stdout = String::new();
-                    child.stdout.take().unwrap().read_to_string(&mut stdout).ok();
-                    let mut stderr = String::new();
-                    child.stderr.take().unwrap().read_to_string(&mut stderr).ok();
-
-                    if status.success() && !stdout.trim().is_empty() {
-                        return Ok(stdout);
-                    }
-                    return Err(parse_stderr_error(
-                        &stderr,
-                        status.code().unwrap_or(-1),
-                    ));
-                }
-                Ok(None) => {
-                    if start.elapsed() > timeout {
-                        let _ = child.kill();
-                        return Err("yt-dlp timed out".to_string());
-                    }
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => return Err(format!("yt-dlp wait failed: {e}")),
-            }
-        }
+        collect_process_output(child, Duration::from_secs(timeout_secs), cancel)
     })
 }
 
@@ -226,6 +243,15 @@ fn youtube_attempts(force: bool) -> Vec<YtAttempt> {
         });
     }
 
+    let no_cookies = YtAttempt {
+        cookie_args: vec![],
+        extra_args: vec![],
+        timeout_secs: if force { 24 } else { 14 },
+        label: "youtube/no-cookies".into(),
+        allow_playlist: false,
+    };
+    out.insert(1.min(out.len()), no_cookies);
+
     for client in ["android", "web", "ios"] {
         out.push(YtAttempt {
             cookie_args: vec!["--cookies-from-browser".into(), "chrome".into()],
@@ -238,14 +264,6 @@ fn youtube_attempts(force: bool) -> Vec<YtAttempt> {
             allow_playlist: false,
         });
     }
-
-    out.push(YtAttempt {
-        cookie_args: vec![],
-        extra_args: vec![],
-        timeout_secs: 10,
-        label: "youtube/no-cookies".into(),
-        allow_playlist: false,
-    });
 
     out
 }
@@ -357,7 +375,7 @@ fn race_url_attempts(jobs: Vec<(String, YtAttempt)>) -> (Vec<MediaFormat>, Strin
                         if e != "yt-dlp cancelled" {
                             log::debug!("yt-dlp {} failed: {}", attempt.label, e);
                             let mut err = err_out.lock().unwrap();
-                            if err.is_empty() {
+                            if err.is_empty() || crate::formats::is_dns_failure(&e) {
                                 *err = e;
                             }
                         }
@@ -585,7 +603,8 @@ fn parse_height(label: &str) -> u32 {
 
 /// List available formats for a media URL using yt-dlp -J.
 pub fn list_formats(url: &str, force: bool) -> Result<Vec<MediaFormat>, String> {
-    let is_youtube = url.contains("youtube.com") || url.contains("youtu.be");
+    let source = crate::formats::detect_source(url);
+    let is_youtube = source == crate::formats::MediaSource::YouTube;
     let attempts = if is_youtube {
         youtube_attempts(force)
     } else {
@@ -594,8 +613,11 @@ pub fn list_formats(url: &str, force: bool) -> Result<Vec<MediaFormat>, String> 
 
     let (formats, err) = race_formats(url, attempts, force);
 
-    if formats.is_empty() && !err.is_empty() {
-        log::warn!("yt-dlp all attempts failed for {}: {}", url, err);
+    if formats.is_empty() {
+        if !err.is_empty() {
+            log::warn!("yt-dlp all attempts failed for {}: {}", url, err);
+        }
+        return Err(crate::formats::fail_reason_for_source(source, Some(&err)));
     }
 
     Ok(if is_youtube && !formats.is_empty() {
@@ -612,16 +634,31 @@ pub fn extract_best_url(url: &str) -> Result<String, String> {
 
 /// Extract a direct media URL with an explicit yt-dlp `-f` selector (playlist format ladder).
 pub fn extract_url_with_format(url: &str, format: &str) -> Result<String, String> {
-    let cookie_strategies: [&[&str]; 4] = [
+    extract_url_with_format_cancel(url, format, None, false)
+}
+
+pub fn extract_url_with_format_cancel(
+    url: &str,
+    format: &str,
+    cancel: Option<&AtomicBool>,
+    public_youtube_first: bool,
+) -> Result<String, String> {
+    let mut cookie_strategies: [&[&str]; 4] = [
         &["--cookies-from-browser", "chrome"],
         &["--cookies-from-browser", "chromium"],
         &["--cookies-from-browser", "firefox"],
         &[],
     ];
+    if public_youtube_first && crate::formats::detect_source(url) == crate::formats::MediaSource::YouTube {
+        cookie_strategies.rotate_right(1);
+    }
 
     let format = if format.trim().is_empty() { "b" } else { format };
 
     for cookies in &cookie_strategies {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("yt-dlp cancelled".into());
+        }
         let mut args: Vec<String> = vec![
             "--no-warnings".into(),
             "--no-progress".into(),
@@ -645,7 +682,7 @@ pub fn extract_url_with_format(url: &str, format: &str) -> Result<String, String
         args.push("--".into());
         args.push(url.to_string());
 
-        match execute_ytdlp(&args, 30, None) {
+        match execute_ytdlp(&args, 30, cancel) {
             Ok(output) => {
                 let url = output.lines().next().unwrap_or("").trim().to_string();
                 if !url.is_empty() && url.starts_with("http") {
@@ -1267,6 +1304,19 @@ mod tests {
     fn parse_stderr_error_prefers_youtube_messages() {
         let stderr = "WARNING: foo\nERROR: [youtube] abc: Sign in to confirm you're not a bot";
         assert!(parse_stderr_error(stderr, 1).contains("Sign in"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drains_both_pipes_before_waiting_for_ytdlp_exit() {
+        let child = Command::new("sh")
+            .args(["-c", "head -c 131072 /dev/zero >&2; head -c 131072 /dev/zero"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = collect_process_output(child, Duration::from_secs(5), None).unwrap();
+        assert_eq!(output.len(), 131_072);
     }
 
     #[test]

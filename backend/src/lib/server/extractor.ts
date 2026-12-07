@@ -9,6 +9,7 @@ import {
 	failCacheTtlMs,
 	failReasonForSource,
 	inferFormatKind,
+	isDnsFailure,
 	isManifestFormatUrl,
 	type FormatKind,
 	type MediaSource
@@ -27,6 +28,14 @@ function backendRoot(): string {
 	}
 	// Fall back from this file: src/lib/server → backend/
 	return path.resolve(EXTRACTOR_DIR, '../../..');
+}
+
+function ytdlpBinaryPath(): string {
+	const bin = path.join(backendRoot(), 'bin');
+	const installed = path.join(bin, 'yt-dlp.local');
+	const bundled = path.join(bin, 'yt-dlp');
+	if (fs.existsSync(installed)) return installed;
+	return fs.existsSync(bundled) ? bundled : 'yt-dlp';
 }
 
 export type { FormatKind, MediaSource };
@@ -154,7 +163,7 @@ const FORMAT_CACHE_TTL_MS = 10 * 60 * 1000;
 const FAIL_CACHE_TTL_MS = 90 * 1000;
 const formatCache = new BoundedMap<string, { formats: MediaFormat[]; ts: number }>(400);
 const failCache = new BoundedMap<string, { reason: string; ts: number; source?: MediaSource }>(400);
-const inflight = new Map<string, Promise<MediaFormat[]>>();
+const inflight = new Map<string, { force: boolean; work: Promise<MediaFormat[]> }>();
 
 /** Browsers to try for cookie auth — chrome first (most users log in there). */
 const COOKIE_BROWSER_ORDER = ['chrome', 'chromium', 'firefox', 'brave'] as const;
@@ -375,12 +384,17 @@ export async function listFormats(url: string, opts?: { force?: boolean }): Prom
 		}
 	}
 
-	if (inflight.has(key)) {
-		return inflight.get(key)!;
+	const pending = inflight.get(key);
+	if (pending) {
+		const formats = await pending.work;
+		// Reuse successful prefetches. A failed prefetch still owes a badge click
+		// the full retry, which will coalesce with any other forced lookup.
+		if (formats.length || !opts?.force || pending.force) return formats;
+		return listFormats(url, opts);
 	}
 
 	const work = listFormatsUncached(key, url, opts).finally(() => inflight.delete(key));
-	inflight.set(key, work);
+	inflight.set(key, { force: opts?.force === true, work });
 	return work;
 }
 
@@ -390,11 +404,15 @@ async function listFormatsUncached(
 	opts?: { force?: boolean }
 ): Promise<MediaFormat[]> {
 	const source = detectMediaSource(url);
-	if (url.includes('mediafire.com')) {
-		const info = await resolveMediafireInfo(url);
+	if (source === 'mediafire') {
+		let reason = 'MediaFire did not provide a download link.';
+		const info = await resolveMediafireInfo(url).catch((error: unknown) => {
+			if (error instanceof MediaFirePageError) reason = error.message;
+			return null;
+		});
 		if (!info) {
 			failCache.set(cacheKey, {
-				reason: 'MediaFire link expired or unavailable. Open the MediaFire file page in your browser and try again.',
+				reason,
 				ts: Date.now()
 			});
 			return [];
@@ -614,6 +632,11 @@ function youtubeAttempts(force: boolean): YtDlpAttempt[] {
 			label: `youtube/${browser}`
 		});
 	}
+	out.splice(1, 0, {
+		cookieArgs: [],
+		timeoutMs: force ? 24_000 : 14_000,
+		label: 'youtube/no-cookies'
+	});
 	for (const client of ['android', 'web', 'ios'] as const) {
 		out.push({
 			cookieArgs: cookieBrowserSkip.has('chrome') ? [] : ['--cookies-from-browser', 'chrome'],
@@ -622,11 +645,6 @@ function youtubeAttempts(force: boolean): YtDlpAttempt[] {
 			label: `youtube/chrome/${client}`
 		});
 	}
-	out.push({
-		cookieArgs: [],
-		timeoutMs: 10_000,
-		label: 'youtube/no-cookies'
-	});
 	return out;
 }
 
@@ -677,7 +695,8 @@ async function raceYoutubeFormats(url: string, force: boolean): Promise<FormatLi
 					finishAll(formats);
 					return;
 				}
-				bestErr = r.getError() || bestErr;
+				const error = r.getError();
+				if (error && (!isDnsFailure(bestErr) || isDnsFailure(error))) bestErr = error;
 				finished++;
 				if (finished === runners.length && !resolved) finishAll([]);
 			});
@@ -748,6 +767,7 @@ function runYtDlpJson(
 	let proc: ChildProcess | null = null;
 	let lastErr = '';
 	let killTimer: ReturnType<typeof setTimeout> | null = null;
+	let stopping = false;
 	// `done` is assigned inside the executor; `kill` (returned synchronously) and
 	// the semaphore-release path both need to reach it.
 	let doneFn: (result: MediaFormat[]) => void = () => {};
@@ -758,11 +778,12 @@ function runYtDlpJson(
 			doneFn([]);
 			return;
 		}
+		if (stopping || proc.exitCode !== null || proc.signalCode !== null) return;
+		stopping = true;
 		try {
 			proc.kill('SIGTERM');
 		} catch { /* ignore */ }
 		// Cookie-decrypt hangs ignore SIGTERM — escalate quickly.
-		if (killTimer) clearTimeout(killTimer);
 		killTimer = setTimeout(() => {
 			try {
 				proc?.kill('SIGKILL');
@@ -773,7 +794,7 @@ function runYtDlpJson(
 	const getError = () => lastErr;
 
 	const promise = new Promise<MediaFormat[]>((resolve) => {
-		const ytdlpPath = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+		const ytdlpPath = ytdlpBinaryPath();
 		const args = [
 			...ytdlpSharedArgs(),
 			...cookieArgs,
@@ -791,6 +812,7 @@ function runYtDlpJson(
 		}
 
 		let output = '';
+		let outputBytes = 0;
 		let settled = false;
 		let releaseSlot: () => void = () => {};
 		let timeout: ReturnType<typeof setTimeout> | null = null;
@@ -827,17 +849,21 @@ function runYtDlpJson(
 			proc = spawn(ytdlpPath, args);
 
 			timeout = setTimeout(() => {
+				lastErr ||= 'yt-dlp format lookup timed out';
 				kill();
-				done([]);
 			}, timeoutMs);
 
+			proc.stdout?.setEncoding('utf8');
 			proc.stdout?.on('data', (data) => {
-				output += data.toString();
-				if (output.length > YTDLP_MAX_STDOUT_BYTES) {
+				if (stopping) return;
+				outputBytes += Buffer.byteLength(data);
+				if (outputBytes > YTDLP_MAX_STDOUT_BYTES) {
 					lastErr = lastErr || 'yt-dlp output exceeded the size limit';
+					output = '';
 					kill();
-					done([]);
+					return;
 				}
+				output += data;
 			});
 			proc.stderr?.on('data', (data) => {
 				const text = data.toString();
@@ -848,16 +874,15 @@ function runYtDlpJson(
 						lastErr = line.replace(/^ERROR:\s*/, '');
 					} else if (/secretstorage/i.test(line) || /could not find .* cookies database/i.test(line)) {
 						lastErr = line;
-						// Fail this attempt immediately — waiting the full timeout feels "infinite".
+						// Stop early, but keep the slot until the child closes.
 						kill();
-						done([]);
 						return;
 					}
 				}
 			});
 
 			proc.on('close', () => {
-				if (!output.trim()) {
+				if (stopping || !output.trim()) {
 					done([]);
 					return;
 				}
@@ -870,7 +895,11 @@ function runYtDlpJson(
 				}
 			});
 
-			proc.on('error', () => done([]));
+			proc.on('error', (error) => {
+				if (stopping) return;
+				lastErr ||= error.message;
+				done([]);
+			});
 		});
 	});
 
@@ -1059,6 +1088,22 @@ function isMediafireCdnHost(hostname: string): boolean {
 	return /^download\d+\.mediafire\.com$/i.test(hostname);
 }
 
+export function isMediafireCdnForPage(pageUrl: string, directUrl: string): boolean {
+	try {
+		const media = new URL(directUrl);
+		if (media.protocol !== 'https:' || !isMediafireCdnHost(media.hostname)) return false;
+		if (pageUrl === directUrl) return true;
+		const page = new URL(pageUrl);
+		const key = page.pathname.match(/^\/file\/([^/]+)\//)?.[1];
+		return !!key && /(^|\.)mediafire\.com$/i.test(page.hostname) &&
+			media.pathname.split('/').filter(Boolean).at(-2) === key;
+	} catch {
+		return false;
+	}
+}
+
+class MediaFirePageError extends Error {}
+
 function isMediafireFilePage(url: string): boolean {
 	return /www\.mediafire\.com\/file\//i.test(url);
 }
@@ -1081,7 +1126,7 @@ function mediafireFilePageFromCdn(url: string): string | null {
 	try {
 		const parts = new URL(url).pathname.split('/').filter(Boolean);
 		if (parts.length < 2) return null;
-		const fileName = decodeURIComponent(parts[parts.length - 1]);
+		const fileName = parts[parts.length - 1];
 		const qkey = parts[parts.length - 2];
 		return `https://www.mediafire.com/file/${qkey}/${fileName}`;
 	} catch {
@@ -1094,6 +1139,7 @@ async function probeMediafireCdn(url: string): Promise<string | null> {
 	try {
 		const res = await fetch(url, {
 			method: 'HEAD',
+			signal: AbortSignal.timeout(8_000),
 			redirect: 'manual',
 			headers: { 'User-Agent': MF_UA }
 		});
@@ -1103,7 +1149,8 @@ async function probeMediafireCdn(url: string): Promise<string | null> {
 		}
 		if (res.status === 200) {
 			const ct = res.headers.get('content-type') ?? '';
-			if (ct.includes('video/') || ct.includes('audio/') || ct.includes('octet-stream')) {
+			if (/attachment/i.test(res.headers.get('content-disposition') ?? '') ||
+				ct.startsWith('video/') || ct.startsWith('audio/') || ct.includes('octet-stream')) {
 				return url;
 			}
 		}
@@ -1117,11 +1164,19 @@ async function parseMediafirePage(
 ): Promise<{ cdn: string; fileName?: string; sizeBytes?: number } | null> {
 	try {
 		const res = await fetch(url, {
+			signal: AbortSignal.timeout(12_000),
 			redirect: 'follow',
 			headers: {
 				'User-Agent': MF_UA
 			}
 		});
+		if (res.headers.get('cf-mitigated') === 'challenge' || res.status === 403) {
+			throw new MediaFirePageError('MediaFire blocked the page request. Use the Veloce badge when the MediaFire page shows its Download button.');
+		}
+		if (res.status === 404 || res.status === 410) {
+			throw new MediaFirePageError('MediaFire says this file page is unavailable.');
+		}
+		if (!res.ok) throw new MediaFirePageError(`MediaFire returned HTTP ${res.status} while loading the file page.`);
 		const ct = res.headers.get('content-type') ?? '';
 		if (ct.includes('video/') || ct.includes('audio/') || ct.includes('application/octet-stream')) {
 			return { cdn: url, fileName: fileNameFromRemoteUrl(url) };
@@ -1156,6 +1211,7 @@ async function parseMediafirePage(
 		}
 		return { cdn, fileName, sizeBytes };
 	} catch (e) {
+		if (e instanceof MediaFirePageError) throw e;
 		console.error('[Extractor] Failed to parse Mediafire page', e);
 		return null;
 	}
@@ -1163,10 +1219,10 @@ async function parseMediafirePage(
 
 type MediafireResolved = { url: string; fileName: string; sizeBytes?: number };
 
-async function resolveMediafireInfo(url: string): Promise<MediafireResolved | null> {
+async function resolveMediafireInfo(url: string, refresh = false): Promise<MediafireResolved | null> {
 	const key = mediafireCacheKey(url);
 	const hit = mediafireCdnCache.get(key);
-	if (hit && Date.now() - hit.at < MEDIAFIRE_CDN_TTL_MS) {
+	if (!refresh && hit && Date.now() - hit.at < MEDIAFIRE_CDN_TTL_MS) {
 		return {
 			url: hit.url,
 			fileName: hit.fileName || fileNameFromRemoteUrl(hit.url),
@@ -1178,13 +1234,20 @@ async function resolveMediafireInfo(url: string): Promise<MediafireResolved | nu
 	if (isMediafireFilePage(url)) {
 		parsed = await parseMediafirePage(url);
 	} else if (isMediafireCdnHost(new URL(url).hostname)) {
-		const live = await probeMediafireCdn(url);
-		if (live) {
-			parsed = { cdn: live, fileName: fileNameFromRemoteUrl(live) };
-		} else {
-			const filePage = mediafireFilePageFromCdn(url);
-			if (filePage) parsed = await parseMediafirePage(filePage);
+		const filePage = mediafireFilePageFromCdn(url);
+		let pageError: unknown;
+		if (refresh && filePage) {
+			parsed = await parseMediafirePage(filePage).catch((error: unknown) => {
+				pageError = error;
+				return null;
+			});
 		}
+		if (!parsed) {
+			const live = await probeMediafireCdn(url);
+			if (live) parsed = { cdn: live, fileName: fileNameFromRemoteUrl(live) };
+			else if (!refresh && filePage) parsed = await parseMediafirePage(filePage);
+		}
+		if (!parsed && pageError) throw pageError;
 	} else if (url.includes('mediafire.com')) {
 		parsed = await parseMediafirePage(url);
 	}
@@ -1200,9 +1263,19 @@ async function resolveMediafireInfo(url: string): Promise<MediafireResolved | nu
 	return { url: parsed.cdn, fileName, sizeBytes: parsed.sizeBytes };
 }
 
-async function resolveMediafireDownload(url: string): Promise<string | null> {
-	const info = await resolveMediafireInfo(url);
-	return info?.url ?? null;
+export async function resolveMediafireDownload(url: string, fallbackUrl?: string, failedUrl?: string): Promise<string | null> {
+	let pageError: unknown;
+	const info = await resolveMediafireInfo(url, true).catch((error: unknown) => {
+		pageError = error;
+		return null;
+	});
+	if (info && info.url !== failedUrl) return info.url;
+	if (fallbackUrl && fallbackUrl !== url && fallbackUrl !== failedUrl && isMediafireCdnForPage(url, fallbackUrl)) {
+		const live = await probeMediafireCdn(fallbackUrl);
+		if (live) return live;
+	}
+	if (pageError) throw pageError;
+	return null;
 }
 
 function dedupeFormats(out: MediaFormat[]): MediaFormat[] {
@@ -1380,12 +1453,20 @@ function cookieArgStrategies(force = true): string[][] {
 }
 
 /** Extract media URL using a specific yt-dlp format selector. */
-export async function extractMediaWithFormat(url: string, format: string): Promise<{ url: string; ext: string } | null> {
+export async function extractMediaWithFormat(
+	url: string,
+	format: string,
+	options?: { signal?: AbortSignal; publicYoutubeFirst?: boolean }
+): Promise<{ url: string; ext: string } | null> {
 	const pageUrl = normalizeYoutubeWatchUrl(url);
-	for (const cookieArgs of cookieArgStrategies()) {
+	const signal = options?.signal;
+	const strategies = cookieArgStrategies();
+	if (options?.publicYoutubeFirst && detectMediaSource(pageUrl) === 'youtube') strategies.unshift(strategies.pop()!);
+	for (const cookieArgs of strategies) {
+		if (signal?.aborted) return null;
 		const browser = cookieArgs[1] || '';
 		if (browser && cookieBrowserSkip.has(browser)) continue;
-		const direct = await runYtDlp(pageUrl, cookieArgs, format);
+		const direct = await runYtDlp(pageUrl, cookieArgs, format, signal);
 		if (direct) {
 			// Reject silent Instagram DASH (single -g line can still be video-only).
 			if (isInstagramSilentDashUrl(direct)) continue;
@@ -1452,7 +1533,7 @@ export function startMergedYtDlpDownload(
 	opts?: { timeoutMs?: number }
 ): { proc: ChildProcess; promise: Promise<MergedDownloadResult> } {
 	const timeoutMs = opts?.timeoutMs ?? 180_000;
-	const ytdlpPath = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+	const ytdlpPath = ytdlpBinaryPath();
 	const strategies = cookieArgStrategies(true);
 
 	let current: ChildProcess | null = null;
@@ -1620,7 +1701,7 @@ export async function listPlaylistEntries(url: string): Promise<PlaylistEntry[]>
 
 function runYtDlpPlaylistJson(url: string, cookieArgs: string[]): Promise<ResolvedPlaylist | null> {
 	return new Promise((resolve) => {
-		const ytdlpPath = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+		const ytdlpPath = ytdlpBinaryPath();
 		let settled = false;
 		let releaseSlot: () => void = () => {};
 		let timeout: ReturnType<typeof setTimeout> | null = null;
@@ -1755,9 +1836,10 @@ export async function extractMediaUrl(url: string): Promise<string | null> {
  * Run yt-dlp once with a given cookie strategy and return the first direct
  * media URL, or null on failure/timeout.
  */
-function runYtDlp(url: string, cookieArgs: string[], format: string): Promise<string | null> {
+function runYtDlp(url: string, cookieArgs: string[], format: string, signal?: AbortSignal): Promise<string | null> {
     return new Promise((resolve) => {
-        const ytdlpPath = path.resolve(process.cwd(), 'bin', 'yt-dlp');
+        if (signal?.aborted) return resolve(null);
+        const ytdlpPath = ytdlpBinaryPath();
         let settled = false;
         let releaseSlot: () => void = () => {};
         let timeout: ReturnType<typeof setTimeout> | null = null;
@@ -1771,8 +1853,9 @@ function runYtDlp(url: string, cookieArgs: string[], format: string): Promise<st
 
         void acquireYtdlpSlot().then((release) => {
             releaseSlot = release;
-            if (settled) {
+            if (settled || signal?.aborted) {
                 release();
+                if (!settled) resolve(null);
                 return;
             }
             const ytdlp = spawn(ytdlpPath, [
@@ -1787,7 +1870,7 @@ function runYtDlp(url: string, cookieArgs: string[], format: string): Promise<st
                 '-g',
                 '--',
                 url
-            ]);
+            ], { signal });
 
             let output = '';
             timeout = setTimeout(() => {
@@ -1817,7 +1900,7 @@ function runYtDlp(url: string, cookieArgs: string[], format: string): Promise<st
             });
 
             ytdlp.on('error', (err) => {
-                console.error('yt-dlp error (is it installed?):', err);
+                if (!signal?.aborted) console.error('yt-dlp error (is it installed?):', err);
                 done(null);
             });
         });

@@ -48,8 +48,7 @@ struct MediaFireCacheEntry {
     at: Instant,
 }
 
-/// Fresh CDN tokens are reusable briefly — avoids a second ~2–5s page scrape
-/// when enqueue already resolved (or resume re-queues within TTL).
+/// Reuse freshly scraped CDN tokens for repeated format listing.
 static MEDIAFIRE_CDN_CACHE: Lazy<Mutex<HashMap<String, MediaFireCacheEntry>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 const MEDIAFIRE_CDN_TTL: Duration = Duration::from_secs(90);
@@ -353,6 +352,13 @@ pub fn fail_cache_ttl_secs(source: MediaSource) -> u64 {
     }
 }
 
+pub fn is_dns_failure(error: &str) -> bool {
+    let error = error.to_ascii_lowercase();
+    ["failed to resolve", "failure in name resolution", "getaddrinfo", "name or service not known"]
+        .iter()
+        .any(|pattern| error.contains(*pattern))
+}
+
 /// User-facing error matched to the URL platform — never a cross-site message.
 pub fn fail_reason_for_source(source: MediaSource, last_err: Option<&str>) -> String {
     let err = last_err.unwrap_or("").to_lowercase();
@@ -368,17 +374,20 @@ pub fn fail_reason_for_source(source: MediaSource, last_err: Option<&str>) -> St
             "Instagram returned no formats. Log in to Instagram in Chrome, reload the page, and retry.".into()
         }
         MediaSource::YouTube => {
+            if is_dns_failure(&err) {
+                return "Veloce could not resolve YouTube’s address. Check your network or DNS, then retry the badge.".into();
+            }
             if err.contains("challenge solving")
                 || err.contains("signature solving")
                 || err.contains("only images are available")
             {
                 return "YouTube blocked format extraction (JS challenge). Ensure Node.js is installed on your system, restart Veloce, then retry from the badge.".into();
             }
-            if err.contains("not available") || err.contains("private") {
-                return "YouTube reports this video is unavailable (region, sign-in, or age gate). Open it in your browser, sign in if needed, then retry from the Veloce badge.".into();
-            }
             if err.contains("requested format is not available") {
                 return "YouTube returned no progressive formats for this video. Retry with the Veloce badge — alternate player clients will be tried.".into();
+            }
+            if err.contains("not available") || err.contains("private") {
+                return "YouTube reports this video is unavailable (region, sign-in, or age gate). Open it in your browser, sign in if needed, then retry from the Veloce badge.".into();
             }
             "YouTube returned no formats. Sign in to YouTube in Chrome and retry.".into()
         }
@@ -404,47 +413,111 @@ pub fn fail_reason_for_source(source: MediaSource, last_err: Option<&str>) -> St
 
 /// Normalize a URL for consistent caching.
 pub fn normalize_url(url: &str) -> String {
-    let lower = url.to_lowercase();
-    if lower.contains("youtube.com") || lower.contains("youtu.be") {
-        // Extract video ID and build canonical URL
-        if let Some(id) = extract_youtube_id(url) {
-            return format!("https://www.youtube.com/watch?v={}", id);
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return url.to_string();
+    };
+    parsed.set_fragment(None);
+    let host = parsed.host_str().unwrap_or_default();
+    if host == "youtu.be" {
+        if let Some(id) = parsed.path_segments().and_then(|mut parts| parts.find(|s| !s.is_empty())) {
+            return format!("https://www.youtube.com/watch?v={id}");
         }
-    }
-    if lower.contains("instagram.com") {
-        // Strip query; map /reels/ → /reel/ so feed + viewer share one cache key.
-        let no_query = url.split('?').next().unwrap_or(url).trim_end_matches('/');
-        return no_query.replace("/reels/", "/reel/").replace("/Reels/", "/reel/");
-    }
-    // Default: strip query string
-    url.split('?').next().unwrap_or(url).trim_end_matches('/').to_string()
-}
-
-fn extract_youtube_id(url: &str) -> Option<String> {
-    // Handle youtu.be/ID
-    if let Some(short) = url.split("youtu.be/").nth(1) {
-        return short.split('?').next().map(|s| s.split('/').next().unwrap_or(s).to_string());
-    }
-    // Handle youtube.com/watch?v=ID
-    if url.contains("youtube.com/watch") {
-        if let Ok(parsed) = url::Url::parse(url) {
-            for (key, value) in parsed.query_pairs() {
-                if key == "v" && !value.is_empty() {
-                    return Some(value.to_string());
+    } else if host.contains("youtube.com") {
+        if let Some(shorts) = parsed.path().strip_prefix("/shorts/") {
+            if let Some(id) = shorts.split('/').find(|s| !s.is_empty()) {
+                return format!("https://www.youtube.com/shorts/{id}");
+            }
+        }
+        if parsed.path() == "/watch" {
+            if let Some((_, id)) = parsed.query_pairs().find(|(key, _)| key == "v") {
+                if !id.is_empty() {
+                    return format!("https://www.youtube.com/watch?v={id}");
                 }
             }
         }
+    } else if host.contains("instagram.com") {
+        const REELS_PREFIX: &str = "/reels/";
+        let path = parsed.path();
+        let path = if path.get(..REELS_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(REELS_PREFIX)) {
+            format!("/reel/{}", &path[REELS_PREFIX.len()..])
+        } else {
+            path.to_string()
+        };
+        parsed.set_path(path.trim_end_matches('/'));
+        parsed.set_query(None);
     }
-    // Handle youtube.com/shorts/ID
-    if let Some(shorts) = url.split("youtube.com/shorts/").nth(1) {
-        return Some(shorts.split('?').next().unwrap_or(shorts).split('/').next().unwrap_or(shorts).to_string());
-    }
-    None
+    parsed.into()
 }
 
 pub async fn resolve_mediafire(url: &str) -> Result<MediaFireInfo, String> {
+    resolve_mediafire_info(url, false).await
+}
+
+pub async fn refresh_mediafire(url: &str) -> Result<MediaFireInfo, String> {
+    resolve_mediafire_info(url, true).await
+}
+
+pub fn is_mediafire_cdn_for_page(page: &str, direct: &str) -> bool {
+    let Some(canonical) = mediafire_file_page_from_cdn(direct) else { return false };
+    if !direct.starts_with("https://") {
+        return false;
+    }
+    if page == direct {
+        return true;
+    }
+    let key = |url: &str| -> Option<String> {
+        let url = url::Url::parse(url).ok()?;
+        let host = url.host_str()?;
+        if host != "mediafire.com" && !host.ends_with(".mediafire.com") {
+            return None;
+        }
+        let mut parts = url.path_segments()?;
+        (parts.next()? == "file").then_some(())?;
+        Some(parts.next()?.to_string())
+    };
+    key(page).is_some_and(|page_key| key(&canonical).as_deref() == Some(page_key.as_str()))
+}
+
+pub fn is_stale_mediafire_error(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    ["http 403", "http 410", "status 403", "status 410", "forbidden", "ignored range", "mismatched content-range", "mediafire cdn rejected"]
+        .iter().any(|text| message.contains(*text))
+}
+
+pub async fn probe_mediafire_cdn(url: &str) -> bool {
+    if mediafire_file_page_from_cdn(url).is_none() {
+        return false;
+    }
+    MEDIAFIRE_HTTP.head(url).send().await.is_ok_and(|response| {
+        response.status().is_success()
+            && mediafire_file_page_from_cdn(response.url().as_str()).is_some()
+            && (response.headers().get(reqwest::header::CONTENT_DISPOSITION)
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.to_ascii_lowercase().contains("attachment"))
+            || response.headers().get(reqwest::header::CONTENT_TYPE).is_some_and(|value| {
+                let mime = value.to_str().unwrap_or_default();
+                mime.starts_with("video/") || mime.starts_with("audio/") || mime.starts_with("application/octet-stream")
+            }))
+    })
+}
+
+fn mediafire_file_page_from_cdn(raw: &str) -> Option<String> {
+    let url = url::Url::parse(raw).ok()?;
+    let host = url.host_str()?.strip_prefix("download")?.strip_suffix(".mediafire.com")?;
+    if host.is_empty() || !host.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut path = url.path_segments()?.filter(|part| !part.is_empty()).rev();
+    let file = path.next()?;
+    let key = path.next()?;
+    Some(format!("https://www.mediafire.com/file/{key}/{file}"))
+}
+
+async fn resolve_mediafire_info(url: &str, refresh: bool) -> Result<MediaFireInfo, String> {
+    let file_page = mediafire_file_page_from_cdn(url);
+    let url = file_page.as_deref().unwrap_or(url);
     let key = mediafire_cache_key(url);
-    {
+    if !refresh {
         let cache = MEDIAFIRE_CDN_CACHE.lock().unwrap();
         if let Some(entry) = cache.get(&key) {
             if entry.at.elapsed() < MEDIAFIRE_CDN_TTL {
@@ -484,17 +557,18 @@ pub async fn resolve_mediafire(url: &str) -> Result<MediaFireInfo, String> {
                     direct_url,
                     size_bytes,
                 };
-                MEDIAFIRE_CDN_CACHE.lock().unwrap().insert(
-                    key,
-                    MediaFireCacheEntry {
-                        info: info.clone(),
-                        at: Instant::now(),
-                    },
-                );
+                {
+                    let mut cache = MEDIAFIRE_CDN_CACHE.lock().unwrap();
+                    cache.retain(|_, entry| entry.at.elapsed() < MEDIAFIRE_CDN_TTL);
+                    cache.insert(key, MediaFireCacheEntry { info: info.clone(), at: Instant::now() });
+                }
                 log::info!("[MediaFire] CDN URL ready (cached {}s)", MEDIAFIRE_CDN_TTL.as_secs());
                 return Ok(info);
             }
             Err(e) => {
+                if e.starts_with("MediaFire blocked") || e.starts_with("MediaFire HTTP") {
+                    return Err(e);
+                }
                 last_err = e;
                 log::warn!("[MediaFire] Attempt {attempt} failed: {last_err}");
                 if attempt < 3 {
@@ -517,6 +591,10 @@ async fn fetch_mediafire_html(client: &reqwest::Client, url: &str) -> Result<Str
         .map_err(|e| format!("Failed to fetch MediaFire page: {e}"))?;
 
     if !resp.status().is_success() {
+        if resp.status() == reqwest::StatusCode::FORBIDDEN ||
+            resp.headers().get("cf-mitigated").is_some_and(|value| value == "challenge") {
+            return Err("MediaFire blocked the page request. Use the Veloce badge when the MediaFire page shows its Download button.".into());
+        }
         return Err(format!("MediaFire HTTP {}", resp.status()));
     }
 
@@ -747,8 +825,8 @@ mod tests {
     #[test]
     fn test_normalize_url_youtube_shorts() {
         assert_eq!(
-            normalize_url("https://www.youtube.com/shorts/abc123"),
-            "https://www.youtube.com/watch?v=abc123"
+            normalize_url("https://www.youtube.com/shorts/abc123?si=share#fragment"),
+            "https://www.youtube.com/shorts/abc123"
         );
     }
 
@@ -771,16 +849,16 @@ mod tests {
     #[test]
     fn test_normalize_url_generic() {
         assert_eq!(
-            normalize_url("https://example.com/page?query=param"),
-            "https://example.com/page"
+            normalize_url("https://example.com/file.mp4?token=param#fragment"),
+            "https://example.com/file.mp4?token=param"
         );
     }
 
     #[test]
-    fn test_normalize_url_strips_trailing_slash() {
+    fn test_normalize_url_keeps_generic_trailing_slash() {
         assert_eq!(
             normalize_url("https://example.com/page/"),
-            "https://example.com/page"
+            "https://example.com/page/"
         );
     }
 
@@ -879,6 +957,12 @@ mod tests {
     }
 
     #[test]
+    fn youtube_dns_failure_reports_the_network() {
+        let message = fail_reason_for_source(MediaSource::YouTube, Some("Temporary failure in name resolution"));
+        assert!(message.contains("DNS"));
+    }
+
+    #[test]
     fn test_github_blob_to_raw() {
         assert_eq!(
             github_blob_to_raw("https://github.com/o/r/blob/main/file.xml"),
@@ -931,6 +1015,15 @@ mod tests {
         assert_eq!(
             extract_mediafire_download_url(html),
             Some("https://download999.mediafire.com/some/token/file.mkv".to_string())
+        );
+    }
+
+    #[test]
+    fn builds_mediafire_page_from_encoded_cdn_path() {
+        let cdn = "https://download2393.mediafire.com/token/key/example%23file.mp4?expires=1";
+        assert_eq!(
+            mediafire_file_page_from_cdn(cdn).as_deref(),
+            Some("https://www.mediafire.com/file/key/example%23file.mp4"),
         );
     }
 

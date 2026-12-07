@@ -1,5 +1,43 @@
-import { describe, it, expect } from 'vitest';
-import { isDirectFileUrl, isExtractorDomain, normalizeFormatUrl, finalizeFormatsForPicker, isInstagramSilentDashUrl, type MediaFormat } from '../src/lib/server/extractor';
+import { describe, it, expect, vi } from 'vitest';
+import { isDirectFileUrl, isExtractorDomain, normalizeFormatUrl, finalizeFormatsForPicker, isInstagramSilentDashUrl, listFormats, resolveMediafireDownload, type MediaFormat } from '../src/lib/server/extractor';
+
+describe('MediaFire download resolution', () => {
+	it('distinguishes a blocked page from an expired CDN and rejects reuse after a CDN failure', async () => {
+		const page = 'https://www.mediafire.com/file/blocked/file.mp4/file';
+		const cdn = 'https://download1.mediafire.com/token/blocked/file.mp4';
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(new Response(null, { status: 403, headers: { 'cf-mitigated': 'challenge' } }))
+			.mockResolvedValueOnce(new Response(`<a href="${cdn}">Download</a>`));
+		vi.stubGlobal('fetch', fetchMock);
+		try {
+			await expect(resolveMediafireDownload(page)).rejects.toThrow('MediaFire blocked the page request');
+			expect(await resolveMediafireDownload(page, cdn, cdn)).toBeNull();
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+
+	it('refreshes a warm format token and falls back when only the landing page returns 403', async () => {
+		const page = 'https://www.mediafire.com/file/fixture/file.mp4/file';
+		const previous = 'https://download1.mediafire.com/old/fixture/file.mp4';
+		const refreshed = 'https://download1.mediafire.com/new/fixture/file.mp4';
+		const fetchMock = vi.fn()
+			.mockResolvedValueOnce(new Response(`<a href="${previous}">Download</a>`))
+			.mockResolvedValueOnce(new Response(`<a href="${refreshed}">Download</a>`))
+			.mockResolvedValueOnce(new Response(null, { status: 403 }))
+			.mockResolvedValueOnce(new Response(null, { headers: { 'Content-Type': 'video/mp4' } }));
+		vi.stubGlobal('fetch', fetchMock);
+		try {
+			expect((await listFormats(page))[0]?.url).toBe(previous);
+			expect(await resolveMediafireDownload(page, previous)).toBe(refreshed);
+			expect(await resolveMediafireDownload(page, refreshed)).toBe(refreshed);
+			expect(fetchMock).toHaveBeenNthCalledWith(4, refreshed, expect.objectContaining({ method: 'HEAD' }));
+		} finally {
+			vi.unstubAllGlobals();
+		}
+	});
+});
 
 describe('isDirectFileUrl', () => {
 	it('detects direct media/file links by extension', () => {

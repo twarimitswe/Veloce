@@ -63,6 +63,10 @@ export function inferFormatKind(formatUrl: string, protocol?: string): FormatKin
 	return 'progressive';
 }
 
+export function isDnsFailure(error: string): boolean {
+	return /failed to resolve|failure in name resolution|getaddrinfo|name or service not known/i.test(error);
+}
+
 /** User-facing error — always matched to the URL's platform, never a generic cross-site message. */
 export function failReasonForSource(source: MediaSource, lastErr?: string): string {
 	const err = (lastErr || '').toLowerCase();
@@ -88,6 +92,9 @@ export function failReasonForSource(source: MediaSource, lastErr?: string): stri
 	}
 
 	if (source === 'youtube') {
+		if (isDnsFailure(err)) {
+			return 'Veloce could not resolve YouTube’s address. Check your network or DNS, then retry the badge.';
+		}
 		if (
 			err.includes('challenge solving') ||
 			err.includes('signature solving') ||
@@ -95,11 +102,11 @@ export function failReasonForSource(source: MediaSource, lastErr?: string): stri
 		) {
 			return 'YouTube blocked format extraction (JS challenge). Ensure Node.js is installed on your system, restart the Veloce backend, then retry from the badge.';
 		}
-		if (err.includes('not available') || err.includes('private')) {
-			return 'YouTube reports this video is unavailable (region, sign-in, or age gate). Open it in your browser, sign in if needed, then retry from the Veloce badge.';
-		}
 		if (err.includes('requested format is not available')) {
 			return 'YouTube returned no progressive formats for this video. Retry with the Veloce badge — the backend will try alternate player clients.';
+		}
+		if (err.includes('not available') || err.includes('private')) {
+			return 'YouTube reports this video is unavailable (region, sign-in, or age gate). Open it in your browser, sign in if needed, then retry from the Veloce badge.';
 		}
 		return 'YouTube returned no formats. Sign in to YouTube in Chrome and retry.';
 	}

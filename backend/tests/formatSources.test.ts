@@ -30,6 +30,11 @@ describe('failReasonForSource', () => {
 		expect(msg.toLowerCase()).toContain('youtube');
 		expect(msg.toLowerCase()).not.toContain('instagram');
 	});
+
+	it('reports YouTube DNS failures as network errors', () => {
+		const message = failReasonForSource('youtube', 'Temporary failure in name resolution');
+		expect(message).toContain('DNS');
+	});
 });
 
 describe('isManifestFormatUrl', () => {
