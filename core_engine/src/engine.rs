@@ -157,7 +157,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
     // Resume / done markers live in `{parent}/.veloce/` (hidden), not beside the media file.
     let sidecar = resolve_done_path(path);
-    if sidecar.exists() {
+    if sidecar.exists() && !state_path_buf.exists() {
         // Integrity: sidecar alone is not enough — file must exist and match size.
         let complete = path.exists()
             && std::fs::metadata(path)
@@ -176,7 +176,9 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
             );
             return Ok(());
         }
-        crate::elog!("   ⚠️  Stale sidecar — file missing or size mismatch; re-downloading");
+        if path.exists() {
+            return Err("The saved file and current download have different sizes. The original file was kept.".into());
+        }
         let _ = std::fs::remove_file(&sidecar);
     }
 
@@ -204,6 +206,13 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         Some(v) => v,
         None => supports_ranges(&client, &args.url).await,
     };
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() > 0)
+        && !resume_state.as_ref().is_some_and(|state| {
+            ranges_ok || state.completed.iter().all(|done| *done)
+        })
+    {
+        return Err("This link cannot safely resume the saved file. The original file and its checkpoint were kept.".into());
+    }
 
     let piece_size: u64;
     let completed_init: Vec<bool>;
@@ -225,27 +234,6 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         eprintln!("   📐 Piece size: {} bytes ({:.1} MB)", piece_size, piece_size as f64 / 1_048_576.0);
     } else {
         eprintln!("   🆕 Fresh download — no resume state found");
-        let keep_partial = if path.exists() {
-            let existing = std::fs::metadata(path)?.len();
-            if existing > total_size {
-                eprintln!(
-                    "   ⚠️  Partial file larger than remote ({} > {}) — removing",
-                    existing, total_size
-                );
-                std::fs::remove_file(path)?;
-                false
-            } else if existing > 0 {
-                eprintln!(
-                    "   ⚠️  Partial file without valid state: {} / {} bytes — keeping file, re-fetching pieces",
-                    existing, total_size
-                );
-                true
-            } else {
-                false
-            }
-        } else {
-            false
-        };
         let _ = std::fs::remove_file(state_path);
 
         eprintln!(
@@ -293,38 +281,25 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
             }
         }
 
-        if keep_partial {
-            output = SharedOutput::open_existing(path)?;
-            let existing = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-            if existing < total_size {
-                let t_alloc = Instant::now();
-                eprintln!(
-                    "   💾 Reserving file size {} ({:.1} MB)…",
-                    total_size,
-                    total_size as f64 / 1_048_576.0
-                );
-                output.preallocate(total_size)?;
-                eprintln!(
-                    "   💾 Size reserved in {:.2}s (sparse)",
-                    t_alloc.elapsed().as_secs_f64()
-                );
-            }
-            eprintln!("   💾 Resuming into existing partial file");
-        } else {
-            output = SharedOutput::create_or_open(path, true)?;
-            let t_alloc = Instant::now();
-            eprintln!(
-                "   💾 Reserving file size {} ({:.1} MB)…",
-                total_size,
-                total_size as f64 / 1_048_576.0
-            );
-            output.preallocate(total_size)?;
-            eprintln!(
-                "   💾 Size reserved in {:.2}s (sparse) — ready to download",
-                t_alloc.elapsed().as_secs_f64()
-            );
-        }
         completed_init = vec![false; piece_ranges(total_size, piece_size).len()];
+        if ranges_ok {
+            crate::resume::save_bitmap_atomic(
+                state_path, piece_size, total_size, &discovery.etag, &discovery.last_modified,
+                &completed_init.iter().map(|_| AtomicBool::new(false)).collect::<Vec<_>>(), &[],
+            )?;
+        }
+        output = SharedOutput::create_or_open(path, true)?;
+        let t_alloc = Instant::now();
+        eprintln!(
+            "   💾 Reserving file size {} ({:.1} MB)…",
+            total_size,
+            total_size as f64 / 1_048_576.0
+        );
+        output.preallocate(total_size)?;
+        eprintln!(
+            "   💾 Size reserved in {:.2}s (sparse) — ready to download",
+            t_alloc.elapsed().as_secs_f64()
+        );
     }
 
     let pieces: Arc<Vec<(u64, u64)>> = Arc::new(piece_ranges(total_size, piece_size));
