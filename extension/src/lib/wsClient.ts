@@ -4,6 +4,7 @@ export const isConnected = writable(false);
 export const selectedDirectory = writable<string | null>(null);
 export const pickerError = writable<string | null>(null);
 export const downloadActionError = writable<string | null>(null);
+export const repeatDownload = writable<{notificationId: string; fileName: string} | null>(null);
 export const interceptEnabled = writable(true);
 
 export interface PlaylistFormatSettings {
@@ -89,6 +90,14 @@ class VeloceWebSocketClient {
 
 	private handleRuntimeMessage(msg: { type?: string; [key: string]: unknown }) {
 		switch (msg.type) {
+			case 'VELOCE_REPEAT_DOWNLOAD':
+				if (typeof msg.notificationId === 'string' && typeof msg.fileName === 'string') {
+					repeatDownload.set({ notificationId: msg.notificationId, fileName: msg.fileName });
+				}
+				break;
+			case 'VELOCE_REPEAT_CLEARED':
+				repeatDownload.update((request) => request?.notificationId === msg.notificationId ? null : request);
+				break;
 			case 'VELOCE_STATE':
 				isConnected.set(!!msg.connected);
 				if (msg.selectedDirectory !== undefined) {
@@ -134,6 +143,12 @@ class VeloceWebSocketClient {
 
 	connect() {
 		if (!hasChrome) return;
+
+		chrome.storage.session.get('veloce_repeat_download', ({ veloce_repeat_download: request }) => {
+			if (request?.notificationId && request?.fileName && Date.now() - request.payload.queuedAt < 600_000) {
+				repeatDownload.set({ notificationId: request.notificationId, fileName: request.fileName });
+			}
+		});
 
 		if (!this.listening) {
 			chrome.runtime.onMessage.addListener((msg) => {
@@ -227,6 +242,11 @@ class VeloceWebSocketClient {
 	updateSettings(patch: Partial<VeloceSettings>) {
 		void chromeSend({ type: 'VELOCE_SET_SETTINGS', payload: patch });
 	}
+}
+
+export function answerRepeatDownload(notificationId: string, confirm: boolean) {
+	repeatDownload.set(null);
+	void chromeSend({ type: 'VELOCE_ANSWER_REPEAT', notificationId, confirm }).catch(() => {});
 }
 
 export const wsClient = new VeloceWebSocketClient();

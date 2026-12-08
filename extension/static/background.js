@@ -309,6 +309,39 @@ function broadcastToExtension(msg) {
 
 const COMPLETION_NOTIFICATION_PREFIX = 'veloce-done-';
 
+const REPEAT_NOTIFICATION_PREFIX = 'veloce-repeat-';
+const downloadRequests = new BoundedMap(40);
+
+async function askToRepeatDownload(data) {
+	const request = downloadRequests.get(data.requestId);
+	downloadRequests.delete(data.requestId);
+	if (!request) return;
+	const notificationId = REPEAT_NOTIFICATION_PREFIX + data.requestId;
+	await chrome.storage.session.set({ veloce_repeat_download: { notificationId, fileName: data.fileName, ...request } });
+	broadcastToExtension({ type: 'VELOCE_REPEAT_DOWNLOAD', notificationId, fileName: data.fileName });
+	await chrome.notifications.create(notificationId, {
+		type: 'basic', iconUrl: NOTIF_ICON, title: 'Download another copy?',
+		message: String(data.fileName ?? 'This file').slice(0, 250),
+		buttons: [{ title: 'Download another copy' }, { title: 'Keep original' }]
+	});
+}
+
+async function answerRepeatDownload(notificationId, confirm) {
+	if (!notificationId?.startsWith(REPEAT_NOTIFICATION_PREFIX)) return;
+	const { veloce_repeat_download: request } = await chrome.storage.session.get('veloce_repeat_download');
+	if (!request || request.notificationId !== notificationId) return;
+	await chrome.storage.session.remove('veloce_repeat_download');
+	broadcastToExtension({ type: 'VELOCE_REPEAT_CLEARED', notificationId });
+	await chrome.notifications.clear(notificationId);
+	if (confirm && Date.now() - request.payload.queuedAt < 10 * 60 * 1000) {
+		await startDownload({ ...request.payload, queuedAt: Date.now(), confirmRepeat: true }, request.tabId);
+	}
+}
+
+chrome.notifications?.onButtonClicked.addListener((id, button) => {
+	void answerRepeatDownload(id, button === 0).catch(console.error);
+});
+
 function notify(id, title, message) {
 	if (!chrome.notifications) return;
 	try {
@@ -371,6 +404,9 @@ function forgetDownload(id) {
 
 function handleWsMessage(data) {
 	switch (data.type) {
+		case 'DOWNLOAD_CONFIRM_REQUIRED':
+			void askToRepeatDownload(data).catch(console.error);
+			break;
 		case 'DOWNLOAD_SNAPSHOT':
 			if (Array.isArray(data.downloads)) {
 				const snapshot = {};
@@ -823,13 +859,17 @@ async function startDownload(payload, tabId) {
 		notify('veloce-offline', 'Veloce offline', 'Start the backend: veloce start');
 		return false;
 	}
-	let sent = await wsSendAsync({ type: 'NEW_DOWNLOAD', payload: enriched });
+	const requestId = crypto.randomUUID();
+	if (!enriched.playlist) downloadRequests.set(requestId, { payload: enriched, tabId });
+	const message = { type: 'NEW_DOWNLOAD', requestId, payload: enriched };
+	let sent = await wsSendAsync(message);
 	if (!sent) {
 		interceptLog('step 6c: retrying WS connection…');
 		linked = await ensureConnected(4000);
-		sent = linked && await wsSendAsync({ type: 'NEW_DOWNLOAD', payload: enriched });
+		sent = linked && await wsSendAsync(message);
 	}
 	if (!sent) {
+		downloadRequests.delete(requestId);
 		interceptLog('step 6b: FAILED — could not reach coordinator WebSocket');
 		console.error('[Veloce] WS send failed — reload extension and ensure Veloce is running on port 14921');
 		notify('veloce-ws-fail', 'Veloce connection failed', 'Reload the extension and check backend on port 14921');
@@ -1222,6 +1262,9 @@ async function sendDownloadControl(action, downloadId) {
 // ── Messages from popup & content scripts ─────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	switch (msg.type) {
+		case 'VELOCE_ANSWER_REPEAT':
+			void answerRepeatDownload(msg.notificationId, msg.confirm === true).catch(console.error);
+			return false;
 		case 'VELOCE_CONNECT':
 			(async () => {
 				if (await ensureConnected()) await wsSendAsync({ type: 'GET_DOWNLOAD_SNAPSHOT' });

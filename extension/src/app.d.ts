@@ -26,6 +26,9 @@ declare global {
 			connect: (info: { name: string }) => Port;
 		};
 		storage: {
+			session: {
+				get: (keys: string, cb: (r: Record<string, any>) => void) => void;
+			};
 			local: {
 				get: (keys: string | string[] | object, cb: (r: Record<string, any>) => void) => void;
 				set: (obj: Record<string, any>, cb?: () => void) => void;

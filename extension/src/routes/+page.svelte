@@ -5,6 +5,8 @@
 		selectedDirectory,
 		downloads,
 		downloadActionError,
+		repeatDownload,
+		answerRepeatDownload,
 		pickerError,
 		interceptEnabled,
 		settings,
@@ -325,6 +327,16 @@
 	<!-- Queue -->
 	{#if $downloadActionError}
 		<p class="text-xs" role="alert">{$downloadActionError}</p>
+	{/if}
+	{#if $repeatDownload}
+		{@const request = $repeatDownload}
+		<div class="border border-white/25 p-2 text-xs" role="alert">
+			<p>Download another copy of {request.fileName}?</p>
+			<div class="mt-2 flex gap-2">
+				<button type="button" class="border border-white/25 px-2 py-1 cursor-pointer" onclick={() => answerRepeatDownload(request.notificationId, false)}>Keep original</button>
+				<button type="button" class="border border-white px-2 py-1 cursor-pointer" onclick={() => answerRepeatDownload(request.notificationId, true)}>Download another copy</button>
+			</div>
+		</div>
 	{/if}
 	{#if downloadList.length > 0}
 		<div class="flex flex-col gap-2">
