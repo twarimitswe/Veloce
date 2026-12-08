@@ -522,6 +522,10 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			const source = pageSource;
 			// Instagram: always merge via yt-dlp+ffmpeg when no usable engine URL.
 			if (source === 'instagram' && (forceIgMerge || !directUrl)) {
+				if (hasResumeState(savePath)) {
+					await markError(id, 'This format cannot resume the saved ranges. Reopen the source and select the original format.');
+					return;
+				}
 				if (!isInstagramMediaPageUrl(spec.pageUrl)) {
 					await markError(
 						id,
@@ -582,6 +586,10 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			if (muxed?.url && !isManifestFormatUrl(muxed.url)) {
 				finalUrl = muxed.url;
 			} else if (source === 'youtube') {
+				if (hasResumeState(savePath)) {
+					await markError(id, 'This format cannot resume the saved ranges. Reopen the source and select the original format.');
+					return;
+				}
 				// DASH split A/V — yt-dlp + ffmpeg merge (core_engine cannot mux two URLs).
 				const freeMerge = await freeSpaceFor(path.dirname(savePath));
 				if (freeMerge !== null && freeMerge < MIN_FREE_BYTES) {

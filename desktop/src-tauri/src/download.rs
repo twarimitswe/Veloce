@@ -705,6 +705,9 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
 
     // Instagram/YouTube DASH split — yt-dlp + ffmpeg (core_engine cannot mux two URLs).
     if merge_via_ytdlp {
+        if util::has_resume_state(std::path::Path::new(&save_path_str)) {
+            return Err("This format cannot resume the saved ranges. Reopen the source and select the original format.".into());
+        }
         if formats::detect_source(&job.url) == formats::MediaSource::Instagram
             && !formats::is_instagram_media_page_url(&job.url)
         {
