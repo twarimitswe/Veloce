@@ -858,6 +858,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					console.warn(
 						`[Veloce] Direct URL looked stale for ${id}; re-extracting from page and retrying once.`
 					);
+					broadcast({ type: 'DOWNLOAD_ACTIVITY', downloadId: id, activity: 'refreshingLink' });
 					removeBestUrlCache(spec.pageUrl);
 					try {
 						await runDownloadJob({

@@ -96,6 +96,14 @@ impl WsClients {
         self.broadcast(&msg);
     }
 
+    pub fn broadcast_activity(&self, download_id: &str, activity: &str) {
+        self.broadcast(&serde_json::json!({
+            "type": "DOWNLOAD_ACTIVITY",
+            "downloadId": download_id,
+            "activity": activity,
+        }).to_string());
+    }
+
     pub fn broadcast_completed(&self, download_id: &str, status: &str, downloaded: u64, total: u64) {
         let msg = serde_json::json!({
             "type": "DOWNLOAD_COMPLETED",

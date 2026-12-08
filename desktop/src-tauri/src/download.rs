@@ -1102,6 +1102,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                         state_mon.cancellation_flags.lock().unwrap().remove(&id_mon);
                         let _ = state_mon.db.update_download_status(&id_mon, "queued");
                         state_mon.emit_status(&id_mon, "queued", None).await;
+                        state_mon.ws_clients.broadcast_activity(&id_mon, "refreshingLink");
                         log::info!("[MediaFire] Refreshing rejected CDN link for {id_mon}");
                         state_mon.scheduler.retry(retry);
                         pump_scheduler(state_mon.clone());
