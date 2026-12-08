@@ -63,7 +63,11 @@ jobs:
           file="$sidecars/yt-dlp-$TARGET$suffix"
           curl --fail --silent --show-error --location --retry 3 \
             "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/$YTDLP_ASSET" -o "$file"
-          printf '%s  %s\n' "$YTDLP_SHA256" "$file" | sha256sum --check
+          actual=$(sha256sum "$file" | cut -d ' ' -f 1)
+          if [[ $actual != "$YTDLP_SHA256" ]]; then
+            echo "Checksum mismatch for $YTDLP_ASSET" >&2
+            exit 1
+          fi
           chmod +x "$file"
       - name: Build native installer
         working-directory: desktop
