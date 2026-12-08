@@ -272,6 +272,7 @@ pub fn request_time(value: Option<i64>) -> i64 {
 }
 
 pub struct StartDownloadRequest {
+    pub request_id: Option<String>,
     pub queued_at: Option<i64>,
     pub mediafire_browser_link: bool,
     pub url: String,
@@ -444,7 +445,7 @@ pub async fn enqueue_download_job(
             let final_dl = if tot > 0 { tot } else { dl };
             state
                 .ws_clients
-                .broadcast_ack(&done.id, &done.file_name, "completed", done.queued_at.unwrap_or(0), &done.url);
+                .broadcast_ack(&done.id, &done.file_name, "completed", done.queued_at.unwrap_or(0), &done.url, None, req.request_id.as_deref());
             state.emit_download_added(
                 &done.id,
                 &done.url,
@@ -588,8 +589,14 @@ pub async fn enqueue_download_job(
         Some(download_url.clone())
     };
     let queued_at;
+    let mut activity = None;
     if let Ok(Some(existing)) = state.db.get_download(&download_id) {
         queued_at = existing.queued_at.unwrap_or(0);
+        activity = match existing.status.as_str() {
+            "paused" => Some("resuming"),
+            "error" | "failed" | "cancelled" => Some("retrying"),
+            _ => None,
+        };
         if let Some(url) = stored_direct_url.as_deref() {
             state.db.update_download_url(&download_id, url).map_err(|e| e.to_string())?;
         }
@@ -646,7 +653,7 @@ pub async fn enqueue_download_job(
     state.track_download(status).await;
     state
         .ws_clients
-        .broadcast_ack(&download_id, &safe_name, "queued", queued_at, &req.url);
+        .broadcast_ack(&download_id, &safe_name, "queued", queued_at, &req.url, activity, req.request_id.as_deref());
 
     let job_state = crate::scheduler::JobState {
         id: download_id.clone(),
@@ -1187,7 +1194,7 @@ pub async fn save_blob_download(
 
     state
         .ws_clients
-        .broadcast_ack(&download_id, &file_name, "completed", queued_at, source_url);
+        .broadcast_ack(&download_id, &file_name, "completed", queued_at, source_url, None, None);
     state.ws_clients.broadcast_completed(
         &download_id,
         "completed",
@@ -1312,7 +1319,8 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
     let _ = state.scheduler.remove_queued(id);
 
     let _ = state.db.update_download_status(id, "queued");
-    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0), &row.url);
+    let activity = if row.status == "paused" { "resuming" } else { "retrying" };
+    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0), &row.url, Some(activity), None);
     state.emit_status(id, "queued", None).await;
     state.emit_download_added(
         id,
@@ -1329,6 +1337,7 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
     if let Err(e) = enqueue_download_job(
         state.clone(),
         StartDownloadRequest {
+            request_id: None,
             queued_at: row.queued_at,
             mediafire_browser_link: false,
             url: row.url.clone(),

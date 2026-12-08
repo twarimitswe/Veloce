@@ -39,6 +39,7 @@ async fn start_download(
     download::enqueue_download_job(
         state.inner().clone(),
         StartDownloadRequest {
+            request_id: None,
             queued_at: None,
             mediafire_browser_link: false,
             url,

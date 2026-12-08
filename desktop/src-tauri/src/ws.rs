@@ -79,6 +79,8 @@ impl WsClients {
         status: &str,
         queued_at: i64,
         source_url: &str,
+        activity: Option<&str>,
+        request_id: Option<&str>,
     ) {
         let msg = serde_json::json!({
             "type": "DOWNLOAD_ACK",
@@ -87,6 +89,8 @@ impl WsClients {
             "status": status,
             "queuedAt": queued_at,
             "sourceUrl": source_url,
+            "activity": activity,
+            "requestId": request_id,
         })
         .to_string();
         self.broadcast(&msg);
@@ -527,6 +531,7 @@ async fn handle_message(
                     serde_json::json!({
                         "type": "DOWNLOAD_ERROR",
                         "downloadId": null,
+                        "requestId": data["requestId"],
                         "error": "No URL provided"
                     })
                     .to_string(),
@@ -543,6 +548,7 @@ async fn handle_message(
                     serde_json::json!({
                         "type": "DOWNLOAD_ERROR",
                         "downloadId": null,
+                        "requestId": data["requestId"],
                         "error": "Blocked: download URL points to a private or local network address"
                     })
                     .to_string(),
@@ -557,6 +563,7 @@ async fn handle_message(
                         serde_json::json!({
                             "type": "DOWNLOAD_ERROR",
                             "downloadId": null,
+                            "requestId": data["requestId"],
                             "error": "Blocked: direct URL points to a private or local network address"
                         })
                         .to_string(),
@@ -646,6 +653,8 @@ async fn handle_message(
                             "fileName": existing.file_name,
                             "status": status,
                             "queuedAt": existing.queued_at.unwrap_or(0),
+                            "requestId": data["requestId"],
+                            "alreadyActive": true,
                         })
                         .to_string(),
                     );
@@ -674,7 +683,10 @@ async fn handle_message(
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string());
             let threads = payload["threads"].as_u64().map(|t| t as u32);
+            let request_id = data["requestId"].as_str().map(str::to_owned);
+            let resumed_id = saved_path.as_ref().map(|_| download_id.clone());
             let req = StartDownloadRequest {
+                request_id: request_id.clone(),
                 queued_at: Some(download::request_time(payload["queuedAt"].as_i64())),
                 mediafire_browser_link: payload["mediafireBrowserLink"].as_bool().unwrap_or(false),
                 url,
@@ -701,7 +713,8 @@ async fn handle_message(
                         let _ = task_tx.send(
                             serde_json::json!({
                                 "type": "DOWNLOAD_ERROR",
-                                "downloadId": null,
+                                "downloadId": resumed_id,
+                                "requestId": request_id,
                                 "error": e,
                             })
                             .to_string(),

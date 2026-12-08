@@ -903,6 +903,7 @@ function categoryFor(sourceUrl: string, rawName: string): { category: string; ra
 }
 
 interface QueueOpts {
+	requestId?: string;
 	confirmRepeat?: boolean;
 	macAddress: string;
 	rawUrl: string; // normalized source url (used for dedup + re-extraction)
@@ -1082,7 +1083,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 			}).where(and(eq(downloads.id, duplicate.id), eq(downloads.status, duplicate.status))).returning();
 			if (!updated) return { ok: true, downloadId: duplicate.id };
 			migrateLegacySidecars(duplicate.savePath);
-			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, sourceUrl: duplicate.url, status: 'queued', queuedAt: duplicate.queuedAt ?? 0 });
+			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, sourceUrl: duplicate.url, status: 'queued', queuedAt: duplicate.queuedAt ?? 0, requestId: opts.requestId, activity: duplicate.status === 'paused' ? 'resuming' : 'retrying' });
 			scheduleDownload({
 				...specFromRow(updated),
 				queuedAt: opts.queuedAt,
@@ -1090,7 +1091,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 			});
 			return { ok: true, downloadId: duplicate.id };
 		}
-		broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: duplicate.status, queuedAt: duplicate.queuedAt ?? 0 });
+		broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: duplicate.status, queuedAt: duplicate.queuedAt ?? 0, requestId: opts.requestId, alreadyActive: true });
 		return { ok: true, downloadId: duplicate.id };
 	}
 	const done = matching.find((d) => d.status === 'completed' && completedFileStillExists(d.savePath) && !hasResumeState(d.savePath));
@@ -1116,7 +1117,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	} finally {
 		reservedSavePaths.delete(savePath);
 	}
-	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, sourceUrl: opts.rawUrl, status: 'queued', queuedAt: opts.queuedAt });
+	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, sourceUrl: opts.rawUrl, status: 'queued', queuedAt: opts.queuedAt, requestId: opts.requestId });
 
 	scheduleDownload({
 		id: downloadId,
@@ -1359,13 +1360,13 @@ export function setupWebSocketServer(server: Server) {
 					// Validate the URL up front (scheme + SSRF guard).
 					const safety = isSafeDownloadUrl(data.payload.url ?? '');
 					if (!safety.ok) {
-						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: safety.reason }));
+						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: safety.reason }));
 						return;
 					}
 					if (data.payload.directUrl) {
 						const directSafety = isSafeDownloadUrl(data.payload.directUrl);
 						if (!directSafety.ok) {
-							ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: directSafety.reason }));
+							ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: directSafety.reason }));
 							return;
 						}
 					}
@@ -1423,6 +1424,7 @@ export function setupWebSocketServer(server: Server) {
 					}
 
 					const result = await queueDownload({
+						requestId: data.requestId,
 						macAddress,
 						rawUrl,
 						fileName: data.payload.fileName || 'download_file',
@@ -1438,7 +1440,7 @@ export function setupWebSocketServer(server: Server) {
 					if (!result.ok) {
 						ws.send(JSON.stringify('confirm' in result
 							? { type: 'DOWNLOAD_CONFIRM_REQUIRED', requestId: data.requestId, fileName: result.confirm }
-							: { type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
+							: { type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: result.error }));
 					}
 				} else if (data.type === 'LIST_FORMATS') {
 					// Non-blocking — desktop tokio::spawn parity. Awaiting yt-dlp here used to
@@ -1514,7 +1516,7 @@ export function setupWebSocketServer(server: Server) {
 							.where(and(eq(downloads.id, row.id), eq(downloads.status, row.status)))
 							.returning({ id: downloads.id });
 						if (!accepted) return;
-						broadcast({ type: 'DOWNLOAD_ACK', downloadId: row.id, fileName: row.fileName, status: 'queued', queuedAt: row.queuedAt ?? 0 });
+						broadcast({ type: 'DOWNLOAD_ACK', downloadId: row.id, fileName: row.fileName, status: 'queued', queuedAt: row.queuedAt ?? 0, activity: row.status === 'paused' ? 'resuming' : 'retrying' });
 						scheduleDownload(specFromRow(row));
 					}
 				} else if (data.type === 'CANCEL_DOWNLOAD') {
