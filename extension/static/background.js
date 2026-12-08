@@ -308,14 +308,32 @@ function broadcastToExtension(msg) {
 }
 
 const COMPLETION_NOTIFICATION_PREFIX = 'veloce-done-';
-
 const REPEAT_NOTIFICATION_PREFIX = 'veloce-repeat-';
 const downloadRequests = new BoundedMap(40);
+
+function reportDownloadRequest(requestId, message, isError = false) {
+	const request = downloadRequests.get(requestId);
+	downloadRequests.delete(requestId);
+	if (request?.tabId != null) {
+		chrome.tabs.sendMessage(request.tabId, { type: 'VELOCE_DOWNLOAD_FEEDBACK', message, isError })
+			.catch(() => {});
+	}
+}
+
+function hasDownloadSource(download) {
+	return /^https?:\/\//i.test(download?.sourceUrl ?? '');
+}
 
 async function askToRepeatDownload(data) {
 	const request = downloadRequests.get(data.requestId);
 	downloadRequests.delete(data.requestId);
 	if (!request) return;
+	if (request.tabId != null) {
+		chrome.tabs.sendMessage(request.tabId, {
+			type: 'VELOCE_DOWNLOAD_FEEDBACK',
+			message: 'Already downloaded. Confirm in Veloce to save another copy.'
+		}).catch(() => {});
+	}
 	const notificationId = REPEAT_NOTIFICATION_PREFIX + data.requestId;
 	await chrome.storage.session.set({ veloce_repeat_download: { notificationId, fileName: data.fileName, ...request } });
 	broadcastToExtension({ type: 'VELOCE_REPEAT_DOWNLOAD', notificationId, fileName: data.fileName });
@@ -422,13 +440,15 @@ function handleWsMessage(data) {
 						fileName: d.fileName ?? prev?.fileName ?? 'Unknown file',
 						sourceUrl: d.sourceUrl ?? prev?.sourceUrl,
 						status,
+						activity: status === 'queued' || status === 'downloading' ? prev?.activity : undefined,
 						downloaded,
 						total,
 						speedBps: status === 'downloading' ? (prev?.speedBps ?? 0) : 0,
 						etaSecs: status === 'downloading' ? (prev?.etaSecs ?? 0) : 0,
+						failureTitle: status === 'error' ? prev?.failureTitle : undefined,
 						error:
 							status === 'error'
-								? d.error || prev?.error || 'Download failed — click Retry'
+								? d.error || prev?.error || 'The download stopped before it finished.'
 								: undefined,
 						isPlaylist: d.isPlaylist === true,
 						playlistCurrent: d.playlistCurrent,
@@ -441,13 +461,35 @@ function handleWsMessage(data) {
 				broadcastToExtension({ type: 'VELOCE_STATE', connected, downloads, selectedDirectory });
 			}
 			break;
-		case 'DOWNLOAD_ACK':
+		case 'DOWNLOAD_ACK': {
+			const prev = downloads[data.downloadId];
+			const status = data.status ?? 'queued';
+			const activity = data.activity ?? (status === 'queued' ? (
+				prev?.status === 'paused' ? 'resuming' : prev?.status === 'error' ? 'retrying' : prev?.activity
+			) : undefined);
+			if (!data.alreadyActive || !prev) {
+				upsertDownload(data.downloadId, {
+					fileName: data.fileName,
+					...(data.sourceUrl ? { sourceUrl: data.sourceUrl } : {}),
+					status,
+					activity,
+					queuedAt: data.queuedAt ?? prev?.queuedAt ?? Date.now(),
+					error: undefined,
+					speedBps: 0,
+					etaSecs: 0
+				});
+			}
+			const name = data.fileName || 'download';
+			const message = data.alreadyActive ? `Already ${(prev?.status ?? status) === 'queued' ? 'queued' : 'in progress'}: ${name}`
+				: activity === 'resuming' ? `Resuming ${name}…`
+				: activity === 'retrying' ? `Retrying ${name}…`
+				: status === 'completed' ? `Already downloaded: ${name}` : `Queued ${name}`;
+			if (data.requestId) reportDownloadRequest(data.requestId, message);
+			break;
+		}
+		case 'DOWNLOAD_ACTIVITY':
 			upsertDownload(data.downloadId, {
-				fileName: data.fileName,
-				...(data.sourceUrl ? { sourceUrl: data.sourceUrl } : {}),
-				status: data.status ?? 'queued',
-				queuedAt: data.queuedAt ?? downloads[data.downloadId]?.queuedAt ?? Date.now(),
-				error: undefined,
+				activity: data.activity,
 				speedBps: 0,
 				etaSecs: 0
 			});
@@ -455,6 +497,7 @@ function handleWsMessage(data) {
 		case 'PROGRESS':
 			upsertDownload(data.downloadId, {
 				status: 'downloading',
+				activity: data.speedBps > 0 ? undefined : downloads[data.downloadId]?.activity,
 				downloaded: data.downloaded ?? 0,
 				total: data.total ?? 0,
 				speedBps: data.speedBps ?? 0,
@@ -473,6 +516,7 @@ function handleWsMessage(data) {
 			const name = prev?.fileName ?? 'Download';
 			upsertDownload(data.downloadId, {
 				status: data.status ?? 'completed',
+				activity: undefined,
 				downloaded: tot,
 				total: tot,
 				speedBps: 0,
@@ -483,7 +527,7 @@ function handleWsMessage(data) {
 			break;
 		}
 		case 'DOWNLOAD_PAUSED':
-			upsertDownload(data.downloadId, { status: 'paused', speedBps: 0, etaSecs: 0, error: undefined });
+			upsertDownload(data.downloadId, { status: 'paused', activity: undefined, speedBps: 0, etaSecs: 0, error: undefined });
 			break;
 		case 'DOWNLOAD_CANCELLED': {
 			const name = downloads[data.downloadId]?.fileName ?? 'Download';
@@ -495,14 +539,26 @@ function handleWsMessage(data) {
 			forgetDownload(data.downloadId);
 			break;
 		case 'DOWNLOAD_ERROR': {
-			const name = downloads[data.downloadId]?.fileName ?? 'Download';
+			const prev = downloads[data.downloadId];
+			const request = downloadRequests.get(data.requestId);
+			const name = prev?.fileName ?? request?.payload.fileName ?? 'Download';
+			const title = prev?.status === 'error' && prev.failureTitle ? prev.failureTitle
+				: prev?.activity === 'resuming' ? 'Could not resume'
+				: prev?.activity === 'retrying' || prev?.activity === 'refreshingLink' ? 'Retry failed'
+				: 'Download failed';
+			const error = data.error || 'The download stopped before it finished.';
+			const sourceHint = hasDownloadSource(prev) && !prev.isPlaylist
+				? ' Open Source page in Veloce and select the same download again.' : '';
 			upsertDownload(data.downloadId, {
 				status: 'error',
-				error: data.error ?? 'Download failed',
+				activity: undefined,
+				failureTitle: title,
+				error,
 				speedBps: 0,
 				etaSecs: 0
 			});
-			notify(`veloce-err-${data.downloadId ?? Date.now()}`, 'Download failed', `${name}: ${data.error ?? 'Unknown error'}`);
+			if (data.requestId) reportDownloadRequest(data.requestId, error, true);
+			notify(`veloce-err-${data.downloadId ?? Date.now()}`, `${title}: ${name}`, error + sourceHint);
 			break;
 		}
 		case 'FILE_ACTION_ERROR': {

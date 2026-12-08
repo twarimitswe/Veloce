@@ -31,6 +31,8 @@ export interface DownloadItem {
 	fileName: string;
 	sourceUrl?: string;
 	status: DownloadStatus;
+	activity?: 'resuming' | 'retrying' | 'refreshingLink';
+	failureTitle?: string;
 	downloaded: number;
 	total: number;
 	speedBps: number;
@@ -50,22 +52,6 @@ export interface PlaylistTrack {
 }
 
 export const downloads = writable<Record<string, DownloadItem>>({});
-
-function upsertDownload(id: string, patch: Partial<DownloadItem>) {
-	downloads.update((map) => {
-		const prev = map[id] ?? {
-			id,
-			fileName: 'Unknown file',
-			status: 'queued' as DownloadStatus,
-			downloaded: 0,
-			total: 0,
-			speedBps: 0,
-			etaSecs: 0,
-			updatedAt: Date.now()
-		};
-		return { ...map, [id]: { ...prev, ...patch, updatedAt: Date.now() } };
-	});
-}
 
 const hasChrome = typeof chrome !== 'undefined' && !!chrome.runtime?.id;
 
@@ -112,7 +98,7 @@ class VeloceWebSocketClient {
 				if (msg.download) {
 					const d = msg.download as DownloadItem;
 					this.downloadRevision++;
-					upsertDownload(d.id, d);
+					downloads.update((map) => ({ ...map, [d.id]: { ...d, updatedAt: Date.now() } }));
 				}
 				break;
 			case 'VELOCE_DOWNLOAD_REMOVED':
@@ -143,7 +129,6 @@ class VeloceWebSocketClient {
 
 	connect() {
 		if (!hasChrome) return;
-
 		chrome.storage.session.get('veloce_repeat_download', ({ veloce_repeat_download: request }) => {
 			if (request?.notificationId && request?.fileName && Date.now() - request.payload.queuedAt < 600_000) {
 				repeatDownload.set({ notificationId: request.notificationId, fileName: request.fileName });

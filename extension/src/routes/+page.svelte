@@ -116,6 +116,15 @@
 	const inputClass =
 		'w-full bg-[#000d1f] border border-white/30 px-3 py-2 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-white';
 
+	function statusText(d: DownloadItem): string {
+		if (d.status === 'error') return d.failureTitle ?? 'Failed';
+		if (d.activity === 'resuming') return 'Resuming…';
+		if (d.activity === 'retrying') return 'Retrying…';
+		if (d.activity === 'refreshingLink') return 'Retrying with a fresh link…';
+		if (d.status === 'downloading' && !d.speedBps && !d.isPlaylist) return 'Waiting for data…';
+		return d.status;
+	}
+
 	function pct(d: DownloadItem): number {
 		if (!d.total) return 0;
 		return Math.min(100, Math.round((d.downloaded / d.total) * 100));
@@ -358,11 +367,14 @@
 							{#if d.status === 'completed'}{@render completedIcon()}{/if}
 							<span class="text-xs truncate flex-1" title={d.fileName}>{d.fileName}</span>
 						</div>
-						<span class="text-[9px] uppercase tracking-wider opacity-70 shrink-0">{d.status}</span>
+						<span class="text-[9px] uppercase tracking-wider opacity-70 shrink-0" aria-live="polite">{statusText(d)}</span>
 					</div>
 
 					{#if d.status === 'error'}
-						<p class="text-[11px] opacity-80">{d.error || 'Download failed'}</p>
+						<p class="text-[11px] opacity-80">{d.error || 'The download stopped before it finished.'}</p>
+						{#if !d.isPlaylist && d.sourceUrl && /^https?:\/\//i.test(d.sourceUrl)}
+							<p class="text-[11px] opacity-70">Open Source page and select the same download again to retry.</p>
+						{/if}
 					{:else}
 						<div class="h-1 w-full bg-white/15">
 							<div
@@ -378,7 +390,7 @@
 									{formatBytes(d.downloaded)}{d.total ? ` / ${formatBytes(d.total)}` : ''}
 								{/if}
 							</span>
-							{#if d.status === 'downloading'}
+							{#if d.status === 'downloading' && d.speedBps > 0}
 								<span>{formatBytes(d.speedBps)}/s · {formatEta(d.etaSecs)}</span>
 							{:else if d.status === 'completed'}
 								<button type="button" title="Show in folder" onclick={() => wsClient.revealFile(d.id)}

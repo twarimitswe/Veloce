@@ -1226,6 +1226,9 @@
 				interceptLog('prefetch failed (background)', { url: msg.url, prefetch: msg.prefetch });
 				prefetchStarted.delete(normalizeBadgeKey(msg.url));
 			}
+			if (msg.type === 'VELOCE_DOWNLOAD_FEEDBACK' && typeof msg.message === 'string') {
+				showVeloceToast(msg.message, msg.isError === true);
+			}
 			if (msg.type === 'VELOCE_DOWNLOAD_CANCELLED') {
 				interceptLog('download cancelled', { fileName: msg.fileName });
 				showVeloceToast(`Veloce: cancelled ${msg.fileName || 'download'}`, true);
@@ -1684,8 +1687,7 @@
 							showVeloceToast('Veloce: backend offline — run desktop or: veloce start', true);
 							return;
 						}
-						interceptLog('step 7: download queued OK', { fileName, directUrl: fmt.url });
-						showVeloceToast(`Veloce: downloading ${fileName}`, false);
+						interceptLog('step 7: download request sent', { fileName });
 					});
 				} catch (clickErr) {
 					console.error('[Veloce] Format button click error:', clickErr);
