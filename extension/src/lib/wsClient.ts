@@ -184,7 +184,12 @@ class VeloceWebSocketClient {
 		void chromeSend({ type: 'VELOCE_CONTROL', action: 'PAUSE_DOWNLOAD', downloadId: id });
 	}
 	resumeDownload(id: string) {
-		void chromeSend({ type: 'VELOCE_CONTROL', action: 'RESUME_DOWNLOAD', downloadId: id });
+		downloadActionError.set(null);
+		void chromeSend<{ ok: boolean }>({ type: 'VELOCE_CONTROL', action: 'RESUME_DOWNLOAD', downloadId: id })
+			.then((response) => {
+				if (!response?.ok) throw new Error();
+			})
+			.catch(() => downloadActionError.set('Could not reach the coordinator. Reconnect and try again.'));
 	}
 	cancelDownload(id: string) {
 		void chromeSend({ type: 'VELOCE_CONTROL', action: 'CANCEL_DOWNLOAD', downloadId: id });
