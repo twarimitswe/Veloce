@@ -367,7 +367,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.6** has filename and playlist search, per-track search, persistent history, file reveal, and small completion checks. The offscreen document holds the socket. Foreground events drive capture and hidden tabs suspend observation.
+- Extension **v1.8.7** adds source links for unfinished downloads and asks before downloading a second copy of a completed file. The offscreen document holds the socket and hidden tabs suspend observation.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
