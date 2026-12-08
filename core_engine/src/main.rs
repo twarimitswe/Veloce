@@ -27,13 +27,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Err(e) = run_download(args).await {
+        let error = if core_engine::discover::is_connection_failure(e.as_ref()) {
+            "Could not reach the download server. Check your connection and retry to continue from saved progress.".to_string()
+        } else {
+            e.to_string()
+        };
         // Emit fatal JSON on stdout so coordinators can show discovery/merge errors
         // in the UI instead of a bare "Engine exited with code 1".
         println!(
             "{}",
             json!({
                 "type": "fatal",
-                "error": e.to_string(),
+                "error": error,
             })
         );
         std::process::exit(1);

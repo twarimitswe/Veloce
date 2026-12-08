@@ -1102,7 +1102,7 @@ export function isMediafireCdnForPage(pageUrl: string, directUrl: string): boole
 	}
 }
 
-class MediaFirePageError extends Error {}
+export class MediaFirePageError extends Error {}
 
 function isMediafireFilePage(url: string): boolean {
 	return /www\.mediafire\.com\/file\//i.test(url);
@@ -1213,6 +1213,9 @@ async function parseMediafirePage(
 	} catch (e) {
 		if (e instanceof MediaFirePageError) throw e;
 		console.error('[Extractor] Failed to parse Mediafire page', e);
+		if ((e instanceof TypeError && e.message === 'fetch failed') || (e instanceof Error && ['TimeoutError', 'AbortError'].includes(e.name))) {
+			throw new MediaFirePageError('Could not reach the MediaFire file page. Check your connection and retry. Veloce keeps any saved progress.');
+		}
 		return null;
 	}
 }

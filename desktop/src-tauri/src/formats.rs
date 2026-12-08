@@ -588,7 +588,10 @@ async fn fetch_mediafire_html(client: &reqwest::Client, url: &str) -> Result<Str
         .header("Accept-Language", "en-US,en;q=0.9")
         .send()
         .await
-        .map_err(|e| format!("Failed to fetch MediaFire page: {e}"))?;
+        .map_err(|e| {
+            log::warn!("[MediaFire] Page request failed: {}", e.without_url());
+            "Could not reach the MediaFire file page. Check your connection and retry. Veloce keeps any saved progress.".to_string()
+        })?;
 
     if !resp.status().is_success() {
         if resp.status() == reqwest::StatusCode::FORBIDDEN ||

@@ -23,7 +23,7 @@ console.log = (...args) => logWithTime(origLog, ...args);
 console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
-import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, resolveMediafireDownload, isMediafireCdnForPage } from './extractor';
+import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
 import { detectMediaSource } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
@@ -876,7 +876,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 		console.error('❌ Background processing failed:', e);
 		running.delete(id);
 		try {
-			await markError(id, 'Internal error while starting download');
+			await markError(id, e instanceof MediaFirePageError ? e.message : 'Could not start this download. Check the coordinator log for details and retry.');
 		} catch {}
 	}
 }

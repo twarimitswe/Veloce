@@ -136,6 +136,13 @@ pub async fn discover_resume_quick(
     anyhow::bail!("resume quick-probe got HTTP {status}, need 206")
 }
 
+pub fn is_connection_failure(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |cause| cause.source()).any(|cause| {
+        cause.downcast_ref::<reqwest::Error>()
+            .is_some_and(|request| request.is_connect() || request.is_timeout())
+    })
+}
+
 /// Discover size + validators. Retries transient connect/timeout failures.
 pub async fn discover(client: &Client, url: &str) -> anyhow::Result<Discovery> {
     let mut last_err = None;
@@ -144,7 +151,8 @@ pub async fn discover(client: &Client, url: &str) -> anyhow::Result<Discovery> {
             Ok(d) => return Ok(d),
             Err(e) => {
                 let msg = e.to_string();
-                let retryable = msg.contains("timed out")
+                let retryable = is_connection_failure(e.as_ref())
+                    || msg.contains("timed out")
                     || msg.contains("timeout")
                     || msg.contains("connection")
                     || msg.contains("Connect")
@@ -157,7 +165,7 @@ pub async fn discover(client: &Client, url: &str) -> anyhow::Result<Discovery> {
                 if !retryable || attempt == 3 {
                     break;
                 }
-                tokio::time::sleep(Duration::from_millis(400 * attempt as u64)).await;
+                tokio::time::sleep(Duration::from_secs(if attempt == 1 { 1 } else { 3 })).await;
             }
         }
     }
