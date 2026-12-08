@@ -321,7 +321,7 @@
 						showVeloceToast('Veloce: could not start playlist — is the backend running?', true);
 						return;
 					}
-					showVeloceToast('Veloce: playlist job started (uses Settings → Playlist downloads)', false);
+					showVeloceToast('Veloce: playlist request sent', false);
 				});
 			});
 		}

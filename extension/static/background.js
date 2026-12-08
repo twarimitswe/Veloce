@@ -572,7 +572,7 @@ function handleWsMessage(data) {
 			broadcastToExtension({ type: 'VELOCE_SETTINGS', settings });
 			break;
 		case 'PLAYLIST_QUEUED':
-			notify('veloce-pl-' + Date.now(), 'Playlist started', `"${data.title || 'Playlist'}" — ${data.total} tracks, one job (see Settings for format).`);
+			notify('veloce-pl-' + Date.now(), 'Playlist queued', `"${data.title || 'Playlist'}" — ${data.total} tracks, one job (see Settings for format).`);
 			if (data.playlistId) {
 				upsertDownload(data.playlistId, {
 					fileName: `${data.title || 'Playlist'} (0/${data.total} tracks)`,
