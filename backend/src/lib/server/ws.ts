@@ -48,7 +48,6 @@ import { buildEngineCliArgs, coreEngineBinaryPath } from './engineCli';
 import { resolveGithubDownloadUrl } from './github';
 import { isSafeDownloadUrl, sanitizeFileName, safeJoin, categoryForExt, completedFileStillExists, sanitizeDownloadMediaUrl } from './util';
 import {
-	reuseOrUniqueSavePath,
 	pathIsOccupied,
 	removeResumeSidecars,
 	sweepLegacySidecars,
@@ -72,6 +71,7 @@ function playlistRuntimeFromSettings(): PlaylistRuntime {
 function playlistJobToSnapshot(row: typeof import('./db/schema').playlistJobs.$inferSelect) {
 	return {
 		downloadId: row.id,
+		sourceUrl: row.playlistUrl,
 		playlistId: row.id,
 		fileName: `${row.title} (${row.currentIndex}/${row.totalTracks} tracks)`,
 		status: row.status === 'cancelled' ? 'error' : row.status,
@@ -208,17 +208,15 @@ function isAllowedOrigin(origin?: string): boolean {
 
 const reservedSavePaths = new Set<string>();
 
-/** Reserve an unclaimed path, preserving a usable resume path when requested. */
-async function reserveSavePath(savePath: string, reusePartial: boolean): Promise<string> {
-	const reused = reusePartial ? reuseOrUniqueSavePath(savePath) : savePath;
+/** New jobs reserve a path without claiming another file's checkpoint. */
+async function reserveSavePath(savePath: string): Promise<string> {
 	const dir = path.dirname(savePath);
 	const ext = path.extname(savePath);
 	const stem = path.basename(savePath, ext);
-	for (let i = -1; ; i++) {
-		const candidate = i === -1 ? reused : i === 0 ? savePath : path.join(dir, `${stem} (${i})${ext}`);
-		if (i >= 0 && candidate === reused) continue;
+	for (let i = 0; ; i++) {
+		const candidate = i === 0 ? savePath : path.join(dir, `${stem} (${i})${ext}`);
 		migrateLegacySidecars(candidate);
-		if (pathIsOccupied(candidate) && !(i === -1 && reusePartial && hasResumeState(candidate))) continue;
+		if (pathIsOccupied(candidate)) continue;
 		if (reservedSavePaths.has(candidate)) continue;
 		reservedSavePaths.add(candidate);
 		try {
@@ -655,7 +653,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 						const baseDir = path.dirname(path.dirname(savePath));
 						const newPath = safeJoin(baseDir, spec.category, betterName);
 						if (newPath && newPath !== savePath) {
-							const reservedPath = await reserveSavePath(newPath, false);
+							const reservedPath = await reserveSavePath(newPath);
 							try {
 								const resolvedName = path.basename(reservedPath);
 								await db.update(downloads).set({ fileName: resolvedName, savePath: reservedPath }).where(eq(downloads.id, id));
@@ -905,6 +903,7 @@ function categoryFor(sourceUrl: string, rawName: string): { category: string; ra
 }
 
 interface QueueOpts {
+	confirmRepeat?: boolean;
 	macAddress: string;
 	rawUrl: string; // normalized source url (used for dedup + re-extraction)
 	fileName: string;
@@ -958,7 +957,7 @@ async function saveBlobDownload(opts: {
 		return { ok: false, error: 'Insufficient disk space.' };
 	}
 
-	const savePath = await reserveSavePath(desiredPath, false);
+	const savePath = await reserveSavePath(desiredPath);
 	const finalName = path.basename(savePath);
 	const downloadId = crypto.randomUUID();
 	// Older extensions may still send the full inline URL. Save the file, but
@@ -1012,7 +1011,20 @@ async function saveBlobDownload(opts: {
  * categorization, path confinement, dedup, DB insert, ACK broadcast and
  * scheduling. Shared by the single-download and playlist-expansion paths.
  */
-async function queueDownload(opts: QueueOpts): Promise<{ ok: true; downloadId: string } | { ok: false; error: string }> {
+const downloadRequests = new Map<string, Promise<unknown>>();
+
+async function queueDownload(opts: QueueOpts) {
+	const previous = downloadRequests.get(opts.rawUrl);
+	const request = Promise.resolve(previous).catch(() => {}).then(() => queueDownloadOnce(opts));
+	downloadRequests.set(opts.rawUrl, request);
+	try {
+		return await request;
+	} finally {
+		if (downloadRequests.get(opts.rawUrl) === request) downloadRequests.delete(opts.rawUrl);
+	}
+}
+
+async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadId: string } | { ok: false; error: string } | { ok: false; confirm: string }> {
 	const ghPage = resolveGithubDownloadUrl(opts.rawUrl);
 	if ('error' in ghPage) return { ok: false, error: ghPage.error };
 	let rawUrl = ghPage.url;
@@ -1053,37 +1065,38 @@ async function queueDownload(opts: QueueOpts): Promise<{ ok: true; downloadId: s
 	const desiredPath = safeJoin(opts.baseDir, category, rawName);
 	if (!desiredPath) return { ok: false, error: 'Invalid file path' };
 
-	// Dedup keyed on SOURCE url. A picked format/direct URL allows multiple
-	// qualities but still collapses an *active* identical source+target.
-	let duplicate: (typeof downloads.$inferSelect) | undefined;
 	const sameSource = await db.select().from(downloads).where(eq(downloads.url, opts.rawUrl));
-	if (!directUrl) {
-		const activeDownload = sameSource.find((d) => ['queued', 'downloading', 'paused'].includes(d.status));
-		const completedOnDisk = sameSource.find((d) => d.status === 'completed' && completedFileStillExists(d.savePath));
-		const resumable = sameSource.find(
-			(d) =>
-				['paused', 'error', 'failed', 'cancelled'].includes(d.status) &&
-				(hasResumeState(d.savePath) || existsSync(d.savePath))
-		);
-		duplicate = activeDownload ?? resumable ?? completedOnDisk;
-	} else {
-		duplicate = sameSource.find(
-			(d) => ['queued', 'downloading'].includes(d.status) && path.basename(d.savePath) === rawName
-		);
-	}
+	const mediafire = detectMediaSource(opts.rawUrl) === 'mediafire';
+	const matching = sameSource.filter((d) => mediafire || !directUrl || d.fileName === rawName || d.directUrl === directUrl);
+	const active = matching.find((d) => ['queued', 'downloading'].includes(d.status) || running.has(d.id));
+	const unfinished = matching.filter((d) => ['paused', 'error', 'failed'].includes(d.status));
+	const duplicate = active ?? unfinished.find((d) => hasResumeState(d.savePath) && existsSync(d.savePath)) ?? unfinished[0];
 	if (duplicate) {
-		if (['paused', 'error', 'failed', 'cancelled'].includes(duplicate.status)) {
-			await setStatus(duplicate.id, 'queued');
+		if (!active) {
+			const freshLink = !mediafire || (opts.mediafireBrowserLink && directUrl && isMediafireCdnForPage(opts.rawUrl, directUrl))
+				? directUrl : undefined;
+			const [updated] = await db.update(downloads).set({
+				status: 'queued',
+				directUrl: freshLink ?? duplicate.directUrl,
+				referer: opts.referer ?? duplicate.referer
+			}).where(and(eq(downloads.id, duplicate.id), eq(downloads.status, duplicate.status))).returning();
+			if (!updated) return { ok: true, downloadId: duplicate.id };
 			migrateLegacySidecars(duplicate.savePath);
-			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: 'queued', queuedAt: duplicate.queuedAt ?? 0 });
-			scheduleDownload(specFromRow(duplicate));
+			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, sourceUrl: duplicate.url, status: 'queued', queuedAt: duplicate.queuedAt ?? 0 });
+			scheduleDownload({
+				...specFromRow(updated),
+				queuedAt: opts.queuedAt,
+				mediafireBrowserLink: Boolean(freshLink && opts.mediafireBrowserLink)
+			});
 			return { ok: true, downloadId: duplicate.id };
 		}
 		broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, status: duplicate.status, queuedAt: duplicate.queuedAt ?? 0 });
 		return { ok: true, downloadId: duplicate.id };
 	}
+	const done = matching.find((d) => d.status === 'completed' && completedFileStillExists(d.savePath) && !hasResumeState(d.savePath));
+	if (done && !opts.confirmRepeat) return { ok: false, confirm: done.fileName };
 
-	const savePath = await reserveSavePath(desiredPath, true);
+	const savePath = await reserveSavePath(desiredPath);
 	const finalName = path.basename(savePath);
 	const downloadId = crypto.randomUUID();
 	const storedReferer = opts.referer ||
@@ -1103,7 +1116,7 @@ async function queueDownload(opts: QueueOpts): Promise<{ ok: true; downloadId: s
 	} finally {
 		reservedSavePaths.delete(savePath);
 	}
-	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, status: 'queued', queuedAt: opts.queuedAt });
+	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, sourceUrl: opts.rawUrl, status: 'queued', queuedAt: opts.queuedAt });
 
 	scheduleDownload({
 		id: downloadId,
@@ -1174,7 +1187,7 @@ async function sendDownloadSnapshot(ws: WebSocket) {
 	// may change the device ID used for settings, but the saved files stay here.
 	const [rows, playlists] = await Promise.all([
 		db.select({
-			id: downloads.id, fileName: downloads.fileName, savePath: downloads.savePath,
+			id: downloads.id, fileName: downloads.fileName, savePath: downloads.savePath, url: downloads.url, referer: downloads.referer,
 			status: downloads.status, downloadedBytes: downloads.downloadedBytes,
 			totalBytes: downloads.totalBytes, queuedAt: downloads.queuedAt
 		}).from(downloads)
@@ -1193,6 +1206,7 @@ async function sendDownloadSnapshot(ws: WebSocket) {
 		...playlists.map(playlistJobToSnapshot),
 		...visible.map((d) => ({
 			downloadId: d.id,
+			sourceUrl: detectMediaSource(d.url) === 'direct' ? d.referer || d.url : d.url,
 			fileName: d.fileName,
 			status: d.status,
 			downloaded: d.downloadedBytes ?? 0,
@@ -1417,11 +1431,14 @@ export function setupWebSocketServer(server: Server) {
 						queuedAt,
 						mediafireBrowserLink: data.payload.mediafireBrowserLink === true,
 						directUrl: data.payload.directUrl,
+						confirmRepeat: data.payload.confirmRepeat === true,
 						ext: data.payload.ext,
 						referer: data.payload.referer || data.payload.pageUrl
 					});
 					if (!result.ok) {
-						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
+						ws.send(JSON.stringify('confirm' in result
+							? { type: 'DOWNLOAD_CONFIRM_REQUIRED', requestId: data.requestId, fileName: result.confirm }
+							: { type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
 					}
 				} else if (data.type === 'LIST_FORMATS') {
 					// Non-blocking — desktop tokio::spawn parity. Awaiting yt-dlp here used to

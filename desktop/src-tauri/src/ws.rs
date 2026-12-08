@@ -72,13 +72,21 @@ impl WsClients {
         self.broadcast(&msg);
     }
 
-    pub fn broadcast_ack(&self, download_id: &str, file_name: &str, status: &str, queued_at: i64) {
+    pub fn broadcast_ack(
+        &self,
+        download_id: &str,
+        file_name: &str,
+        status: &str,
+        queued_at: i64,
+        source_url: &str,
+    ) {
         let msg = serde_json::json!({
             "type": "DOWNLOAD_ACK",
             "downloadId": download_id,
             "fileName": file_name,
             "status": status,
             "queuedAt": queued_at,
+            "sourceUrl": source_url,
         })
         .to_string();
         self.broadcast(&msg);
@@ -340,6 +348,7 @@ fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSende
             snapshot.push(serde_json::json!({
                 "downloadId": d.id,
                 "fileName": d.file_name,
+                "sourceUrl": d.url,
                 "status": snapshot_status(&d.status),
                 "queuedAt": d.queued_at.unwrap_or(0),
                 "downloaded": d.downloaded_bytes.unwrap_or(0),
@@ -356,6 +365,7 @@ fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSende
         for row in playlists {
             snapshot.push(serde_json::json!({
                 "downloadId": row.id,
+                "sourceUrl": row.playlist_url,
                 "fileName": format!("{} ({}/{})", row.title, row.current_index, row.total_tracks),
                 "status": snapshot_status(&row.status),
                 "downloaded": row.downloaded_bytes.unwrap_or(0),
@@ -619,9 +629,13 @@ async fn handle_message(
 
             // ── Single download ───────────────────────────────────────────
             let mut download_id = uuid::Uuid::new_v4().to_string();
+            let mut saved_path = None;
+            let requested_name = util::sanitize_filename(file_name);
+            let mediafire = crate::formats::detect_source(&url) == crate::formats::MediaSource::MediaFire;
+            let variant = (direct_url.is_some() && !mediafire).then_some(requested_name.as_str());
 
             // Deduplication & Resume (backend parity)
-            if let Ok(Some(existing)) = state.app.db.find_resumable_by_url(&url) {
+            if let Ok(Some(existing)) = state.app.db.find_resumable_by_url(&url, variant) {
                 let status = existing.status.as_str();
                 if matches!(status, "queued" | "downloading") {
                     log::info!("NEW_DOWNLOAD deduplicated (status {}): {}", status, existing.id);
@@ -638,20 +652,20 @@ async fn handle_message(
                     return;
                 }
                 log::info!("NEW_DOWNLOAD resuming existing download: {}", existing.id);
-                download_id = existing.id.clone();
-            } else if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(&url) {
-                log::info!("NEW_DOWNLOAD deduplicated (completed): {}", done.id);
-                let _ = tx.send(
-                    serde_json::json!({
-                        "type": "DOWNLOAD_ACK",
-                        "downloadId": done.id,
+                if state.app.scheduler.is_active(&existing.id) {
+                    return;
+                }
+                saved_path = Some(existing.save_path);
+                download_id = existing.id;
+            } else if !payload["confirmRepeat"].as_bool().unwrap_or(false) {
+                if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(&url, variant) {
+                    let _ = tx.send(serde_json::json!({
+                        "type": "DOWNLOAD_CONFIRM_REQUIRED",
+                        "requestId": data["requestId"],
                         "fileName": done.file_name,
-                        "status": "completed",
-                        "queuedAt": done.queued_at.unwrap_or(0),
-                    })
-                    .to_string(),
-                );
-                return;
+                    }).to_string());
+                    return;
+                }
             }
 
             let app_state = state.app.clone();
@@ -669,7 +683,7 @@ async fn handle_message(
                 referer,
                 device_id: "extension".to_string(),
                 download_id: Some(download_id.clone()),
-                save_path: None,
+                save_path: saved_path,
                 base_directory,
                 threads,
             };

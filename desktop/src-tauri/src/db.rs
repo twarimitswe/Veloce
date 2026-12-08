@@ -373,17 +373,17 @@ impl Database {
         Ok(count > 0)
     }
 
-    pub fn find_resumable_by_url(&self, url: &str) -> Result<Option<DownloadRow>, rusqlite::Error> {
+    pub fn find_resumable_by_url(&self, url: &str, file_name: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
              FROM downloads
-             WHERE url = ?1
-               AND status IN ('paused', 'failed', 'error', 'queued', 'downloading', 'cancelled')
-             ORDER BY COALESCE(downloaded_bytes, 0) DESC, rowid DESC
+             WHERE url = ?1 AND (?2 IS NULL OR file_name = ?2)
+               AND status IN ('paused', 'failed', 'error', 'queued', 'downloading')
+             ORDER BY (status IN ('queued', 'downloading')) DESC, COALESCE(downloaded_bytes, 0) DESC, rowid DESC
              LIMIT 8",
         )?;
-        let mut rows = stmt.query(params![url])?;
+        let mut rows = stmt.query(params![url, file_name])?;
         while let Some(row) = rows.next()? {
             let r = DownloadRow {
                 id: row.get(0)?,
@@ -400,23 +400,23 @@ impl Database {
             };
             let path = std::path::Path::new(&r.save_path);
             crate::util::migrate_legacy_sidecars(path);
-            if crate::util::has_resume_state(path) || path.exists() {
+            if matches!(r.status.as_str(), "queued" | "downloading" | "paused" | "error" | "failed") {
                 return Ok(Some(r));
             }
         }
         Ok(None)
     }
 
-    pub fn find_completed_on_disk_by_url(&self, url: &str) -> Result<Option<DownloadRow>, rusqlite::Error> {
+    pub fn find_completed_on_disk_by_url(&self, url: &str, file_name: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
              FROM downloads
-             WHERE url = ?1 AND status = 'completed'
+             WHERE url = ?1 AND (?2 IS NULL OR file_name = ?2) AND status = 'completed'
              ORDER BY rowid DESC
              LIMIT 8",
         )?;
-        let mut rows = stmt.query(params![url])?;
+        let mut rows = stmt.query(params![url, file_name])?;
         while let Some(row) = rows.next()? {
             let r = DownloadRow {
                 id: row.get(0)?,
@@ -433,7 +433,7 @@ impl Database {
             };
             let path = std::path::Path::new(&r.save_path);
             crate::util::migrate_legacy_sidecars(path);
-            if path.exists() {
+            if path.is_file() && !crate::util::has_resume_state(path) {
                 return Ok(Some(r));
             }
         }

@@ -434,7 +434,7 @@ pub async fn enqueue_download_job(
 
     // Already complete on disk for this URL — ACK without re-downloading.
     if req.save_path.is_none() && req.download_id.is_none() {
-        if let Ok(Some(done)) = state.db.find_completed_on_disk_by_url(&req.url) {
+        if let Ok(Some(done)) = state.db.find_completed_on_disk_by_url(&req.url, None) {
             let tot = done
                 .total_bytes
                 .or(done.downloaded_bytes)
@@ -444,7 +444,7 @@ pub async fn enqueue_download_job(
             let final_dl = if tot > 0 { tot } else { dl };
             state
                 .ws_clients
-                .broadcast_ack(&done.id, &done.file_name, "completed", done.queued_at.unwrap_or(0));
+                .broadcast_ack(&done.id, &done.file_name, "completed", done.queued_at.unwrap_or(0), &done.url);
             state.emit_download_added(
                 &done.id,
                 &done.url,
@@ -519,11 +519,16 @@ pub async fn enqueue_download_job(
     // Reuse existing incomplete path for this URL instead of creating (1)/(2).
     let save_path_guard = state.save_path_lock.lock().unwrap();
     let mut reused_row: Option<db::DownloadRow> = None;
+    let variant = (req.direct_url.is_some()
+        && page_source != formats::MediaSource::MediaFire).then_some(safe_name.as_str());
     let save_path = if let Some(path) = req.save_path.as_ref() {
         let p = std::path::PathBuf::from(path);
         util::migrate_legacy_sidecars(&p);
         p
-    } else if let Ok(Some(row)) = state.db.find_resumable_by_url(&req.url) {
+    } else if let Ok(Some(row)) = state.db.find_resumable_by_url(&req.url, variant) {
+        if matches!(row.status.as_str(), "queued" | "downloading") {
+            return Ok(row.id);
+        }
         download_id = row.id.clone();
         safe_name = row.file_name.clone();
         let p = std::path::PathBuf::from(&row.save_path);
@@ -538,12 +543,7 @@ pub async fn enqueue_download_job(
     } else {
         let desired = save_dir.join(&safe_name);
         let claimed = state.db.claimed_save_paths().map_err(|e| format!("DB error: {e}"))?;
-        let suggested = util::reuse_or_unique_save_path(&desired);
-        if claimed.contains(suggested.to_string_lossy().as_ref()) {
-            util::unique_save_path_where(&desired, |p| claimed.contains(p.to_string_lossy().as_ref()))
-        } else {
-            suggested
-        }
+        util::unique_save_path_where(&desired, |p| claimed.contains(p.to_string_lossy().as_ref()))
     };
     let save_path_str = save_path.to_string_lossy().to_string();
     if let Some(name) = save_path.file_name() {
@@ -590,6 +590,9 @@ pub async fn enqueue_download_job(
     let queued_at;
     if let Ok(Some(existing)) = state.db.get_download(&download_id) {
         queued_at = existing.queued_at.unwrap_or(0);
+        if let Some(url) = stored_direct_url.as_deref() {
+            state.db.update_download_url(&download_id, url).map_err(|e| e.to_string())?;
+        }
         let _ = state.db.update_download_status(&download_id, "queued");
     } else {
         queued_at = request_time(req.queued_at);
@@ -643,7 +646,7 @@ pub async fn enqueue_download_job(
     state.track_download(status).await;
     state
         .ws_clients
-        .broadcast_ack(&download_id, &safe_name, "queued", queued_at);
+        .broadcast_ack(&download_id, &safe_name, "queued", queued_at, &req.url);
 
     let job_state = crate::scheduler::JobState {
         id: download_id.clone(),
@@ -1184,7 +1187,7 @@ pub async fn save_blob_download(
 
     state
         .ws_clients
-        .broadcast_ack(&download_id, &file_name, "completed", queued_at);
+        .broadcast_ack(&download_id, &file_name, "completed", queued_at, source_url);
     state.ws_clients.broadcast_completed(
         &download_id,
         "completed",
@@ -1309,7 +1312,7 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
     let _ = state.scheduler.remove_queued(id);
 
     let _ = state.db.update_download_status(id, "queued");
-    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0));
+    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0), &row.url);
     state.emit_status(id, "queued", None).await;
     state.emit_download_added(
         id,
