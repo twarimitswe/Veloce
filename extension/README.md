@@ -4,7 +4,9 @@ Chromium Manifest V3 extension for page capture and download management. It uses
 
 ## Build and install
 
-From `extension/`, run `pnpm install` and `pnpm build`. Load the generated `extension/build` directory through **Load unpacked** at `chrome://extensions`. After rebuilding, reload the extension and refresh open tabs as needed. [Coordinator setup](../README.md#setup-on-linux)
+From `extension/`, run `pnpm install` and `pnpm build`. The release ZIP contains that same build.
+
+Unzip the release if applicable. Enable **Developer mode** at `chrome://extensions`, choose **Load unpacked**, and select the folder containing `manifest.json`. For a source build, this is `extension/build`. Keep a coordinator running so the extension can download. [Linux setup](../README.md#setup-on-linux) · [Desktop setup](../desktop/README.md#run-from-source)
 
 ## Use the popup
 

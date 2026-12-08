@@ -6,6 +6,20 @@ Tauri app with a Rust coordinator. The Chromium extension connects to the deskto
 
 GitHub Releases provides installers for Linux, Windows, and macOS. The installers include the Rust engine and yt-dlp. Install Node.js for YouTube extraction and FFmpeg for merging separate audio and video streams. [Releases](https://github.com/twarimitswe/Veloce/releases)
 
+The Windows installer can be blocked by SmartScreen or Smart App Control. macOS may block the app until it has a Developer ID signature and notarization. [Windows signing guidance](https://learn.microsoft.com/windows/apps/package-and-deploy/smartscreen-reputation) · [Apple Gatekeeper guidance](https://support.apple.com/en-us/102445)
+
+## Run from source
+
+Install the Tauri prerequisites for your OS, Node.js, pnpm, yt-dlp, and FFmpeg. From the repository root, run the following. [Tauri prerequisites](https://v2.tauri.app/start/prerequisites/)
+
+```sh
+cargo build --release --locked --manifest-path core_engine/Cargo.toml
+pnpm --dir desktop install
+pnpm --dir desktop start
+```
+
+Build and load the browser extension separately. [Extension setup](../extension/README.md#build-and-install)
+
 ## Run on Linux
 
 After [Linux setup](../README.md#setup-on-linux), install the Tauri system dependencies for your distribution and run `pnpm install` in `desktop/`. Then switch coordinators using the installed launcher:
