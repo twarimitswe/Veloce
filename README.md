@@ -10,6 +10,8 @@ Veloce is a local download manager with a Chromium extension, a Node web dashboa
 
 Use `veloce status` to check the coordinator and `veloce logs` to see its log. On systems without systemd, run `pnpm start` from `backend/` after setup. The desktop app is an alternative coordinator and uses the same port and database. [Desktop setup](desktop/README.md)
 
+On Kali with zsh, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` if the shell cannot find `veloce`.
+
 ## Run with Docker
 
 Use Docker Engine on Linux or Docker Desktop in Linux-container mode on Windows and macOS. Compose uses the x86-64 image, which Docker Desktop can run through emulation on Arm hosts. In the directory containing `compose.yaml`, create a `downloads` folder and run:
