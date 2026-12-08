@@ -169,6 +169,7 @@ function runEngine(
 		if (run) run.engineProc = proc;
 
 		let lineBuffer = '';
+		let failure: string | undefined;
 		let settled = false;
 		const finish = (v: 'completed' | 'paused' | 'cancelled' | 'error') => {
 			if (settled) return;
@@ -188,17 +189,25 @@ function runEngine(
 					const p = JSON.parse(line);
 					if (p.type === 'progress') {
 						onProgress(p.downloaded ?? 0, p.total ?? 0, p.speed_bps ?? 0, p.eta_secs ?? 0);
+					} else if (p.type === 'fatal' && typeof p.error === 'string') {
+						failure = p.error.replace(/https?:\/\/\S+/gi, '[URL]');
 					}
 				} catch { /* ignore */ }
 			}
 		});
 
-		proc.on('error', () => finish('error'));
+		proc.on('error', (error) => {
+			console.warn(`[Veloce] Playlist engine launch failed for ${trackKey}: ${error.message}`);
+			finish('error');
+		});
 		proc.on('close', (code) => {
 			const intent = runningPlaylists.get(playlistId)?.intent ?? 'normal';
 			if (intent === 'cancelled') finish('cancelled');
 			else if (intent === 'paused') finish('paused');
-			else finish(code === 0 ? 'completed' : 'error');
+			else {
+				if (code !== 0) console.warn(`[Veloce] Playlist transfer failed for ${trackKey}: ${failure ?? `engine exited with code ${code}`}`);
+				finish(code === 0 ? 'completed' : 'error');
+			}
 		});
 	});
 }
@@ -315,6 +324,7 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 		if (run.intent !== 'normal') continue;
 
 		if (!media) {
+			console.warn(`[Veloce] Playlist ${playlistId}: track ${index + 1} could not resolve a playable audio/video URL.`);
 			failedIndices = markTrackFailed(failedIndices, index);
 			failed++;
 			index++;
