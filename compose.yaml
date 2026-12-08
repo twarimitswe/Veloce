@@ -1,6 +1,7 @@
 services:
   veloce:
     image: twarimitswe/veloce:latest
+    platform: linux/amd64
     init: true
     restart: unless-stopped
     ports:

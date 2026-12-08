@@ -12,7 +12,7 @@ Use `veloce status` to check the coordinator and `veloce logs` to see its log. O
 
 ## Run with Docker
 
-Use Docker Engine on Linux or Docker Desktop in Linux-container mode on Windows and macOS. In the directory containing `compose.yaml`, create a `downloads` folder and run:
+Use Docker Engine on Linux or Docker Desktop in Linux-container mode on Windows and macOS. Compose uses the x86-64 image, which Docker Desktop can run through emulation on Arm hosts. In the directory containing `compose.yaml`, create a `downloads` folder and run:
 
 ```sh
 docker compose pull
