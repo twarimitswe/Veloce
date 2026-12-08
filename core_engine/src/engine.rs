@@ -33,6 +33,15 @@ const RESUME_INTERVAL_MS: u64 = 2000;
 /// Stagger first requests so CDN rate-limits don't trip; keep short so TTFB stays low.
 const STAGGER_MS: u64 = 25;
 
+async fn pause_signal() {
+    #[cfg(unix)]
+    if let Ok(mut signal) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+        signal.recv().await;
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
 pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Error>> {
     let args = args.normalize();
     crate::logutil::set_quiet(args.quiet);
@@ -787,6 +796,8 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         let mut last_persisted_done = completed_count.load(Ordering::Relaxed) as usize;
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_millis(500));
+            let pause = pause_signal();
+            tokio::pin!(pause);
             let mut last_bytes = baseline_bytes + partial_bytes;
             let mut last_tick = Instant::now();
             let mut last_save = Instant::now();
@@ -809,6 +820,15 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                 tokio::select! {
                     _ = workers_finished.notified() => break,
                     _ = ticker.tick() => {}
+                    _ = &mut pause => {
+                        if let Err(error) = crate::resume::save_bitmap_atomic(
+                            &state_path, piece_size, total_size, &etag, &last_modified, &completed,
+                            if ranges_ok { &flushed } else { &[] },
+                        ) {
+                            eprintln!("Could not save the final resume checkpoint: {error}");
+                        }
+                        std::process::exit(2);
+                    }
                 }
 
                 let mut current = completed_bytes.load(Ordering::Relaxed);
@@ -1170,7 +1190,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                     })
                 );
 
-                if high_water >= total_size || remaining.load(Ordering::Acquire) == 0 {
+                if remaining.load(Ordering::Acquire) == 0 {
                     break;
                 }
             }
