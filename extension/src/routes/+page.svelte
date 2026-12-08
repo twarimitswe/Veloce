@@ -378,6 +378,10 @@
 					{/if}
 
 					<div class="flex gap-1 flex-wrap">
+						{#if d.status !== 'completed' && d.sourceUrl && /^https?:\/\//i.test(d.sourceUrl)}
+							<a href={d.sourceUrl} target="_blank" rel="noopener noreferrer"
+								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55]">Source page</a>
+						{/if}
 						{#if d.isPlaylist}
 							<button type="button" onclick={() => togglePlaylist(d.id)} aria-expanded={openPlaylist === d.id}
 								aria-controls={`tracks-${d.id}`}

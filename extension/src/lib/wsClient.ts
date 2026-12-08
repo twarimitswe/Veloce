@@ -28,6 +28,7 @@ export type DownloadStatus = 'queued' | 'downloading' | 'paused' | 'completed' |
 export interface DownloadItem {
 	id: string;
 	fileName: string;
+	sourceUrl?: string;
 	status: DownloadStatus;
 	downloaded: number;
 	total: number;

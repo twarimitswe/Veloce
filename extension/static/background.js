@@ -384,6 +384,7 @@ function handleWsMessage(data) {
 					snapshot[d.downloadId] = {
 						id: d.downloadId,
 						fileName: d.fileName ?? prev?.fileName ?? 'Unknown file',
+						sourceUrl: d.sourceUrl ?? prev?.sourceUrl,
 						status,
 						downloaded,
 						total,
@@ -407,6 +408,7 @@ function handleWsMessage(data) {
 		case 'DOWNLOAD_ACK':
 			upsertDownload(data.downloadId, {
 				fileName: data.fileName,
+				...(data.sourceUrl ? { sourceUrl: data.sourceUrl } : {}),
 				status: data.status ?? 'queued',
 				queuedAt: data.queuedAt ?? downloads[data.downloadId]?.queuedAt ?? Date.now(),
 				error: undefined,
