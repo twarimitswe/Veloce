@@ -13,6 +13,7 @@ Unzip the release if applicable. Enable **Developer mode** at `chrome://extensio
 - Search by filename or playlist name. Results update as you type.
 - Expand **Show tracks** to search track titles, check progress, or open a completed track.
 - A small green check marks completed files and tracks. Click **Done** or **Folder** on a completed download to reveal it.
+- **Source page** reopens the original page. Select the same file to retry the saved job. The popup shows resume and retry status and asks before saving another copy of a completed file.
 - **Remove** clears the history entry. **Intercept** toggles page capture.
 
 The offscreen document holds the shared WebSocket. Page capture and prefetch work on the foreground tab. Hidden tabs suspend their capture scans.
