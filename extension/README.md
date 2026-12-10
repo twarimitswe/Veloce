@@ -22,7 +22,7 @@ Keep a coordinator running. [Linux setup](../README.md#setup-on-linux) · [Deskt
 - **Settings → Reset browser data** clears the extension’s preferences and reloads it.
 - Veloce recognizes direct HTTP media from the selected player source. A declared media type can identify an extensionless URL. HLS and DASH use page extraction and yt-dlp/FFmpeg. Players that signal encrypted media stay in the browser.
 - On Anikoto, the episode badge appears before playback. Click it to load the available player formats or choose another server. **Source page** reopens the episode so you can select a fresh link for the same quality. Older jobs without a saved episode open Anikoto Home.
-- **Download all episodes** queues the episodes Anikoto lists for the current season. **Download linked seasons** also follows seasons identified by the watch-order panel. The browser prepares one episode at a time, using the video quality in **Playlist downloads**, and sends each file to the normal queue under `playlists/<series>/<season>/`. **Stop preparing episodes** leaves the jobs already sent in the queue.
+- **Download all episodes** reviews the current season. **Download all seasons** also includes seasons Anikoto lists in its watch order. From a later episode, choose whether to include earlier episodes or start here. **Continue** creates the selected folders under `Veloce/seasons/<series>/<season>/` and starts filling the queue. **Stop preparing episodes** leaves jobs already sent in the queue.
 
 The Chromium offscreen document or the Gecko background page holds the coordinator WebSocket. Hidden tabs suspend capture scans.
 
