@@ -19,8 +19,10 @@ RestartSec=5
 Environment=DISPLAY=:0
 Environment=RUST_LOG=info
 PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
-StandardOutput=journal
-StandardError=journal
+LogsDirectory=veloce
+LogsDirectoryMode=0700
+StandardOutput=append:%L/veloce/desktop.log
+StandardError=inherit
 
 [Install]
 WantedBy=default.target

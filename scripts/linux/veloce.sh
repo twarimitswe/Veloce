@@ -40,6 +40,9 @@ svc_active() {
 svc_action() {
     # $1 = action (start|stop|restart|status|enable|disable)
     # $2 = service unit name
+    if [[ "$1" == start || "$1" == restart ]]; then
+        install -d -m 0700 "$(log_directory)" || return
+    fi
     systemctl --user "$1" "${2}.service"
 }
 
@@ -141,8 +144,8 @@ cmd_status() {
     print_status "backend"  "veloce"         "Coordinator (extension mode)"
     print_status "desktop"  "veloce-desktop" "Tauri desktop app"
     printf "\n"
-    printf "  Logs (backend):  journalctl --user -u veloce.service -f\n"
-    printf "  Logs (desktop):  journalctl --user -u veloce-desktop.service -f\n"
+    printf "  Logs (backend):  veloce logs\n"
+    printf "  Logs (desktop):  veloce logs --desktop\n"
 }
 
 cmd_start_backend() {
@@ -216,11 +219,21 @@ cmd_restart() {
     fi
 }
 
+log_directory() {
+    printf '%s/log/veloce\n' "${XDG_STATE_HOME:-$HOME/.local/state}"
+}
+
 cmd_logs() {
-    local unit="$1"
+    local unit="$1" log
     have_systemd || die "systemd required."
+    log="$(log_directory)/coordinator.log"
+    if [[ "$unit" == "veloce-desktop" ]]; then log="$(log_directory)/desktop.log"; fi
     info "Following logs for ${unit}.service (Ctrl-C to stop)..."
-    journalctl --user -u "${unit}.service" -f --output=cat
+    if [[ -f "$log" ]]; then
+        tail -F -- "$log"
+    else
+        journalctl --user -u "${unit}.service" -f --output=cat
+    fi
 }
 
 cmd_kill_all() {

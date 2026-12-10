@@ -253,6 +253,7 @@ install_cli_manager() {
 
 install_services() {
 	mkdir -p "$HOME/.config/systemd/user"
+	install -d -m 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/log/veloce"
 
 	# Stamp the backend service file
 	if [ -f "$SVC_SRC" ]; then

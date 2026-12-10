@@ -2,6 +2,7 @@
 #
 # Install (Linux):
 #   mkdir -p ~/.config/systemd/user
+#   install -d -m 0700 "${XDG_STATE_HOME:-$HOME/.local/state}/log/veloce"
 #   cp scripts/linux/veloce.service ~/.config/systemd/user/veloce.service
 #   # Edit WorkingDirectory + ExecStart below to match your install path and
 #   # package manager, then:
@@ -24,9 +25,10 @@ WorkingDirectory=__VELOCE_WORKDIR__
 ExecStart=__VELOCE_EXECSTART__
 Restart=on-failure
 RestartSec=3
-# Keep a bounded log; the coordinator is chatty on first connect.
-StandardOutput=journal
-StandardError=journal
+LogsDirectory=veloce
+LogsDirectoryMode=0700
+StandardOutput=append:%L/veloce/coordinator.log
+StandardError=inherit
 
 [Install]
 WantedBy=default.target
