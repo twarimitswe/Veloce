@@ -69,7 +69,8 @@ pub fn is_range_ignored_error(err: &str) -> bool {
 
 pub fn failure_kind_from_error(err: &str) -> FailureKind {
     if err.contains("403") || err.contains("410") || err.contains("416")
-        || err.contains("MediaFire CDN rejected") || is_range_ignored_error(err)
+        || err.contains("MediaFire CDN rejected") || err.contains("Google Drive did not return the file")
+        || is_range_ignored_error(err)
         || err.contains("mismatched Content-Range")
         || err.contains("server requested extended Retry-After")
     {
@@ -141,7 +142,7 @@ pub async fn download_piece(
         request = request.header(RANGE, &range_str);
     }
     let res = request.send().await?;
-    crate::discover::validate_mediafire_response(url, &res)?;
+    crate::discover::validate_download_response(url, &res)?;
 
     let status = res.status();
     let code = status.as_u16();

@@ -5,7 +5,7 @@ use crate::io_uring_writer::IoUringEngine;
 
 use crate::adaptive::{AdaptiveController, FailureKind, ServerBackoff};
 use crate::args::EngineArgs;
-use crate::discover::{build_http_client, discover, discover_resume_quick, supports_ranges, DiscoveryBusy};
+use crate::discover::{build_http_client, discover, discover_resume_quick, supports_ranges, DiscoveryBusy, DriveDownloadRejected};
 use crate::download::{
     download_piece, failure_kind_from_error, format_bytes, is_range_ignored_error, PieceMetrics,
     IDLE_TIMEOUT, MAX_PIECE_RETRIES,
@@ -133,6 +133,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
             Ok(d) => d,
             Err(e) => {
                 if e.downcast_ref::<DiscoveryBusy>().is_some()
+                    || e.downcast_ref::<DriveDownloadRejected>().is_some()
                     || (url_host.ends_with(".mediafire.com")
                         && failure_kind_from_error(&e.to_string()) == FailureKind::Permanent)
                 {

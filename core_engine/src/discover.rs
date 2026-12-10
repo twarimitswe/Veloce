@@ -101,7 +101,7 @@ pub async fn discover_resume_quick(
         .header(RANGE, "bytes=0-0"))
         .await
         .context("resume quick ranged GET failed")?;
-    validate_mediafire_response(url, &res)?;
+    validate_download_response(url, &res)?;
     let status = res.status().as_u16();
     let etag = header_string(res.headers(), ETAG);
     let lm = header_string(res.headers(), LAST_MODIFIED);
@@ -194,7 +194,7 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
     };
     if let Ok(head) = head {
         if head.status().is_success() {
-            validate_mediafire_response(url, &head)?;
+            validate_download_response(url, &head)?;
             if let Some(len) = parse_content_length(head.headers()) {
                 let len = finalize_size(url, len);
                 let etag = header_string(head.headers(), ETAG);
@@ -231,7 +231,7 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
         .header(RANGE, "bytes=0-0"))
         .await
         .context("discovery GET failed")?;
-    validate_mediafire_response(url, &res)?;
+    validate_download_response(url, &res)?;
     let status = res.status();
     let etag = header_string(res.headers(), ETAG);
     let lm = header_string(res.headers(), LAST_MODIFIED);
@@ -263,7 +263,7 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
     // Some hosts (e.g. GitHub HTML) answer ranges with `bytes 0-0/*` — try a full GET.
     eprintln!("   📥 Performing full GET to determine file size...");
     let full = send_with_backoff(client.get(url)).await.context("discovery full GET failed")?;
-    validate_mediafire_response(url, &full)?;
+    validate_download_response(url, &full)?;
     let full_status = full.status();
     let full_etag = header_string(full.headers(), ETAG).or_else(|| etag.clone());
     let full_lm = header_string(full.headers(), LAST_MODIFIED).or_else(|| lm.clone());
@@ -299,22 +299,44 @@ async fn discover_once(client: &Client, url: &str) -> anyhow::Result<Discovery> 
     )
 }
 
-pub(crate) fn validate_mediafire_response(url: &str, response: &reqwest::Response) -> anyhow::Result<()> {
-    let is_mediafire_cdn = url::Url::parse(url).ok().and_then(|parsed| {
-        let host = parsed.host_str()?.strip_prefix("download")?.strip_suffix(".mediafire.com")?;
-        Some(!host.is_empty() && host.bytes().all(|byte| byte.is_ascii_digit()))
-    }).unwrap_or(false);
-    if !is_mediafire_cdn {
+#[derive(Debug)]
+pub(crate) struct DriveDownloadRejected;
+
+impl std::fmt::Display for DriveDownloadRejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Google Drive did not return the file. Open the Drive file page and use its Download button in Chrome.")
+    }
+}
+
+impl std::error::Error for DriveDownloadRejected {}
+
+pub(crate) fn validate_download_response(url: &str, response: &Response) -> anyhow::Result<()> {
+    let Ok(url) = url::Url::parse(url) else {
+        return Ok(());
+    };
+    let host = url.host_str().unwrap_or_default();
+    let is_mediafire_cdn = host.strip_prefix("download").and_then(|rest| rest.strip_suffix(".mediafire.com"))
+        .is_some_and(|number| !number.is_empty() && number.bytes().all(|byte| byte.is_ascii_digit()));
+    let is_drive_file = matches!((host, url.path()),
+        ("drive.usercontent.google.com", "/download") | ("drive.google.com", "/uc"));
+    if !is_mediafire_cdn && !is_drive_file {
         return Ok(());
     }
+
     let mime = header_string(response.headers(), reqwest::header::CONTENT_TYPE).unwrap_or_default();
     let attachment = header_string(response.headers(), reqwest::header::CONTENT_DISPOSITION)
         .is_some_and(|value| value.to_ascii_lowercase().contains("attachment"));
-    if matches!(response.status().as_u16(), 403 | 410) ||
-        response.url().path().contains("download_repair") ||
-        (mime.starts_with("text/html") && !attachment)
+    let status = response.status().as_u16();
+    let html_page = mime.starts_with("text/html") && !attachment;
+    if is_drive_file && (matches!(status, 401 | 403 | 410) || html_page
+        || response.url().host_str() == Some("accounts.google.com"))
     {
-        anyhow::bail!("MediaFire CDN rejected the download (HTTP {})", response.status().as_u16());
+        return Err(DriveDownloadRejected.into());
+    }
+    if is_mediafire_cdn && (matches!(status, 403 | 410)
+        || response.url().path().contains("download_repair") || html_page)
+    {
+        anyhow::bail!("MediaFire CDN rejected the download (HTTP {status})");
     }
     Ok(())
 }
@@ -373,6 +395,21 @@ mod tests {
             reqwest::header::HeaderValue::from_static("bytes 0-0/12345"),
         );
         assert_eq!(parse_total_from_content_range(&headers), Some(12345));
+    }
+
+    #[test]
+    fn drive_rejects_confirmation_pages_but_accepts_files() {
+        use hyper::Response as HttpResponse;
+        let drive = "https://drive.usercontent.google.com/download?id=fixture";
+        let html = || Response::from(HttpResponse::builder().status(200)
+            .header("content-type", "text/html; charset=utf-8").body("").unwrap());
+        let error = validate_download_response(drive, &html()).unwrap_err();
+        assert!(error.downcast_ref::<DriveDownloadRejected>().is_some());
+        assert!(validate_download_response("https://example.com/page.html", &html()).is_ok());
+
+        let video = Response::from(HttpResponse::builder().status(206)
+            .header("content-type", "video/mp4").body("").unwrap());
+        assert!(validate_download_response(drive, &video).is_ok());
     }
 
     #[test]
