@@ -40,6 +40,7 @@ Detected in `formatSources.ts` → `detectMediaSource(url)`:
 | `tiktok` | `tiktok.com` | Generic yt-dlp race | Login often required |
 | `twitter` | `twitter.com`, `x.com` | Generic yt-dlp race | |
 | `mediafire` | `mediafire.com`, `download*.mediafire.com` | Visible Download button → CDN URL, with page scrape as fallback | Validate a freshly selected CDN link during engine discovery, or re-resolve at job start. Refresh once if the CDN rejects it. |
+| `anikoto` | `anikototv.bz`, `www.anikototv.bz` | Browser player and episode download dialog | Direct files go to Rust. HLS uses the MegaPlay origin as the referrer. Progress comes from yt-dlp, and the timeout measures time since the last increase in downloaded bytes. |
 | `direct` | `.mp4`, `.mkv`, etc. on any host | Single “Direct” row | Rust engine range download |
 | `generic` | Everything else | yt-dlp Chrome → Chromium → no cookies | Fallback |
 
@@ -163,7 +164,11 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 | MediaFire | `mediafire` | C | Visible Download button or HTML scrape | Validate the selected browser link at engine start. Refresh older links and retry a rejected CDN URL once. |
 | OmniSave / videodownloader.site | — | D | Site API (XHR/fetch) | `inject-intercept.js` + modal |
 | MovieBox / netfilm.world | — | D | `subject/download` API | Same as OmniSave; player page + Download Options modal |
-| Generic CDN `.mp4` | `direct` | B | Direct | |
+| Generic CDN `.mp4` | `direct` | B | Direct | HTML5 players and iframes with a recognized file URL use the shared review and keep the badge inside the visible player. |
+| Declared HTML media | Page signature or `direct` | B | Selected `currentSrc` or the sole declared `<source>` | A known file MIME can identify an extensionless URL. HLS and DASH resolve from the page and use yt-dlp/FFmpeg. Remove the badge when the player signals encrypted media. |
+| OpenDrive | Browser download | B | OpenDrive player iframe | `sites/opendrive.js` badges the active `iframe.tabframe[src*="/player/"]`. The shared review offers the corresponding `/download/{fileId}` route to Veloce or the signed-in browser. |
+| Google Drive | Browser download | B | Drive download controls | `sites/googledrive.js` badges the upper-right corner of the visible video or `youtube.googleapis.com/embed/…` iframe. It uses the Drive Download button when no video is visible and `form#download-form #uc-download-link` on the confirmation page. The review offers the Rust engine, the original signed-in browser action, and Close. Drive may require the browser action. |
+| Anikoto | `anikoto` | D | Episode Download dialog and exposed MegaPlay sources | `sites/anikoto.js` opens the selected title from a catalog badge. On the episode it lists visible download links and the selected player’s accessible sources. |
 
 When you implement a new row, **save the link behavior class and handler here** before merging.
 
@@ -226,6 +231,15 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 | CDN link | `download{N}.mediafire.com/...` | N/A (intercept only) | Map back to file page URL |
 
 **Note:** The download button appears after "Preparing Download". Foreground mutation events rescan when the file UI changes. Do not treat CDN URLs as the badge key.
+
+### Anikoto (`extension/static/sites/anikoto.js`)
+
+| Page | DOM anchor | Badge target | Resolved URL |
+|------|------------|--------------|--------------|
+| Home | `.ani.poster > a[href*="/watch/"]` | Visible poster link | Matching show or episode page |
+| Episode | `#player-wrapper #player`, then `#player-wrapper #player iframe[src]` | Player area before playback, then the active iframe | Browser-exposed source from the selected MegaPlay server. Preserve the episode for Source page and send only the MegaPlay origin as the manifest referrer. |
+| Episode download dialog | `#downloadModalBody a[href]` and `#w-servers [download-data]` | Clicked download link or player badge | Site-provided file or browser download page |
+| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist` | Player menu | `extension/static/anikoto-batch.js` follows episode links and explicit prequel/sequel or matching season titles in the watch-order panel. It prepares one episode at a time and sends jobs to the standard download queue with series and season folders. |
 
 ---
 
@@ -367,7 +381,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.7** adds source links for unfinished downloads and asks before downloading a second copy of a completed file. The offscreen document holds the socket and hidden tabs suspend observation.
+- Extension **v1.8.17** adds Anikoto episode batches and linked-season folders. Chromium and Gecko builds offer Veloce or the browser in the download review. Hidden tabs suspend observation.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
