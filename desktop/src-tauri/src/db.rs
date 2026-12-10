@@ -388,7 +388,7 @@ impl Database {
         Ok(count > 0)
     }
 
-    pub fn find_resumable_by_url(&self, url: &str, file_name: Option<&str>, legacy_referer: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
+    pub fn find_resumable_by_url(&self, url: &str, file_name: Option<&str>, legacy_referer: Option<&str>, directory: Option<&Path>) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
@@ -397,9 +397,9 @@ impl Database {
                AND (?2 IS NULL OR file_name = ?2)
                AND status IN ('paused', 'failed', 'error', 'queued', 'downloading')
              ORDER BY (status IN ('queued', 'downloading')) DESC, COALESCE(downloaded_bytes, 0) DESC, rowid DESC
-             LIMIT 8",
+             LIMIT CASE WHEN ?4 THEN -1 ELSE 8 END",
         )?;
-        let mut rows = stmt.query(params![url, file_name, legacy_referer])?;
+        let mut rows = stmt.query(params![url, file_name, legacy_referer, directory.is_some()])?;
         while let Some(row) = rows.next()? {
             let r = DownloadRow {
                 id: row.get(0)?,
@@ -416,6 +416,7 @@ impl Database {
                 source_page: row.get(11)?,
             };
             let path = std::path::Path::new(&r.save_path);
+            if directory.is_some_and(|folder| path.parent() != Some(folder)) { continue; }
             crate::util::migrate_legacy_sidecars(path);
             if matches!(r.status.as_str(), "queued" | "downloading" | "paused" | "error" | "failed") {
                 return Ok(Some(r));
@@ -424,16 +425,16 @@ impl Database {
         Ok(None)
     }
 
-    pub fn find_completed_on_disk_by_url(&self, url: &str, file_name: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
+    pub fn find_completed_on_disk_by_url(&self, url: &str, file_name: Option<&str>, directory: Option<&Path>) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
              FROM downloads
              WHERE (url = ?1 OR source_page = ?1) AND (?2 IS NULL OR file_name = ?2) AND status = 'completed'
              ORDER BY rowid DESC
-             LIMIT 8",
+             LIMIT CASE WHEN ?3 THEN -1 ELSE 8 END",
         )?;
-        let mut rows = stmt.query(params![url, file_name])?;
+        let mut rows = stmt.query(params![url, file_name, directory.is_some()])?;
         while let Some(row) = rows.next()? {
             let r = DownloadRow {
                 id: row.get(0)?,
@@ -450,6 +451,7 @@ impl Database {
                 source_page: row.get(11)?,
             };
             let path = std::path::Path::new(&r.save_path);
+            if directory.is_some_and(|folder| path.parent() != Some(folder)) { continue; }
             crate::util::migrate_legacy_sidecars(path);
             if path.is_file() && !crate::util::has_resume_state(path) {
                 return Ok(Some(r));

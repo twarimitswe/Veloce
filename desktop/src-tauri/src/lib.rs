@@ -51,6 +51,7 @@ async fn start_download(
             download_id: None,
             save_path: None,
             base_directory: None,
+            restrict_to_base: false,
             threads: None,
         },
     )

@@ -290,6 +290,7 @@ pub struct StartDownloadRequest {
     pub save_path: Option<String>,
     /// Optional override from extension payload.baseDirectory (popup folder picker).
     pub base_directory: Option<String>,
+    pub restrict_to_base: bool,
     /// Optional override from extension payload.threads.
     pub threads: Option<u32>,
 }
@@ -440,6 +441,7 @@ pub async fn enqueue_download_job(
         .filter(|d| !d.trim().is_empty())
         .map(std::path::PathBuf::from)
         .unwrap_or(runtime_dir);
+    let directory = req.restrict_to_base.then_some(save_dir.as_path());
     let job_threads = req.threads.filter(|t| *t > 0).unwrap_or(runtime_threads);
 
     std::fs::create_dir_all(&save_dir)
@@ -447,7 +449,7 @@ pub async fn enqueue_download_job(
 
     // Already complete on disk for this URL — ACK without re-downloading.
     if req.save_path.is_none() && req.download_id.is_none() {
-        if let Ok(Some(done)) = state.db.find_completed_on_disk_by_url(&req.url, None) {
+        if let Ok(Some(done)) = state.db.find_completed_on_disk_by_url(&req.url, None, directory) {
             let tot = done
                 .total_bytes
                 .or(done.downloaded_bytes)
@@ -539,7 +541,7 @@ pub async fn enqueue_download_job(
         let p = std::path::PathBuf::from(path);
         util::migrate_legacy_sidecars(&p);
         p
-    } else if let Ok(Some(row)) = state.db.find_resumable_by_url(source_key, variant, None) {
+    } else if let Ok(Some(row)) = state.db.find_resumable_by_url(source_key, variant, None, directory) {
         if matches!(row.status.as_str(), "queued" | "downloading") {
             return Ok(row.id);
         }
@@ -1403,6 +1405,7 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
             download_id: Some(id.to_string()),
             save_path: Some(row.save_path.clone()),
             base_directory: None,
+            restrict_to_base: false,
             threads: None,
         },
     )

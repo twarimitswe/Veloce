@@ -426,8 +426,7 @@ function pickEngineErrorFromLog(log: string): string | undefined {
 }
 
 function specFromRow(row: typeof downloads.$inferSelect): JobSpec {
-	// savePath layout is `${baseDir}/${category}/${fileName}`.
-	const category = path.basename(path.dirname(row.savePath));
+	const { category } = categoryFor(row.url, row.fileName);
 	return {
 		id: row.id,
 		pageUrl: row.url,
@@ -938,6 +937,7 @@ interface QueueOpts {
 	ext?: string;
 	referer?: string;
 	sourcePage?: string;
+	seasonFolders?: { series: string; season: string };
 }
 
 /**
@@ -1087,7 +1087,8 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	const category = cat.category;
 	rawName = cat.rawName;
 
-	const desiredPath = safeJoin(opts.baseDir, category, rawName);
+	const folder = opts.seasonFolders ? path.join('seasons', opts.seasonFolders.series, opts.seasonFolders.season) : category;
+	const desiredPath = safeJoin(opts.baseDir, folder, rawName);
 	if (!desiredPath) return { ok: false, error: 'Invalid file path' };
 
 	const sameSource = await db.select().from(downloads).where(opts.sourcePage
@@ -1101,7 +1102,8 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 		: eq(downloads.url, opts.rawUrl));
 	const mediafire = detectMediaSource(opts.rawUrl) === 'mediafire';
 	const matching = sameSource.filter((d) => opts.sourcePage
-		? d.fileName === rawName && (!d.sourcePage || d.sourcePage === opts.sourcePage)
+		? d.fileName === rawName && (!d.sourcePage || d.sourcePage === opts.sourcePage) &&
+			(!opts.seasonFolders || path.dirname(d.savePath) === path.dirname(desiredPath))
 		: mediafire || !directUrl || d.fileName === rawName || d.directUrl === directUrl);
 	const active = matching.find((d) => ['queued', 'downloading'].includes(d.status) || running.has(d.id));
 	const unfinished = matching.filter((d) => ['paused', 'error', 'failed'].includes(d.status));
@@ -1133,6 +1135,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	const done = matching.find((d) => d.status === 'completed' && completedFileStillExists(d.savePath) && !hasResumeState(d.savePath));
 	if (done && !opts.confirmRepeat) return { ok: false, confirm: done.fileName };
 
+	if (opts.seasonFolders) await mkdir(path.dirname(desiredPath), { recursive: true });
 	const savePath = await reserveSavePath(desiredPath);
 	const finalName = path.basename(savePath);
 	const downloadId = crypto.randomUUID();
@@ -1481,6 +1484,13 @@ export function setupWebSocketServer(server: Server) {
 						return;
 					}
 
+					const sourcePage = anikotoEpisodeUrl(data.payload.pageUrl);
+					const seasonFolders = data.payload.seasonFolders;
+					if (seasonFolders !== undefined && (!sourcePage || !isSeasonFolderName(seasonFolders?.series) ||
+						!isSeasonFolderName(seasonFolders?.season))) {
+						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: 'Invalid Anikoto season folder.' }));
+						return;
+					}
 					const result = await queueDownload({
 						requestId: data.requestId,
 						macAddress,
@@ -1493,7 +1503,8 @@ export function setupWebSocketServer(server: Server) {
 						directUrl: data.payload.directUrl,
 						confirmRepeat: data.payload.confirmRepeat === true,
 						ext: data.payload.ext,
-						sourcePage: isManifestFormatUrl(rawUrl) ? anikotoEpisodeUrl(data.payload.pageUrl) : undefined,
+						sourcePage,
+						seasonFolders,
 						referer: data.payload.referer || data.payload.pageUrl
 					});
 					if (!result.ok) {

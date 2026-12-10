@@ -678,8 +678,28 @@ async fn handle_message(
             let mut saved_path = None;
             let requested_name = util::sanitize_filename(file_name);
             let mediafire = crate::formats::detect_source(&url) == crate::formats::MediaSource::MediaFire;
-            let source_page = if crate::formats::is_manifest_format_url(&url) {
-                payload["pageUrl"].as_str().and_then(crate::formats::anikoto_episode_url)
+            let source_page = payload["pageUrl"].as_str().and_then(crate::formats::anikoto_episode_url);
+            let mut base_directory = payload["baseDirectory"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty())
+                .map(String::from);
+            let season_directory = if let Some(folders) = payload.get("seasonFolders") {
+                let parts = folders["series"].as_str().zip(folders["season"].as_str());
+                let Some((series, season)) = parts.filter(|(series, season)| {
+                    source_page.is_some() && crate::formats::is_season_folder_name(series)
+                        && crate::formats::is_season_folder_name(season)
+                }) else {
+                    let _ = tx.send(serde_json::json!({
+                        "type": "DOWNLOAD_ERROR", "downloadId": null, "requestId": data["requestId"],
+                        "error": "Invalid Anikoto season folder."
+                    }).to_string());
+                    return;
+                };
+                let base = base_directory.take().map(std::path::PathBuf::from)
+                    .unwrap_or_else(|| state.app.get_runtime_settings().0);
+                let directory = base.join("seasons").join(series).join(season);
+                base_directory = Some(directory.to_string_lossy().into_owned());
+                Some(directory)
             } else {
                 None
             };
@@ -690,8 +710,8 @@ async fn handle_message(
             let legacy_referer = referer.as_deref().filter(|referer| {
                 source_page.is_some() && crate::formats::mega_play_origin(Some(referer)).is_some()
             });
-            let existing = state.app.db.find_resumable_by_url(source_key, variant, legacy_referer).ok().flatten()
-                .or_else(|| source_page.as_ref().and_then(|_| state.app.db.find_resumable_by_url(&url, variant, None).ok().flatten())
+            let existing = state.app.db.find_resumable_by_url(source_key, variant, legacy_referer, season_directory.as_deref()).ok().flatten()
+                .or_else(|| source_page.as_ref().and_then(|_| state.app.db.find_resumable_by_url(&url, variant, None, season_directory.as_deref()).ok().flatten())
                     .filter(|row| row.source_page.is_none()));
             if let Some(existing) = existing {
                 let status = existing.status.as_str();
@@ -718,7 +738,7 @@ async fn handle_message(
                 saved_path = Some(existing.save_path);
                 download_id = existing.id;
             } else if !payload["confirmRepeat"].as_bool().unwrap_or(false) {
-                if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(source_key, variant) {
+                if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(source_key, variant, season_directory.as_deref()) {
                     let _ = tx.send(serde_json::json!({
                         "type": "DOWNLOAD_CONFIRM_REQUIRED",
                         "requestId": data["requestId"],
@@ -729,10 +749,6 @@ async fn handle_message(
             }
 
             let app_state = state.app.clone();
-            let base_directory = payload["baseDirectory"]
-                .as_str()
-                .filter(|s| !s.trim().is_empty())
-                .map(|s| s.to_string());
             let threads = payload["threads"].as_u64().map(|t| t as u32);
             let request_id = data["requestId"].as_str().map(str::to_owned);
             let resumed_id = saved_path.as_ref().map(|_| download_id.clone());
@@ -749,6 +765,7 @@ async fn handle_message(
                 download_id: Some(download_id.clone()),
                 save_path: saved_path,
                 base_directory,
+                restrict_to_base: season_directory.is_some(),
                 threads,
             };
 
