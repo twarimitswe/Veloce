@@ -29,6 +29,7 @@ const CONTENT_SCRIPT_FILES = [
 	'sites/mediafire.js',
 	'sites/opendrive.js',
 	'sites/googledrive.js',
+	'sites/anikoto.js',
 	'content.js'
 ];
 const downloads = {};
@@ -925,6 +926,7 @@ async function enrichDownloadPayload(payload, tabId) {
 	}
 
 	const mediaUrl = out.directUrl || out.url;
+	if (!out.directUrl && isManifestMediaUrl(mediaUrl)) return out;
 	if (!out.playlist && mediaUrl && out.url === mediaUrl && out.pageUrl) {
 		out.url = out.pageUrl;
 	}
@@ -1296,9 +1298,102 @@ async function sendDownloadControl(action, downloadId) {
 	return await ensureConnected(3000) && await wsSendAsync(command);
 }
 
+async function readAnikotoPlayerSources(tabId, frameUrl) {
+	const embed = URL.parse(frameUrl || '');
+	if (embed?.protocol !== 'https:' || embed.hostname !== 'megaplay.buzz' || !embed.pathname.startsWith('/stream/')) return {};
+	const probe = () => chrome.scripting.executeScript({
+		target: { tabId, allFrames: true },
+		world: 'MAIN',
+		args: [embed.origin, embed.pathname, embed.search],
+		func: async (origin, path, query) => {
+			if (location.origin !== origin || location.pathname !== path || location.search !== query) return null;
+			const video = document.querySelector('#megaplay-player video');
+			if (video?.mediaKeys || video?.srcObject) return { encrypted: true };
+			let item;
+			try {
+				item = globalThis.jwplayer?.('megaplay-player')?.getPlaylistItem?.() ||
+					globalThis.jwplayer?.()?.getPlaylistItem?.();
+			} catch { /* Some player builds still expose a native video source. */ }
+			const sources = new Map();
+			function add(raw, label, type) {
+				const url = URL.parse(raw || '', location.href);
+				if (!url || url.protocol !== 'https:' || url.username || url.password ||
+					!(/\.(?:mp4|webm|mkv|m3u8|mpd)$/i.test(url.pathname) || ['mp4', 'video/mp4'].includes(type))) return;
+				if (!sources.has(url.href)) sources.set(url.href, { url: url.href, label, type });
+			}
+			for (const source of (Array.isArray(item?.sources) ? item.sources.slice(0, 25) : [])) {
+				add(source.file, typeof source.label === 'string' ? source.label.slice(0, 80) : '', source.type);
+			}
+			add(video?.currentSrc || video?.getAttribute('src'), 'Video');
+			if (!sources.size && video?.currentSrc?.startsWith('blob:')) {
+				const manifests = [...new Set(performance.getEntriesByType('resource')
+					.map((entry) => entry.name)
+					.filter((url) => /\.(?:m3u8|mpd)(?:[?#]|$)/i.test(url)))];
+				if (manifests.length === 1) add(manifests[0], 'Automatic quality');
+			}
+			const masters = [...sources.values()].filter((source) => /\.m3u8(?:[?#]|$)/i.test(source.url));
+			await Promise.all(masters.slice(0, 3).map(async (source) => {
+				try {
+					const response = await fetch(source.url, { signal: AbortSignal.timeout(1800) });
+					if (!response.ok || !response.body) return;
+					const reader = response.body.getReader();
+					let text = '';
+					const decoder = new TextDecoder();
+					try {
+						while (text.length < 64_000) {
+							const { value, done } = await reader.read();
+							if (done) break;
+							text += decoder.decode(value, { stream: true });
+						}
+					} finally { void reader.cancel().catch(() => {}); }
+					if (!text.startsWith('#EXTM3U')) return;
+					// Keep the master when audio is separate: a variant alone can be silent.
+					const variants = [...text.matchAll(/^#EXT-X-STREAM-INF:([^\r\n]+)\r?\n([^#\s][^\r\n]*)/gm)];
+					for (const [, attributes, uri] of variants.slice(0, 24)) {
+						const height = /(?:^|,)RESOLUTION=\d+x(\d+)/i.exec(attributes)?.[1];
+						if (!height || /(?:^|,)AUDIO=/i.test(attributes)) continue;
+						add(new URL(uri.trim(), response.url || source.url).href, height + 'p');
+					}
+				} catch { /* Use the exposed master when the browser cannot read its variant list. */ }
+			}));
+			return { sources: [...sources.values()] };
+		}
+	}).then((results) => results.find((result) => result.result)?.result ?? {});
+	const first = await probe().catch(() => ({}));
+	if (first.encrypted || first.sources?.length) return first;
+	await chrome.scripting.executeScript({
+		target: { tabId },
+		args: [embed.href],
+		func: (url) => {
+			const frame = [...document.querySelectorAll('#player-wrapper #player iframe[src]')].find((item) => item.src === url);
+			if (!frame) return;
+			return new Promise((resolve) => {
+				const loaded = () => {
+					clearTimeout(timeout);
+					frame.removeEventListener('load', loaded);
+					resolve();
+				};
+				const timeout = setTimeout(loaded, 2000);
+				frame.addEventListener('load', loaded, { once: true });
+			});
+		}
+	}).catch(() => {});
+	return probe().catch(() => ({}));
+}
+
 // ── Messages from popup & content scripts ─────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	switch (msg.type) {
+		case 'VELOCE_ANIKOTO_PLAYER_SOURCES': {
+			const page = URL.parse(_sender.url || '');
+			const embed = URL.parse(msg.frameUrl || '');
+			if (!page || !/^(?:www\.)?anikototv\.bz$/.test(page.hostname) || !page.pathname.startsWith('/watch/') ||
+				_sender.frameId !== 0 || _sender.tab?.id == null || embed?.protocol !== 'https:' ||
+				embed.hostname !== 'megaplay.buzz' || !embed.pathname.startsWith('/stream/')) return false;
+			void readAnikotoPlayerSources(_sender.tab.id, embed.href)
+				.then(sendResponse, () => sendResponse({}));
+			return true;
+		}
 		case 'VELOCE_ANSWER_REPEAT':
 			void answerRepeatDownload(msg.notificationId, msg.confirm === true).catch(console.error);
 			return false;

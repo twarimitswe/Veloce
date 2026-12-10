@@ -47,6 +47,7 @@
         "sites/mediafire.js",
         "sites/opendrive.js",
         "sites/googledrive.js",
+        "sites/anikoto.js",
         "content.js"
       ],
       "run_at": "document_start",

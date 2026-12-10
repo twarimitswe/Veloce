@@ -45,6 +45,7 @@
 	let tt = null;
 	let od = null;
 	let gd = null;
+	let anikoto = null;
 
 	function initSiteHandlers(ctx) {
 		siteHandlers = window.__veloceCreateSiteHandlers?.(ctx) || [];
@@ -55,6 +56,7 @@
 		tt = siteHandlers.find((h) => h.id === 'tiktok') || null;
 		od = siteHandlers.find((h) => h.id === 'opendrive') || null;
 		gd = siteHandlers.find((h) => h.id === 'googledrive') || null;
+		anikoto = siteHandlers.find((h) => h.id === 'anikoto') || null;
 	}
 
 	function isYoutubeHost() { return !!yt?.isHost?.(); }
@@ -709,6 +711,7 @@
 
 	function suspendCapture() {
 		stopCaptureObservation();
+		anikoto?.disconnect();
 		closeMenu();
 		for (const key of [...badgeKeys]) removeBadge(key);
 		document.querySelectorAll(`[${WATCH_ATTR}], [${SCANNED_ATTR}]`).forEach((el) => {
@@ -725,6 +728,7 @@
 			subtree: true,
 			...(mf?.isHost?.() ? { attributeFilter: ['href', 'hidden', 'style', 'class'] } : {}),
 			...(od?.isHost?.() ? { attributeFilter: ['src'] } : {}),
+			...(anikoto?.isHost() ? { attributeFilter: ['src'] } : {}),
 			...(gd?.isHost?.() ? { attributeFilter: ['aria-label', 'data-tooltip', 'aria-disabled', 'disabled', 'src'] } : {})
 		});
 		scan();
@@ -963,7 +967,8 @@
 	}
 
 	function isPlayerAnchor(element) {
-		return /^(?:VIDEO|AUDIO|IFRAME)$/.test(element?.tagName ?? '');
+		return /^(?:VIDEO|AUDIO|IFRAME)$/.test(element?.tagName ?? '') ||
+			(anikoto?.isHost() && anikoto.isPlayerPlaceholder(element));
 	}
 
 	function* playerClippingAncestors(element) {
@@ -1887,11 +1892,11 @@
 			}
 			const browserFormat = fmt.source === 'mediafire' && mf?.formatsForAnchor?.(anchor)?.[0];
 			const payload = {
-				url: fmt.coordinatorLink?.sourceUrl || sourceUrl,
+				url: fmt.coordinatorLink?.sourceUrl || fmt.streamUrl || sourceUrl,
 				directUrl: fmt.coordinatorLink?.directUrl || browserFormat?.url || (!manifest && fmt.url ? fmt.url : undefined),
 				mediafireBrowserLink: !!browserFormat,
 				pageUrl,
-				referer: pageUrl,
+				referer: fmt.referer || pageUrl,
 				fileName,
 				reviewId,
 				ext: fmt.kind === 'direct' ? /\.[a-z0-9]{1,12}$/i.exec(fileName)?.[0] : fmt.ext,
@@ -2343,7 +2348,7 @@
 			}, '*');
 		} catch { /* ignore */ }
 
-		if (gd?.handleDocumentClick?.(e) || omni?.handleDocumentClick?.(e)) return;
+		if ((anikoto?.isHost() && anikoto.handleDocumentClick(e)) || gd?.handleDocumentClick?.(e) || omni?.handleDocumentClick?.(e)) return;
 
 		const a = e.target.closest?.('a[href]');
 		if (!a) return;
@@ -2466,6 +2471,7 @@
 		clipRectToViewport,
 		mediaVisibleRect,
 		visiblePlayerRect,
+		sendMessage: safeSendMessage,
 		findMediaOverlay,
 		cardViewportScore,
 		eagerPrefetch,
@@ -2485,6 +2491,7 @@
 		invokeScan: () => scan()
 	});
 	omni?.onInit?.();
+	teardownFns.push(() => anikoto?.disconnect());
 	ig?.hookNavigation?.();
 	yt?.hookNavigation?.();
 	mf?.hookNavigation?.();
@@ -2494,7 +2501,7 @@
 		if (!captureActive()) return;
 		for (const mutation of mutations) {
 			if (mutation.type === 'attributes') {
-				const playerChange = od?.isHost?.() && mutation.target.tagName === 'IFRAME';
+				const playerChange = (od?.isHost?.() || anikoto?.isHost()) && mutation.target.tagName === 'IFRAME';
 				const mediafireChange = mf?.isFilePage?.() &&
 					mutation.target.closest?.('#downloadButton, #click_download, .download_link, .dl-info, #download-btn, .download-section, .dl-btn-wrap');
 				if (!playerChange && !mediafireChange && !gd?.isHost?.()) continue;
