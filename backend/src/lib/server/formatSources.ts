@@ -11,6 +11,12 @@ export type MediaSource =
 
 export type FormatKind = 'direct' | 'progressive' | 'adaptive' | 'manifest';
 
+export function isSeasonFolderName(value: unknown): value is string {
+	return typeof value === 'string' && value.length > 0 && value.length <= 100 &&
+		value === value.trim() && !/[<>:"/\\|?*\u0000-\u001f]|\.$/.test(value) &&
+		!/^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(value);
+}
+
 export function anikotoEpisodeUrl(value: unknown): string | undefined {
 	if (typeof value !== 'string' || !URL.canParse(value)) return;
 	const url = new URL(value);

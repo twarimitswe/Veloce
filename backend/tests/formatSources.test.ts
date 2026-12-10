@@ -6,6 +6,7 @@ import {
 	failReasonForSource,
 	isInstagramMediaPageUrl,
 	isManifestFormatUrl,
+	isSeasonFolderName,
 	megaPlayOrigin
 } from '../src/lib/server/formatSources';
 
@@ -20,6 +21,13 @@ it('keeps the Anikoto episode separate from the CDN and uses the embed origin fo
 	expect(downloadSourcePage(playlist, embed, episode)).toBe(episode);
 	expect(downloadSourcePage(playlist, embed)).toBe('https://anikototv.bz/home');
 	expect(downloadSourcePage(playlist, 'https://example.test/watch')).toBe(playlist);
+});
+
+it('accepts season labels and rejects traversal or reserved folder names', () => {
+	expect(isSeasonFolderName("The Guardian's Story 2nd Season")).toBe(true);
+	for (const invalid of ['..', '../Season 2', 'Season 2\\Episode 3', 'NUL', 'COM1.mp4', 'Season 2.', ' Season 2']) {
+		expect(isSeasonFolderName(invalid)).toBe(false);
+	}
 });
 
 describe('detectMediaSource', () => {

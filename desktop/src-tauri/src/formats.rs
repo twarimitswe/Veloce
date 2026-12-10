@@ -36,6 +36,18 @@ pub fn anikoto_episode_url(value: &str) -> Option<String> {
     None
 }
 
+pub fn is_season_folder_name(value: &str) -> bool {
+    static RESERVED: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)").expect("reserved Windows name")
+    });
+    !value.is_empty()
+        && value.encode_utf16().count() <= 100
+        && value.trim() == value
+        && !value.ends_with('.')
+        && !value.chars().any(|ch| ch <= '\u{1f}' || "<>:\"/\\|?*".contains(ch))
+        && !RESERVED.is_match(value)
+}
+
 pub fn mega_play_origin(referer: Option<&str>) -> Option<String> {
     let url = url::Url::parse(referer?).ok()?;
     (url.scheme() == "https" && url.host_str() == Some("megaplay.buzz") && url.path().starts_with("/stream/"))
@@ -772,6 +784,14 @@ mod tests {
         assert_eq!(mega_play_origin(Some(embed)).as_deref(), Some("https://megaplay.buzz/"));
         assert_eq!(download_source_page(manifest, Some(embed), Some(page)), page);
         assert_eq!(download_source_page(manifest, Some(embed), None), "https://anikototv.bz/home");
+    }
+
+    #[test]
+    fn validates_an_anikoto_season_folder_component() {
+        assert!(is_season_folder_name("The Guardian's Story 2nd Season"));
+        for invalid in ["..", "../Season 2", "Season 2\\Episode 3", "NUL", "COM1.mp4", "Season 2.", " Season 2"] {
+            assert!(!is_season_folder_name(invalid));
+        }
     }
 
     #[test]
