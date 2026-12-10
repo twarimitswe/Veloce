@@ -639,6 +639,25 @@
 			cursor: pointer;
 			text-align: center;
 		}
+		.batch-review {
+			width: min(450px, calc(100vw - 24px));
+			max-width: none;
+			max-height: min(560px, calc(100vh - 24px));
+			display: flex;
+			flex-direction: column;
+		}
+		.batch-review-list {
+			min-height: 0;
+			overflow-y: auto;
+			padding: 0 10px 8px;
+			font-size: 12px;
+		}
+		.batch-review-list h3 { margin: 8px 0 3px; font-size: 12px; }
+		.batch-review-list ul { margin: 0; padding: 0 0 0 20px; }
+		.batch-review-list li { padding: 2px 0; }
+		.batch-review-range { margin: 0 10px 6px; padding: 5px; font-size: 12px; }
+		.batch-review-range label { display: block; padding: 3px; cursor: pointer; }
+		.batch-review button:disabled { opacity: 0.5; cursor: default; }
 	`;
 	shadow.appendChild(style);
 
@@ -1664,6 +1683,26 @@
 		menu.setAttribute('aria-modal', 'true');
 	}
 
+	function openBatchDialog(heading) {
+		closeMenu();
+		const menu = document.createElement('div');
+		menu.className = 'menu batch-review';
+		const title = document.createElement('div');
+		title.className = 'menu-title';
+		title.textContent = heading;
+		const cancel = document.createElement('button');
+		cancel.type = 'button';
+		cancel.className = 'menu-close';
+		cancel.textContent = 'Cancel';
+		cancel.addEventListener('click', closeMenu);
+		menu.append(title, cancel);
+		shadow.appendChild(menu);
+		openMenu = menu;
+		positionMenu(menu);
+		cancel.focus({ preventScroll: true });
+		return { menu, cancel, isOpen: () => openMenu === menu, close: closeMenu };
+	}
+
 	function showLoadingStatus(menu, closeBtn) {
 		const status = document.createElement('div');
 		status.className = 'menu-status menu-loading';
@@ -2487,6 +2526,7 @@
 		setReelsPrefetchFocus: setPrefetchFocus,
 		interceptLog,
 		openFormatMenu,
+		openBatchDialog,
 		openBrowserDownloadReview: (anchor, url, fileName, continueInBrowser, sizeLabel, coordinatorLink) => openFormatMenu(
 			location.href.split('#')[0], anchor, anchor,
 			[{ url, fileName, kind: 'direct', browserDownload: true, continueInBrowser, sizeLabel, coordinatorLink }]
