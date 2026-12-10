@@ -42,6 +42,7 @@ async fn start_download(
             request_id: None,
             queued_at: None,
             mediafire_browser_link: false,
+            source_page: None,
             url,
             direct_url,
             file_name,

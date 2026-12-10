@@ -26,6 +26,7 @@ export async function migrateSchema() {
 			url TEXT NOT NULL,
 			direct_url TEXT,
 			referer TEXT,
+			source_page TEXT,
 			file_name TEXT NOT NULL,
 			save_path TEXT NOT NULL,
 			queued_at INTEGER,
@@ -35,6 +36,7 @@ export async function migrateSchema() {
 		)`,
 		'ALTER TABLE downloads ADD COLUMN direct_url TEXT',
 		'ALTER TABLE downloads ADD COLUMN referer TEXT',
+		'ALTER TABLE downloads ADD COLUMN source_page TEXT',
 		'ALTER TABLE downloads ADD COLUMN queued_at INTEGER',
 		'CREATE INDEX IF NOT EXISTS downloads_save_path_idx ON downloads(save_path)',
 		`CREATE TABLE IF NOT EXISTS chunks (

@@ -282,6 +282,7 @@ pub struct StartDownloadRequest {
     pub mediafire_browser_link: bool,
     pub url: String,
     pub direct_url: Option<String>,
+    pub source_page: Option<String>,
     pub file_name: String,
     pub referer: Option<String>,
     pub device_id: String,
@@ -308,7 +309,9 @@ pub async fn resolve_download_url(
     page_url: &str,
     direct_url: Option<&str>,
 ) -> Result<ResolvedFetch, String> {
-    log::info!("[Step 1: Resolve URL] Page URL: {}, Direct URL: {:?}", page_url, direct_url);
+    let download_url = url::Url::parse(direct_url.unwrap_or(page_url)).ok();
+    let host = download_url.as_ref().and_then(url::Url::host_str).unwrap_or("unknown");
+    log::info!("[Step 1: Resolve URL] host={host}");
     if formats::detect_source(page_url) == formats::MediaSource::MediaFire {
         log::info!(" -> Detected MediaFire, resolving direct link via scrape...");
         let info = formats::resolve_mediafire(page_url).await?;
@@ -330,6 +333,10 @@ pub async fn resolve_download_url(
             }
             return Ok(ResolvedFetch::Url(direct.to_string()));
         }
+    }
+
+    if formats::is_manifest_format_url(page_url) {
+        return Ok(ResolvedFetch::Merge);
     }
 
     if formats::is_direct_file_url(page_url) || formats::is_github_raw_url(page_url) {
@@ -371,6 +378,9 @@ pub async fn resolve_download_url(
     .map_err(|e| format!("yt-dlp task failed: {}", e))?;
 
     if let Ok(extracted) = muxed {
+        if formats::is_manifest_format_url(&extracted) && !matches!(source, formats::MediaSource::Instagram) {
+            return Ok(ResolvedFetch::Merge);
+        }
         if !formats::is_manifest_format_url(&extracted)
             && !ytdlp::is_instagram_silent_dash_url(&extracted)
             && util::is_safe_download_url(&extracted)
@@ -406,10 +416,7 @@ pub async fn resolve_download_url(
 
     log::info!(" -> yt-dlp extraction successful");
     if formats::is_manifest_format_url(&extracted) {
-        return Err(
-            "Cannot download a stream manifest as a file. Open the video page and retry from the Veloce badge."
-                .to_string(),
-        );
+        return Ok(ResolvedFetch::Merge);
     }
     if !util::is_safe_download_url(&extracted) {
         return Err("Blocked: extracted media URL points to a private or local network address".to_string());
@@ -425,7 +432,7 @@ pub async fn enqueue_download_job(
 ) -> Result<String, String> {
     let config = Config::from_env();
     let mut download_id = req.download_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
-    log::info!("[Step 2: Enqueue Job] ID: {}, URL: {}", download_id, req.url);
+    log::info!("[Step 2: Enqueue Job] ID: {}", download_id);
     let (runtime_dir, _, runtime_threads) = state.get_runtime_settings();
     let save_dir = req
         .base_directory
@@ -525,13 +532,14 @@ pub async fn enqueue_download_job(
     // Reuse existing incomplete path for this URL instead of creating (1)/(2).
     let save_path_guard = state.save_path_lock.lock().unwrap();
     let mut reused_row: Option<db::DownloadRow> = None;
-    let variant = (req.direct_url.is_some()
-        && page_source != formats::MediaSource::MediaFire).then_some(safe_name.as_str());
+    let variant = ((req.direct_url.is_some() && page_source != formats::MediaSource::MediaFire)
+        || req.source_page.is_some()).then_some(safe_name.as_str());
+    let source_key = req.source_page.as_deref().unwrap_or(&req.url);
     let save_path = if let Some(path) = req.save_path.as_ref() {
         let p = std::path::PathBuf::from(path);
         util::migrate_legacy_sidecars(&p);
         p
-    } else if let Ok(Some(row)) = state.db.find_resumable_by_url(&req.url, variant) {
+    } else if let Ok(Some(row)) = state.db.find_resumable_by_url(source_key, variant, None) {
         if matches!(row.status.as_str(), "queued" | "downloading") {
             return Ok(row.id);
         }
@@ -605,7 +613,12 @@ pub async fn enqueue_download_job(
         if let Some(url) = stored_direct_url.as_deref() {
             state.db.update_download_url(&download_id, url).map_err(|e| e.to_string())?;
         }
-        let _ = state.db.update_download_status(&download_id, "queued");
+        if let Some(source_page) = req.source_page.as_deref() {
+            state.db.refresh_stream_source(&download_id, &req.url, req.referer.as_deref(), source_page)
+                .map_err(|e| e.to_string())?;
+        } else {
+            let _ = state.db.update_download_status(&download_id, "queued");
+        }
     } else {
         queued_at = request_time(req.queued_at);
         let row = db::DownloadRow {
@@ -615,6 +628,7 @@ pub async fn enqueue_download_job(
             url: req.url.clone(),
             direct_url: stored_direct_url.clone(),
             referer: req.referer.clone(),
+            source_page: req.source_page.clone(),
             file_name: safe_name.clone(),
             save_path: save_path_str.clone(),
             status: "queued".to_string(),
@@ -658,7 +672,9 @@ pub async fn enqueue_download_job(
     state.track_download(status).await;
     state
         .ws_clients
-        .broadcast_ack(&download_id, &safe_name, "queued", queued_at, &req.url, activity, req.request_id.as_deref());
+        .broadcast_ack(&download_id, &safe_name, "queued", queued_at,
+            formats::download_source_page(&req.url, req.referer.as_deref(), req.source_page.as_deref()),
+            activity, req.request_id.as_deref());
 
     let job_state = crate::scheduler::JobState {
         id: download_id.clone(),
@@ -718,7 +734,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
     let save_path_str = job.save_path.clone();
     let merge_via_ytdlp = job.merge_via_ytdlp;
 
-    // Instagram/YouTube DASH split — yt-dlp + ffmpeg (core_engine cannot mux two URLs).
+    // Assemble HLS/DASH or split audio/video through yt-dlp and FFmpeg.
     if merge_via_ytdlp {
         if util::has_resume_state(std::path::Path::new(&save_path_str)) {
             return Err("This format cannot resume the saved ranges. Reopen the source and select the original format.".into());
@@ -738,13 +754,22 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
             flags.insert(download_id.clone(), cancel_flag.clone());
         }
         let page_url = job.url.clone();
+        let embed_origin = formats::mega_play_origin(referer.as_deref())
+            .filter(|_| formats::is_manifest_format_url(&page_url));
+        let embedded_stream = embed_origin.is_some();
         let save_path = save_path_str.clone();
         let id = download_id.clone();
         let result = tokio::task::spawn_blocking(move || {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Err("cancelled".to_string());
             }
-            ytdlp::download_merged_to_file(&page_url, &save_path)
+            let manifest = !matches!(
+                formats::detect_source(&page_url),
+                formats::MediaSource::Instagram | formats::MediaSource::YouTube
+            );
+            let stream_referer = embed_origin.as_deref().or(referer.as_deref())
+                .filter(|_| formats::is_manifest_format_url(&page_url));
+            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, embedded_stream)
         })
         .await
         .map_err(|e| format!("yt-dlp merge task failed: {e}"))?;
@@ -778,6 +803,13 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                 Ok(())
             }
             Err(e) => {
+                let forbidden = e.contains("403") || e.to_ascii_lowercase().contains("forbidden");
+                let e = if embedded_stream && forbidden {
+                    log::warn!("Anikoto stream {id} failed (HTTP 403)");
+                    "Anikoto rejected the stream. Open Source page and select the same quality again to refresh its link.".into()
+                } else {
+                    e
+                };
                 let _ = state.db.update_download_status(&id, "failed");
                 state.emit_status(&id, "failed", Some(e.clone())).await;
                 state.remove_active(&id).await;
@@ -1185,6 +1217,7 @@ pub async fn save_blob_download(
         id: download_id.clone(),
         device_id: "extension".to_string(),
         url: source_url.to_string(),
+        source_page: None,
         direct_url: None,
         referer: None,
         file_name: file_name.clone(),
@@ -1326,7 +1359,8 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
 
     let _ = state.db.update_download_status(id, "queued");
     let activity = if row.status == "paused" { "resuming" } else { "retrying" };
-    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0), &row.url, Some(activity), None);
+    state.ws_clients.broadcast_ack(id, &row.file_name, "queued", row.queued_at.unwrap_or(0),
+        formats::download_source_page(&row.url, row.referer.as_deref(), row.source_page.as_deref()), Some(activity), None);
     state.emit_status(id, "queued", None).await;
     state.emit_download_added(
         id,
@@ -1347,6 +1381,7 @@ pub async fn resume_download_job(state: Arc<AppState>, id: &str) -> Result<(), S
             queued_at: row.queued_at,
             mediafire_browser_link: false,
             url: row.url.clone(),
+            source_page: row.source_page.clone(),
             direct_url,
             file_name: row.file_name.clone(),
             referer: row.referer.clone(),
@@ -1556,6 +1591,15 @@ mod tests {
             .await
             .expect("resolve from seed");
         assert_eq!(resolved, ResolvedFetch::Url(formats[0].url.clone()));
+    }
+
+    #[tokio::test]
+    async fn resolves_supplied_manifest_without_sending_it_to_the_range_engine() {
+        let state = test_state();
+        let result = resolve_download_url(&state, "https://cdn.example.com/720p.m3u8?sig=fixture", None)
+            .await
+            .unwrap();
+        assert_eq!(result, ResolvedFetch::Merge);
     }
 
     #[tokio::test]

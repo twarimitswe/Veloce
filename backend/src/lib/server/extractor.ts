@@ -1535,11 +1535,11 @@ export type MergedDownloadResult = { ok: true } | { ok: false; error: string };
 export function startMergedYtDlpDownload(
 	pageUrl: string,
 	savePath: string,
-	opts?: { timeoutMs?: number }
+	opts?: { timeoutMs?: number; manifest?: boolean; referer?: string; publicStream?: boolean }
 ): { proc: ChildProcess; promise: Promise<MergedDownloadResult> } {
 	const timeoutMs = opts?.timeoutMs ?? 180_000;
 	const ytdlpPath = ytdlpBinaryPath();
-	const strategies = cookieArgStrategies(true);
+	const strategies = opts?.publicStream ? [[]] : cookieArgStrategies(true);
 
 	let current: ChildProcess | null = null;
 	let killed = false;
@@ -1573,10 +1573,11 @@ export function startMergedYtDlpDownload(
 			const args = [
 				...ytdlpSharedArgs(),
 				...cookieArgs,
+				...(opts?.referer ? ['--referer', opts.referer] : []),
 				'--ffmpeg-location',
 				ffmpegPath,
 				'-f',
-				YTDLP_MERGE_FORMAT,
+				opts?.manifest ? YTDLP_MERGE_FORMAT + '/best' : YTDLP_MERGE_FORMAT,
 				'--merge-output-format',
 				'mp4',
 				// Instagram DASH often has ~ms length skew (audio shorter) and sometimes

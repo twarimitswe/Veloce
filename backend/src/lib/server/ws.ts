@@ -3,7 +3,7 @@ import type { Server } from 'http';
 import { db, dbInit } from './db';
 import { chunks, downloads, devices, playlistJobs } from './db/schema';
 import { getMacAddress } from './identity';
-import { and, eq, sql, inArray } from 'drizzle-orm';
+import { and, eq, isNull, or, sql, inArray } from 'drizzle-orm';
 import crypto from 'crypto';
 import path from 'path';
 import { pathToFileURL } from 'node:url';
@@ -24,7 +24,7 @@ console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
 import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
-import { detectMediaSource } from './formatSources';
+import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, megaPlayOrigin } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
 	parsePlaylistFormatSettings,
@@ -577,18 +577,20 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			}
 
 			// Prefer a single muxed CDN URL for the range engine (YouTube / others).
-			const muxed = await extractMediaWithFormat(
+			const providedManifest = isManifestFormatUrl(spec.pageUrl);
+			const muxed = providedManifest ? null : await extractMediaWithFormat(
 				spec.pageUrl,
 				'best[vcodec!=none][acodec!=none]'
 			);
-			if (muxed?.url && !isManifestFormatUrl(muxed.url)) {
-				finalUrl = muxed.url;
-			} else if (source === 'youtube') {
+			const extracted = providedManifest ? spec.pageUrl : muxed?.url ?? (source === 'youtube' ? null : await extractMediaUrl(spec.pageUrl));
+			if (extracted && !isManifestFormatUrl(extracted)) {
+				finalUrl = extracted;
+			} else if (source === 'youtube' || extracted) {
 				if (hasResumeState(savePath)) {
 					await markError(id, 'This format cannot resume the saved ranges. Reopen the source and select the original format.');
 					return;
 				}
-				// DASH split A/V — yt-dlp + ffmpeg merge (core_engine cannot mux two URLs).
+				// HLS/DASH or split A/V use the existing yt-dlp/FFmpeg lifecycle.
 				const freeMerge = await freeSpaceFor(path.dirname(savePath));
 				if (freeMerge !== null && freeMerge < MIN_FREE_BYTES) {
 					console.error('❌ Insufficient disk space!');
@@ -596,8 +598,13 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					return;
 				}
 				await setStatus(id, 'downloading');
-				console.log(`[Veloce] Merge download via yt-dlp (${source}): ${spec.pageUrl}`);
-				const { proc, promise } = startMergedYtDlpDownload(spec.pageUrl, savePath);
+				const embedOrigin = providedManifest ? megaPlayOrigin(spec.referer) : undefined;
+				console.log(`[Veloce] Merge download via yt-dlp (${embedOrigin ? 'anikoto' : source}) for ${id}`);
+				const { proc, promise } = startMergedYtDlpDownload(spec.pageUrl, savePath, {
+					manifest: source !== 'youtube',
+					publicStream: Boolean(embedOrigin),
+					referer: providedManifest ? embedOrigin || spec.referer : undefined
+				});
 				running.set(id, { proc, intent: 'normal' });
 				const result = await promise;
 				const intent = running.get(id)?.intent ?? 'normal';
@@ -615,6 +622,14 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					return;
 				}
 				if (!result.ok) {
+					if (embedOrigin) {
+						const forbidden = /\b(?:403|forbidden)\b/i.test(result.error);
+						console.warn(`[Veloce] Anikoto stream ${id} failed (${forbidden ? 'HTTP 403' : 'yt-dlp/FFmpeg'})`);
+						if (forbidden) {
+							await markError(id, 'Anikoto rejected the stream. Open Source page and select the same quality again to refresh its link.');
+							return;
+						}
+					}
 					await markError(id, result.error);
 					return;
 				}
@@ -633,13 +648,8 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				});
 				return;
 			} else {
-				const extracted = await extractMediaUrl(spec.pageUrl);
-				if (!extracted || isManifestFormatUrl(extracted)) {
-					console.error(`❌ Could not extract a direct media URL for ${spec.pageUrl}. Aborting.`);
-					await markError(id, 'Could not extract a downloadable media URL (the site may require login, or yt-dlp/cookies failed).');
-					return;
-				}
-				finalUrl = extracted;
+				await markError(id, 'Could not extract a downloadable media URL (the site may require login, or yt-dlp/cookies failed).');
+				return;
 			}
 
 			// Improve a generic filename from the resolved URL — only for fresh downloads.
@@ -916,6 +926,7 @@ interface QueueOpts {
 	directUrl?: string;
 	ext?: string;
 	referer?: string;
+	sourcePage?: string;
 }
 
 /**
@@ -1016,13 +1027,14 @@ async function saveBlobDownload(opts: {
 const downloadRequests = new Map<string, Promise<unknown>>();
 
 async function queueDownload(opts: QueueOpts) {
-	const previous = downloadRequests.get(opts.rawUrl);
+	const key = opts.sourcePage ? JSON.stringify([opts.sourcePage, opts.fileName]) : opts.rawUrl;
+	const previous = downloadRequests.get(key);
 	const request = Promise.resolve(previous).catch(() => {}).then(() => queueDownloadOnce(opts));
-	downloadRequests.set(opts.rawUrl, request);
+	downloadRequests.set(key, request);
 	try {
 		return await request;
 	} finally {
-		if (downloadRequests.get(opts.rawUrl) === request) downloadRequests.delete(opts.rawUrl);
+		if (downloadRequests.get(key) === request) downloadRequests.delete(key);
 	}
 }
 
@@ -1067,9 +1079,19 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	const desiredPath = safeJoin(opts.baseDir, category, rawName);
 	if (!desiredPath) return { ok: false, error: 'Invalid file path' };
 
-	const sameSource = await db.select().from(downloads).where(eq(downloads.url, opts.rawUrl));
+	const sameSource = await db.select().from(downloads).where(opts.sourcePage
+		? or(
+			eq(downloads.url, opts.rawUrl),
+			and(eq(downloads.sourcePage, opts.sourcePage), eq(downloads.fileName, rawName)),
+			opts.referer && megaPlayOrigin(opts.referer)
+				? and(isNull(downloads.sourcePage), eq(downloads.referer, opts.referer), eq(downloads.fileName, rawName))
+				: undefined
+		)
+		: eq(downloads.url, opts.rawUrl));
 	const mediafire = detectMediaSource(opts.rawUrl) === 'mediafire';
-	const matching = sameSource.filter((d) => mediafire || !directUrl || d.fileName === rawName || d.directUrl === directUrl);
+	const matching = sameSource.filter((d) => opts.sourcePage
+		? d.fileName === rawName && (!d.sourcePage || d.sourcePage === opts.sourcePage)
+		: mediafire || !directUrl || d.fileName === rawName || d.directUrl === directUrl);
 	const active = matching.find((d) => ['queued', 'downloading'].includes(d.status) || running.has(d.id));
 	const unfinished = matching.filter((d) => ['paused', 'error', 'failed'].includes(d.status));
 	const duplicate = active ?? unfinished.find((d) => hasResumeState(d.savePath) && existsSync(d.savePath)) ?? unfinished[0];
@@ -1079,12 +1101,14 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 				? directUrl : undefined;
 			const [updated] = await db.update(downloads).set({
 				status: 'queued',
+				url: opts.rawUrl,
+				sourcePage: opts.sourcePage ?? duplicate.sourcePage,
 				directUrl: freshLink ?? duplicate.directUrl,
 				referer: opts.referer ?? duplicate.referer
 			}).where(and(eq(downloads.id, duplicate.id), eq(downloads.status, duplicate.status))).returning();
 			if (!updated) return { ok: true, downloadId: duplicate.id };
 			migrateLegacySidecars(duplicate.savePath);
-			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, sourceUrl: duplicate.url, status: 'queued', queuedAt: duplicate.queuedAt ?? 0, requestId: opts.requestId, activity: duplicate.status === 'paused' ? 'resuming' : 'retrying' });
+			broadcast({ type: 'DOWNLOAD_ACK', downloadId: duplicate.id, fileName: duplicate.fileName, sourceUrl: downloadSourcePage(updated.url, updated.referer, updated.sourcePage), status: 'queued', queuedAt: duplicate.queuedAt ?? 0, requestId: opts.requestId, activity: duplicate.status === 'paused' ? 'resuming' : 'retrying' });
 			scheduleDownload({
 				...specFromRow(updated),
 				queuedAt: opts.queuedAt,
@@ -1110,6 +1134,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 			url: opts.rawUrl,
 			directUrl: directUrl ?? null,
 			referer: storedReferer ?? null,
+			sourcePage: opts.sourcePage ?? null,
 			fileName: finalName,
 			savePath,
 			queuedAt: opts.queuedAt,
@@ -1118,7 +1143,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	} finally {
 		reservedSavePaths.delete(savePath);
 	}
-	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, sourceUrl: opts.rawUrl, status: 'queued', queuedAt: opts.queuedAt, requestId: opts.requestId });
+	broadcast({ type: 'DOWNLOAD_ACK', downloadId, fileName: finalName, sourceUrl: downloadSourcePage(opts.rawUrl, opts.referer, opts.sourcePage), status: 'queued', queuedAt: opts.queuedAt, requestId: opts.requestId });
 
 	scheduleDownload({
 		id: downloadId,
@@ -1191,7 +1216,7 @@ async function sendDownloadSnapshot(ws: WebSocket) {
 		db.select({
 			id: downloads.id, fileName: downloads.fileName, savePath: downloads.savePath, url: downloads.url, referer: downloads.referer,
 			status: downloads.status, downloadedBytes: downloads.downloadedBytes,
-			totalBytes: downloads.totalBytes, queuedAt: downloads.queuedAt
+			totalBytes: downloads.totalBytes, queuedAt: downloads.queuedAt, sourcePage: downloads.sourcePage
 		}).from(downloads)
 			.orderBy(sql`coalesce(${downloads.queuedAt}, 0) desc, rowid desc`),
 		listPlaylistJobs()
@@ -1208,7 +1233,7 @@ async function sendDownloadSnapshot(ws: WebSocket) {
 		...playlists.map(playlistJobToSnapshot),
 		...visible.map((d) => ({
 			downloadId: d.id,
-			sourceUrl: detectMediaSource(d.url) === 'direct' ? d.referer || d.url : d.url,
+			sourceUrl: downloadSourcePage(d.url, d.referer, d.sourcePage),
 			fileName: d.fileName,
 			status: d.status,
 			downloaded: d.downloadedBytes ?? 0,
@@ -1357,7 +1382,6 @@ export function setupWebSocketServer(server: Server) {
 
 				if (data.type === 'NEW_DOWNLOAD') {
 					const queuedAt = requestTime(data.payload?.queuedAt);
-					console.log(`[Veloce] NEW_DOWNLOAD: ${data.payload?.fileName || 'file'} | ${data.payload?.directUrl || data.payload?.url || ''}`);
 					// Validate the URL up front (scheme + SSRF guard).
 					const safety = isSafeDownloadUrl(data.payload.url ?? '');
 					if (!safety.ok) {
@@ -1371,6 +1395,7 @@ export function setupWebSocketServer(server: Server) {
 							return;
 						}
 					}
+					console.log(`[Veloce] NEW_DOWNLOAD: ${data.payload?.fileName || 'file'} | host=${new URL(data.payload.directUrl || data.payload.url).hostname}`);
 
 					// Normalize URL (strip tracking params).
 					let referer = data.payload.referer || data.payload.pageUrl;
@@ -1378,14 +1403,16 @@ export function setupWebSocketServer(server: Server) {
 					if (data.payload.directUrl && referer && rawUrl === data.payload.directUrl) {
 						rawUrl = referer;
 					}
-					try {
-						const urlObj = new URL(rawUrl);
-						for (const p of ['utm_source', 'utm_medium', 'utm_campaign', 'igsh', 'fbclid', 'gclid', 'si']) {
-							urlObj.searchParams.delete(p);
+					if (!isManifestFormatUrl(rawUrl)) {
+						try {
+							const urlObj = new URL(rawUrl);
+							for (const p of ['utm_source', 'utm_medium', 'utm_campaign', 'igsh', 'fbclid', 'gclid', 'si']) {
+								urlObj.searchParams.delete(p);
+							}
+							rawUrl = urlObj.toString();
+						} catch {
+							console.error('Invalid URL during normalization');
 						}
-						rawUrl = urlObj.toString();
-					} catch {
-						console.error('Invalid URL during normalization');
 					}
 
 					const threads = Math.min(64, Math.max(1, Number(data.payload.threads) || runtime.defaultThreads));
@@ -1436,6 +1463,7 @@ export function setupWebSocketServer(server: Server) {
 						directUrl: data.payload.directUrl,
 						confirmRepeat: data.payload.confirmRepeat === true,
 						ext: data.payload.ext,
+						sourcePage: isManifestFormatUrl(rawUrl) ? anikotoEpisodeUrl(data.payload.pageUrl) : undefined,
 						referer: data.payload.referer || data.payload.pageUrl
 					});
 					if (!result.ok) {

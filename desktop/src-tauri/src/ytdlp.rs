@@ -709,11 +709,17 @@ pub fn ffmpeg_available() -> bool {
         .unwrap_or(false)
 }
 
-/// Download + merge split A/V with yt-dlp into `save_path` (Instagram/YouTube DASH).
-pub fn download_merged_to_file(page_url: &str, save_path: &str) -> Result<(), String> {
+/// Download HLS/DASH or merge split media with yt-dlp into `save_path`.
+pub fn download_merged_to_file(
+    page_url: &str,
+    save_path: &str,
+    manifest: bool,
+    referer: Option<&str>,
+    public_stream: bool,
+) -> Result<(), String> {
     if !ffmpeg_available() {
         return Err(
-            "ffmpeg is required to download this video with audio (Instagram/YouTube serve separate streams). Install ffmpeg (e.g. sudo apt install ffmpeg), then retry."
+            "FFmpeg is required to assemble this stream. Install FFmpeg and retry."
                 .into(),
         );
     }
@@ -722,15 +728,15 @@ pub fn download_merged_to_file(page_url: &str, save_path: &str) -> Result<(), St
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let cookie_strategies: [&[&str]; 4] = [
+    let cookie_strategies: &[&[&str]] = if public_stream { &[&[]] } else { &[
         &["--cookies-from-browser", "firefox"],
         &["--cookies-from-browser", "chrome"],
         &["--cookies-from-browser", "chromium"],
         &[],
-    ];
+    ] };
 
     let mut last_err = String::new();
-    for cookies in &cookie_strategies {
+    for cookies in cookie_strategies {
         let mut args: Vec<String> = ytdlp_shared_args()
             .into_iter()
             .map(String::from)
@@ -738,9 +744,17 @@ pub fn download_merged_to_file(page_url: &str, save_path: &str) -> Result<(), St
         for c in *cookies {
             args.push((*c).into());
         }
+        if let Some(referer) = referer {
+            args.extend(["--referer".into(), referer.into()]);
+        }
+        let format = if manifest {
+            "bv*+ba/best[vcodec!=none][acodec!=none]/best"
+        } else {
+            "bv*+ba/best[vcodec!=none][acodec!=none]"
+        };
         args.extend([
             "-f".into(),
-            "bv*+ba/best[vcodec!=none][acodec!=none]".into(),
+            format.into(),
             "--merge-output-format".into(),
             "mp4".into(),
             // Match backend: keep PTS + end on shorter stream (IG DASH ~ms skew).

@@ -17,6 +17,7 @@ export const downloads = sqliteTable('downloads', {
 	directUrl: text('direct_url'),
 	/** Browser page referer required by signed CDN links. */
 	referer: text('referer'),
+	sourcePage: text('source_page'),
 	fileName: text('file_name').notNull(),
 	savePath: text('save_path').notNull(),
 	queuedAt: integer('queued_at'),

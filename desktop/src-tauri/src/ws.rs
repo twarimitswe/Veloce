@@ -360,7 +360,7 @@ fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSende
             snapshot.push(serde_json::json!({
                 "downloadId": d.id,
                 "fileName": d.file_name,
-                "sourceUrl": d.url,
+                "sourceUrl": crate::formats::download_source_page(&d.url, d.referer.as_deref(), d.source_page.as_deref()),
                 "status": snapshot_status(&d.status),
                 "queuedAt": d.queued_at.unwrap_or(0),
                 "downloaded": d.downloaded_bytes.unwrap_or(0),
@@ -525,7 +525,6 @@ async fn handle_message(
         "NEW_DOWNLOAD" => {
             let payload = &data["payload"];
             let raw_url = payload["url"].as_str().unwrap_or("");
-            log::info!("[WS] NEW_DOWNLOAD requested for url: {}", raw_url);
             let direct_url = payload["directUrl"].as_str().map(|s| s.to_string());
             let file_name = payload["fileName"].as_str().unwrap_or("download_file");
             let referer = payload["referer"]
@@ -548,10 +547,14 @@ async fn handle_message(
             }
 
             // Normalize URL: strip tracking params (backend parity).
-            let url = strip_tracking_params(raw_url);
+            let url = if crate::formats::is_manifest_format_url(raw_url) {
+                raw_url.to_string()
+            } else {
+                strip_tracking_params(raw_url)
+            };
 
             if !crate::util::is_safe_download_url(&url) {
-                log::error!("[WS] Blocked NEW_DOWNLOAD: unsafe download URL: {}", url);
+                log::error!("[WS] Blocked NEW_DOWNLOAD: unsafe download URL");
                 let _ = tx.send(
                     serde_json::json!({
                         "type": "DOWNLOAD_ERROR",
@@ -566,7 +569,7 @@ async fn handle_message(
 
             if let Some(ref direct) = direct_url {
                 if !crate::util::is_safe_download_url(direct) {
-                    log::error!("[WS] Blocked NEW_DOWNLOAD: unsafe direct URL: {}", direct);
+                    log::error!("[WS] Blocked NEW_DOWNLOAD: unsafe direct URL");
                     let _ = tx.send(
                         serde_json::json!({
                             "type": "DOWNLOAD_ERROR",
@@ -647,10 +650,22 @@ async fn handle_message(
             let mut saved_path = None;
             let requested_name = util::sanitize_filename(file_name);
             let mediafire = crate::formats::detect_source(&url) == crate::formats::MediaSource::MediaFire;
-            let variant = (direct_url.is_some() && !mediafire).then_some(requested_name.as_str());
+            let source_page = if crate::formats::is_manifest_format_url(&url) {
+                payload["pageUrl"].as_str().and_then(crate::formats::anikoto_episode_url)
+            } else {
+                None
+            };
+            let variant = ((direct_url.is_some() && !mediafire) || source_page.is_some()).then_some(requested_name.as_str());
+            let source_key = source_page.as_deref().unwrap_or(&url);
 
             // Deduplication & Resume (backend parity)
-            if let Ok(Some(existing)) = state.app.db.find_resumable_by_url(&url, variant) {
+            let legacy_referer = referer.as_deref().filter(|referer| {
+                source_page.is_some() && crate::formats::mega_play_origin(Some(referer)).is_some()
+            });
+            let existing = state.app.db.find_resumable_by_url(source_key, variant, legacy_referer).ok().flatten()
+                .or_else(|| source_page.as_ref().and_then(|_| state.app.db.find_resumable_by_url(&url, variant, None).ok().flatten())
+                    .filter(|row| row.source_page.is_none()));
+            if let Some(existing) = existing {
                 let status = existing.status.as_str();
                 if matches!(status, "queued" | "downloading") {
                     log::info!("NEW_DOWNLOAD deduplicated (status {}): {}", status, existing.id);
@@ -675,7 +690,7 @@ async fn handle_message(
                 saved_path = Some(existing.save_path);
                 download_id = existing.id;
             } else if !payload["confirmRepeat"].as_bool().unwrap_or(false) {
-                if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(&url, variant) {
+                if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(source_key, variant) {
                     let _ = tx.send(serde_json::json!({
                         "type": "DOWNLOAD_CONFIRM_REQUIRED",
                         "requestId": data["requestId"],
@@ -698,6 +713,7 @@ async fn handle_message(
                 queued_at: Some(download::request_time(payload["queuedAt"].as_i64())),
                 mediafire_browser_link: payload["mediafireBrowserLink"].as_bool().unwrap_or(false),
                 url,
+                source_page,
                 direct_url,
                 file_name: file_name.to_string(),
                 referer,

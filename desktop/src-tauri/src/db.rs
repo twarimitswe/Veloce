@@ -13,6 +13,7 @@ pub struct DownloadRow {
     pub device_id: String,
     pub url: String,
     pub direct_url: Option<String>,
+    pub source_page: Option<String>,
     pub referer: Option<String>,
     pub file_name: String,
     pub save_path: String,
@@ -93,6 +94,7 @@ impl Database {
                 device_id TEXT NOT NULL REFERENCES devices(id),
                 url TEXT NOT NULL,
                 direct_url TEXT,
+                source_page TEXT,
                 referer TEXT,
                 file_name TEXT NOT NULL,
                 save_path TEXT NOT NULL,
@@ -140,6 +142,7 @@ impl Database {
         // Attempt column additions (may already exist — ignore errors).
         for sql in &[
             "ALTER TABLE downloads ADD COLUMN direct_url TEXT",
+            "ALTER TABLE downloads ADD COLUMN source_page TEXT",
             "ALTER TABLE downloads ADD COLUMN referer TEXT",
             "ALTER TABLE downloads ADD COLUMN queued_at INTEGER",
             "ALTER TABLE playlist_jobs ADD COLUMN failed_indices TEXT",
@@ -188,11 +191,11 @@ impl Database {
     pub fn insert_download(&self, row: &DownloadRow) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
-            "INSERT INTO downloads (id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            "INSERT INTO downloads (id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 row.id, row.device_id, row.url, row.direct_url, row.referer,
-                row.file_name, row.save_path, row.status, row.total_bytes, row.downloaded_bytes, row.queued_at
+                row.file_name, row.save_path, row.status, row.total_bytes, row.downloaded_bytes, row.queued_at, row.source_page
             ],
         )?;
         Ok(())
@@ -213,6 +216,15 @@ impl Database {
         Ok(())
     }
 
+    pub fn refresh_stream_source(&self, id: &str, url: &str, referer: Option<&str>, source_page: &str) -> Result<(), rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET url = ?2, referer = COALESCE(?3, referer), source_page = ?4, status = 'queued' WHERE id = ?1",
+            params![id, url, referer, source_page],
+        )?;
+        Ok(())
+    }
+
     pub fn update_download_progress(&self, id: &str, downloaded: i64, total: i64) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute(
@@ -225,7 +237,7 @@ impl Database {
     pub fn get_download(&self, id: &str) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
+            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
              FROM downloads WHERE id = ?1"
         )?;
         let mut rows = stmt.query(params![id])?;
@@ -242,6 +254,7 @@ impl Database {
                 total_bytes: row.get(8)?,
                 downloaded_bytes: row.get(9)?,
                 queued_at: row.get(10)?,
+                source_page: row.get(11)?,
             })),
             None => Ok(None),
         }
@@ -273,7 +286,7 @@ impl Database {
         params: impl rusqlite::Params,
     ) -> Result<Vec<DownloadRow>, rusqlite::Error> {
         let mut stmt = conn.prepare(&format!(
-            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
+            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
              FROM downloads WHERE {filter}
              ORDER BY COALESCE(queued_at, 0) DESC, rowid DESC"
         ))?;
@@ -290,6 +303,7 @@ impl Database {
                 total_bytes: row.get(8)?,
                 downloaded_bytes: row.get(9)?,
                 queued_at: row.get(10)?,
+                source_page: row.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -303,7 +317,7 @@ impl Database {
     pub fn list_interrupted_downloads(&self) -> Result<Vec<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
+            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
              FROM downloads WHERE status IN ('downloading', 'queued')"
         )?;
         let rows = stmt.query_map([], |row| {
@@ -319,6 +333,7 @@ impl Database {
                 total_bytes: row.get(8)?,
                 downloaded_bytes: row.get(9)?,
                 queued_at: row.get(10)?,
+                source_page: row.get(11)?,
             })
         })?;
         let mut out = Vec::new();
@@ -373,17 +388,18 @@ impl Database {
         Ok(count > 0)
     }
 
-    pub fn find_resumable_by_url(&self, url: &str, file_name: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
+    pub fn find_resumable_by_url(&self, url: &str, file_name: Option<&str>, legacy_referer: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
+            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
              FROM downloads
-             WHERE url = ?1 AND (?2 IS NULL OR file_name = ?2)
+             WHERE (url = ?1 OR source_page = ?1 OR (source_page IS NULL AND referer = ?3))
+               AND (?2 IS NULL OR file_name = ?2)
                AND status IN ('paused', 'failed', 'error', 'queued', 'downloading')
              ORDER BY (status IN ('queued', 'downloading')) DESC, COALESCE(downloaded_bytes, 0) DESC, rowid DESC
              LIMIT 8",
         )?;
-        let mut rows = stmt.query(params![url, file_name])?;
+        let mut rows = stmt.query(params![url, file_name, legacy_referer])?;
         while let Some(row) = rows.next()? {
             let r = DownloadRow {
                 id: row.get(0)?,
@@ -397,6 +413,7 @@ impl Database {
                 total_bytes: row.get(8)?,
                 downloaded_bytes: row.get(9)?,
                 queued_at: row.get(10)?,
+                source_page: row.get(11)?,
             };
             let path = std::path::Path::new(&r.save_path);
             crate::util::migrate_legacy_sidecars(path);
@@ -410,9 +427,9 @@ impl Database {
     pub fn find_completed_on_disk_by_url(&self, url: &str, file_name: Option<&str>) -> Result<Option<DownloadRow>, rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
-            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at
+            "SELECT id, device_id, url, direct_url, referer, file_name, save_path, status, total_bytes, downloaded_bytes, queued_at, source_page
              FROM downloads
-             WHERE url = ?1 AND (?2 IS NULL OR file_name = ?2) AND status = 'completed'
+             WHERE (url = ?1 OR source_page = ?1) AND (?2 IS NULL OR file_name = ?2) AND status = 'completed'
              ORDER BY rowid DESC
              LIMIT 8",
         )?;
@@ -430,6 +447,7 @@ impl Database {
                 total_bytes: row.get(8)?,
                 downloaded_bytes: row.get(9)?,
                 queued_at: row.get(10)?,
+                source_page: row.get(11)?,
             };
             let path = std::path::Path::new(&r.save_path);
             crate::util::migrate_legacy_sidecars(path);
@@ -610,6 +628,7 @@ mod tests {
                 device_id: if id == "active" || id == "copy" { "extension" } else { "legacy" }.into(),
                 url: "https://example.com/file.zip".into(),
                 direct_url: None,
+                source_page: None,
                 referer: None,
                 file_name: "file.zip".into(),
                 save_path: path.into(),
