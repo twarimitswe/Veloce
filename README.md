@@ -6,11 +6,13 @@ Veloce is a local download manager with a Chromium extension, a Node web dashboa
 
 1. Run `./scripts/linux/setup.sh` as your user with Node.js 20.19+ or 22.12+. It builds the engine, coordinator, and extension. On systemd systems it also installs the `veloce` command and starts the Node coordinator.
 2. Open `chrome://extensions`, enable **Developer mode**, and load `extension/build` with **Load unpacked**.
-3. Click a Veloce badge in the active tab and choose a format. The popup shows progress and the saved files. The web dashboard is at `http://127.0.0.1:14921`.
+3. Click a Veloce badge in the active tab and choose a format. The popup shows progress and saved files. For Firefox-family browsers, load the Gecko build. [Browser setup](extension/README.md#build-and-install)
 
 Use `veloce status` to check the coordinator and `veloce logs` to see its log. On systems without systemd, run `pnpm start` from `backend/` after setup. The desktop app is an alternative coordinator and uses the same port and database. [Desktop setup](desktop/README.md)
 
 On Kali with zsh, add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc` if the shell cannot find `veloce`.
+
+On Linux with systemd, `veloce reset` confirms before clearing local download history, coordinator settings, and Veloce's log files. It then restarts the coordinator. Downloaded files and partial files stay on disk. Earlier journal entries share systemd storage. Use **Settings → Reset browser data** to clear the extension's own preferences.
 
 ## Run with Docker
 
