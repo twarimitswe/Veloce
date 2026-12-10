@@ -1,5 +1,5 @@
 // Route popup and tab events through the coordinator WebSocket held offscreen.
-if (typeof importScripts === 'function') importScripts('browser-downloads.js');
+if (typeof importScripts === 'function') importScripts('browser-downloads.js', 'anikoto-batch.js');
 const chrome = globalThis.browser ?? globalThis.chrome;
 const { driveDownloadSource, driveFileId, browserOwnsDownload } = globalThis.__veloceBrowserDownloads;
 
@@ -34,6 +34,7 @@ const CONTENT_SCRIPT_FILES = [
 ];
 const downloads = {};
 let selectedDirectory = null;
+const batchRequests = new Map();
 let settings = null;
 const pendingFormatRequests = new Map(); // requestId -> { sendResponse, url? }
 const pendingPlaylistTracks = new Map();
@@ -441,6 +442,15 @@ function forgetDownload(id) {
 }
 
 function handleWsMessage(data) {
+	const batchResult = batchRequests.get(data.requestId);
+	if (batchResult) {
+		if (data.type === 'DOWNLOAD_ACK') batchResult(data.alreadyActive ? 'existing' : 'queued');
+		if (data.type === 'DOWNLOAD_ERROR') batchResult('unavailable');
+		if (data.type === 'DOWNLOAD_CONFIRM_REQUIRED') {
+			batchResult('existing');
+			return;
+		}
+	}
 	switch (data.type) {
 		case 'DOWNLOAD_CONFIRM_REQUIRED':
 			finishDriveReview(null, downloadRequests.get(data.requestId));
@@ -1381,9 +1391,41 @@ async function readAnikotoPlayerSources(tabId, frameUrl) {
 	return probe().catch(() => ({}));
 }
 
+const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
+	api: chrome,
+	ensureConnected,
+	getBaseDirectory: () => selectedDirectory || settings?.baseDirectory,
+	readPlayer: readAnikotoPlayerSources,
+	notify,
+	queueEpisode: (payload) => new Promise((resolve) => {
+		const requestId = crypto.randomUUID();
+		const finish = (result) => {
+			batchRequests.delete(requestId);
+			clearTimeout(timeout);
+			resolve(result);
+		};
+		const timeout = setTimeout(() => finish('offline'), 8000);
+		batchRequests.set(requestId, finish);
+		void wsSendAsync({ type: 'NEW_DOWNLOAD', requestId, payload }).then((sent) => {
+			if (!sent) finish('offline');
+		}, () => finish('offline'));
+	})
+});
+
 // ── Messages from popup & content scripts ─────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	switch (msg.type) {
+		case 'VELOCE_ANIKOTO_BATCH': {
+			if (_sender.frameId !== 0) return false;
+			const page = URL.parse(_sender.url || '');
+			if (!page || !/^(?:www\.)?anikototv\.bz$/.test(page.hostname) || !page.pathname.startsWith('/watch/')) return false;
+			const quality = settings?.playlistFormats?.videoQuality;
+			const action = msg.stop
+				? anikotoBatch.stop()
+				: anikotoBatch.start(page.href, msg.allSeasons === true, quality === 'best' ? 2160 : Number(quality) || 720);
+			void action.then((result) => sendResponse(result || { ok: true }), () => sendResponse({ error: 'Could not prepare the Anikoto batch.' }));
+			return true;
+		}
 		case 'VELOCE_ANIKOTO_PLAYER_SOURCES': {
 			const page = URL.parse(_sender.url || '');
 			const embed = URL.parse(msg.frameUrl || '');
@@ -1817,6 +1859,7 @@ chrome.runtime.onInstalled.addListener((details) => {
 
 chrome.runtime.onStartup.addListener(() => {
 	void connectCoordinator();
+	anikotoBatch.wake();
 });
 
 chrome.runtime.onConnect.addListener((port) => {

@@ -1972,6 +1972,11 @@
 			button.textContent = fmt.label;
 			button.addEventListener('click', (event) => {
 				event.stopPropagation();
+				if (fmt.action) {
+					closeMenu();
+					fmt.action();
+					return;
+				}
 				reviewDownload(menu, closeBtn, fmt, url, anchor);
 			});
 			menu.insertBefore(button, closeBtn);

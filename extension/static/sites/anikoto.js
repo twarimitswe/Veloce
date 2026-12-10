@@ -16,6 +16,21 @@
 		let lastFrame;
 		let playerRequest;
 
+		function batchActions() {
+			const send = (allSeasons, stop = false) => sendMessage({
+				type: 'VELOCE_ANIKOTO_BATCH', allSeasons, stop
+			}, (response) => {
+				showVeloceToast(response?.error || (response?.ok
+					? (stop ? 'Stopped preparing more episodes.' : 'Preparing episodes for the Veloce queue…')
+					: 'Reconnect Veloce and try again.'), Boolean(response?.error || !response?.ok));
+			});
+			return [
+				{ label: 'Download all episodes', action: () => send(false) },
+				{ label: 'Download linked seasons', action: () => send(true) },
+				{ label: 'Stop preparing episodes', action: () => send(false, true) }
+			];
+		}
+
 		function format(href, label, type, referer, nativeLink) {
 			const url = URL.parse(href, location.href);
 			if (!url || url.protocol !== 'https:' || url.username || url.password) return null;
@@ -90,7 +105,7 @@
 				playerRequest = null;
 				if (location.href.split('#')[0] !== source || !captureActive()) return;
 				if (ready) return openPlayer(ready, source);
-				showVeloceToast('Choose an Anikoto server, then reopen Veloce.', true);
+				openFormatMenu(source, anchor, anchor, batchActions());
 				return;
 			}
 			const frameUrl = player?.tagName === 'IFRAME' ? player.src : null;
@@ -115,9 +130,9 @@
 			if (rows.length) {
 				const seen = new Set();
 				rows = rows.filter((row) => !seen.has(row.url) && seen.add(row.url));
-				openFormatMenu(source, player || anchor, player || anchor, rows);
+				openFormatMenu(source, player || anchor, player || anchor, [...rows, ...batchActions()]);
 			} else {
-				showVeloceToast('Start the episode or try another Anikoto server, then reopen Veloce.', true);
+				openFormatMenu(source, player || anchor, player || anchor, batchActions());
 			}
 		}
 
