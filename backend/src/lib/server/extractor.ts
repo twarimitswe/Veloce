@@ -1528,6 +1528,15 @@ export function ffmpegAvailable(): boolean {
 
 export type MergedDownloadResult = { ok: true } | { ok: false; error: string };
 
+interface StreamProgress {
+	downloaded: number;
+	total: number;
+	speedBps: number;
+	etaSecs: number;
+}
+
+const STREAM_PROGRESS_TEMPLATE = 'download:veloce-progress\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t%(progress.eta)s';
+
 /**
  * Download + merge split A/V with yt-dlp (Instagram DASH, YouTube adaptive).
  * Writes to `savePath` via ffmpeg remux. Caller owns cancel via returned `proc`.
@@ -1535,7 +1544,7 @@ export type MergedDownloadResult = { ok: true } | { ok: false; error: string };
 export function startMergedYtDlpDownload(
 	pageUrl: string,
 	savePath: string,
-	opts?: { timeoutMs?: number; manifest?: boolean; referer?: string; publicStream?: boolean }
+	opts?: { timeoutMs?: number; manifest?: boolean; referer?: string; publicStream?: boolean; onProgress?: (progress: StreamProgress) => void }
 ): { proc: ChildProcess; promise: Promise<MergedDownloadResult> } {
 	const timeoutMs = opts?.timeoutMs ?? 180_000;
 	const ytdlpPath = ytdlpBinaryPath();
@@ -1588,7 +1597,9 @@ export function startMergedYtDlpDownload(
 				'force',
 				'--no-playlist',
 				'--no-warnings',
-				'--no-progress',
+				...(opts?.publicStream
+					? ['--progress', '--newline', '--progress-delta', '1', '--progress-template', STREAM_PROGRESS_TEMPLATE]
+					: ['--no-progress']),
 				'--socket-timeout',
 				'20',
 				'--retries',
@@ -1601,20 +1612,37 @@ export function startMergedYtDlpDownload(
 
 			const mergeSlot = await acquireYtdlpSlot();
 			const result = await new Promise<MergedDownloadResult>((resolve) => {
-				const proc = spawn(ytdlpPath, args, { stdio: ['ignore', 'ignore', 'pipe'] });
+				const proc = spawn(ytdlpPath, args, { stdio: ['ignore', opts?.publicStream ? 'pipe' : 'ignore', 'pipe'] });
 				current = proc;
 				let stderr = '';
 				proc.stderr?.on('data', (chunk) => {
-					stderr += chunk.toString();
+					stderr = (stderr + chunk.toString()).slice(-8192);
 				});
+				let timedOut = false;
 				const timer = setTimeout(() => {
-					try {
-						proc.kill('SIGKILL');
-					} catch {
-						/* ignore */
-					}
-					resolve({ ok: false, error: `yt-dlp merge timed out after ${Math.round(timeoutMs / 1000)}s` });
+					timedOut = true;
+					proc.kill('SIGKILL');
 				}, timeoutMs);
+				let stdout = '';
+				let lastDownloaded = 0;
+				proc.stdout?.on('data', (chunk) => {
+					if (killed || timedOut) return;
+					stdout += chunk.toString();
+					const lines = stdout.split('\n');
+					stdout = lines.pop()?.slice(-4096) ?? '';
+					for (const line of lines) {
+						if (!line.startsWith('veloce-progress\t')) continue;
+						const [, ...fields] = line.trimEnd().split('\t');
+						const [downloaded, total, estimated, speedBps, etaSecs] = fields.map((value) => {
+							const number = Number(value);
+							return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0;
+						});
+						if (!downloaded || downloaded < lastDownloaded) continue;
+						if (downloaded > lastDownloaded) timer.refresh();
+						lastDownloaded = downloaded;
+						opts?.onProgress?.({ downloaded, total: Math.max(downloaded, total || estimated || 0), speedBps: speedBps || 0, etaSecs: etaSecs || 0 });
+					}
+				});
 				proc.on('error', (err) => {
 					clearTimeout(timer);
 					resolve({ ok: false, error: err.message });
@@ -1623,6 +1651,12 @@ export function startMergedYtDlpDownload(
 					clearTimeout(timer);
 					if (killed) {
 						resolve({ ok: false, error: 'cancelled' });
+						return;
+					}
+					if (timedOut) {
+						resolve({ ok: false, error: opts?.publicStream
+							? `The stream received no new data for ${Math.round(timeoutMs / 1000)} seconds. Retry to continue from saved segments.`
+							: `yt-dlp merge timed out after ${Math.round(timeoutMs / 1000)}s` });
 						return;
 					}
 					if (code === 0 && fs.existsSync(savePath) && fs.statSync(savePath).size > 0) {

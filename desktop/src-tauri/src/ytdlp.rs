@@ -1,6 +1,6 @@
 use once_cell::sync::Lazy;
 use serde_json;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -14,6 +14,29 @@ static YTDLP_SLOTS: Lazy<Mutex<usize>> = Lazy::new(|| Mutex::new(0));
 const YTDLP_MAX_CONCURRENT: usize = 2;
 const YTDLP_MAX_STDOUT_BYTES: u64 = 24 * 1024 * 1024;
 const YTDLP_MAX_STDERR_BYTES: u64 = 256 * 1024;
+const STREAM_PROGRESS_TEMPLATE: &str = "download:veloce-progress\t%(progress.downloaded_bytes)s\t%(progress.total_bytes)s\t%(progress.total_bytes_estimate)s\t%(progress.speed)s\t%(progress.eta)s";
+
+pub struct StreamProgress {
+    pub downloaded: u64,
+    pub total: u64,
+    pub speed_bps: u64,
+    pub eta_secs: u64,
+}
+
+fn parse_stream_progress(line: &str) -> Option<StreamProgress> {
+    let mut fields = line.strip_prefix("veloce-progress\t")?.trim_end().split('\t');
+    let mut next = || fields.next().and_then(|value| value.parse::<f64>().ok())
+        .filter(|value| value.is_finite()).unwrap_or(0.0) as u64;
+    let downloaded = next();
+    let total = next();
+    let estimated = next();
+    (downloaded > 0).then(|| StreamProgress {
+        downloaded,
+        total: downloaded.max(if total > 0 { total } else { estimated }),
+        speed_bps: next(),
+        eta_secs: next(),
+    })
+}
 
 #[derive(Clone)]
 pub struct YtAttempt {
@@ -157,14 +180,33 @@ fn collect_process_output(
     mut child: std::process::Child,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
+    stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
 ) -> Result<String, String> {
     let stdout = child.stdout.take().expect("yt-dlp stdout is piped");
     let stderr = child.stderr.take().expect("yt-dlp stderr is piped");
+    let activity = Mutex::new(Instant::now());
 
     // Read both pipes while the child runs. Large format JSON can fill a pipe
     // before the child is able to exit.
     std::thread::scope(|scope| {
-        let output = scope.spawn(move || read_process_output(stdout, YTDLP_MAX_STDOUT_BYTES));
+        let activity_ref = &activity;
+        let output = scope.spawn(move || {
+            let Some(callback) = stream_progress else {
+                return read_process_output(stdout, YTDLP_MAX_STDOUT_BYTES);
+            };
+            let mut last_downloaded = 0;
+            for line in BufReader::new(stdout).lines() {
+                let line = line.map_err(|error| error.to_string())?;
+                let Some(progress) = parse_stream_progress(&line) else { continue; };
+                if progress.downloaded < last_downloaded { continue; }
+                if progress.downloaded > last_downloaded {
+                    *activity_ref.lock().unwrap() = Instant::now();
+                }
+                last_downloaded = progress.downloaded;
+                callback(progress);
+            }
+            Ok(Vec::new())
+        });
         let errors = scope.spawn(move || read_process_output(stderr, YTDLP_MAX_STDERR_BYTES));
         let start = Instant::now();
         let result = loop {
@@ -173,7 +215,12 @@ fn collect_process_output(
             }
             match child.try_wait() {
                 Ok(Some(status)) => break Ok(status),
-                Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) if stream_progress.map_or_else(|| start.elapsed(), |_| activity.lock().unwrap().elapsed()) < timeout => {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                Ok(None) if stream_progress.is_some() => {
+                    break Err(format!("The stream received no new data for {} seconds. Retry to continue from saved segments.", timeout.as_secs()));
+                }
                 Ok(None) => break Err("yt-dlp timed out".to_string()),
                 Err(e) => break Err(format!("yt-dlp wait failed: {e}")),
             }
@@ -186,7 +233,7 @@ fn collect_process_output(
         let stdout = output.join().map_err(|_| "Could not read yt-dlp output")??;
         let stderr = errors.join().map_err(|_| "Could not read yt-dlp errors")??;
         let stdout = String::from_utf8_lossy(&stdout);
-        if status.success() && !stdout.trim().is_empty() {
+        if status.success() && (stream_progress.is_some() || !stdout.trim().is_empty()) {
             return Ok(stdout.into_owned());
         }
         Err(parse_stderr_error(&String::from_utf8_lossy(&stderr), status.code().unwrap_or(-1)))
@@ -197,6 +244,15 @@ fn execute_ytdlp(
     args: &[String],
     timeout_secs: u64,
     cancel: Option<&AtomicBool>,
+) -> Result<String, String> {
+    execute_ytdlp_with_progress(args, timeout_secs, cancel, None)
+}
+
+fn execute_ytdlp_with_progress(
+    args: &[String],
+    timeout_secs: u64,
+    cancel: Option<&AtomicBool>,
+    stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
 ) -> Result<String, String> {
     with_ytdlp_slot(|| {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
@@ -213,7 +269,7 @@ fn execute_ytdlp(
         let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
-        collect_process_output(child, Duration::from_secs(timeout_secs), cancel)
+        collect_process_output(child, Duration::from_secs(timeout_secs), cancel, stream_progress)
     })
 }
 
@@ -715,7 +771,7 @@ pub fn download_merged_to_file(
     save_path: &str,
     manifest: bool,
     referer: Option<&str>,
-    public_stream: bool,
+    stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
 ) -> Result<(), String> {
     if !ffmpeg_available() {
         return Err(
@@ -728,7 +784,7 @@ pub fn download_merged_to_file(
         let _ = std::fs::create_dir_all(parent);
     }
 
-    let cookie_strategies: &[&[&str]] = if public_stream { &[&[]] } else { &[
+    let cookie_strategies: &[&[&str]] = if stream_progress.is_some() { &[&[]] } else { &[
         &["--cookies-from-browser", "firefox"],
         &["--cookies-from-browser", "chrome"],
         &["--cookies-from-browser", "chromium"],
@@ -747,6 +803,11 @@ pub fn download_merged_to_file(
         if let Some(referer) = referer {
             args.extend(["--referer".into(), referer.into()]);
         }
+        if stream_progress.is_some() {
+            args.extend(["--progress", "--newline", "--progress-delta", "1", "--progress-template", STREAM_PROGRESS_TEMPLATE].map(String::from));
+        } else {
+            args.push("--no-progress".into());
+        }
         let format = if manifest {
             "bv*+ba/best[vcodec!=none][acodec!=none]/best"
         } else {
@@ -764,7 +825,6 @@ pub fn download_merged_to_file(
             "force".into(),
             "--no-playlist".into(),
             "--no-warnings".into(),
-            "--no-progress".into(),
             "--socket-timeout".into(),
             "20".into(),
             "--retries".into(),
@@ -775,7 +835,7 @@ pub fn download_merged_to_file(
             page_url.to_string(),
         ]);
 
-        match execute_ytdlp(&args, 180, None) {
+        match execute_ytdlp_with_progress(&args, 180, None, stream_progress) {
             Ok(_) => {
                 if let Ok(meta) = std::fs::metadata(save_path) {
                     if meta.len() > 0 {
@@ -1320,6 +1380,16 @@ mod tests {
         assert!(parse_stderr_error(stderr, 1).contains("Sign in"));
     }
 
+    #[test]
+    fn parses_stream_progress_with_an_estimated_total() {
+        let progress = parse_stream_progress("veloce-progress\t1024\tNA\t4096\t512.7\t6").unwrap();
+        assert_eq!(progress.downloaded, 1024);
+        assert_eq!(progress.total, 4096);
+        assert_eq!(progress.speed_bps, 512);
+        assert_eq!(progress.eta_secs, 6);
+        assert!(parse_stream_progress("[download] unrelated line").is_none());
+    }
+
     #[cfg(unix)]
     #[test]
     fn drains_both_pipes_before_waiting_for_ytdlp_exit() {
@@ -1329,7 +1399,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let output = collect_process_output(child, Duration::from_secs(5), None).unwrap();
+        let output = collect_process_output(child, Duration::from_secs(5), None, None).unwrap();
         assert_eq!(output.len(), 131_072);
     }
 

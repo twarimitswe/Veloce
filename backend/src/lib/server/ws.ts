@@ -600,10 +600,21 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				await setStatus(id, 'downloading');
 				const embedOrigin = providedManifest ? megaPlayOrigin(spec.referer) : undefined;
 				console.log(`[Veloce] Merge download via yt-dlp (${embedOrigin ? 'anikoto' : source}) for ${id}`);
+				let lastProgressWrite = 0;
 				const { proc, promise } = startMergedYtDlpDownload(spec.pageUrl, savePath, {
 					manifest: source !== 'youtube',
 					publicStream: Boolean(embedOrigin),
-					referer: providedManifest ? embedOrigin || spec.referer : undefined
+					referer: providedManifest ? embedOrigin || spec.referer : undefined,
+					onProgress: (progress) => {
+						if (running.get(id)?.intent !== 'normal') return;
+						broadcast({ type: 'PROGRESS', downloadId: id, ...progress });
+						if (Date.now() - lastProgressWrite >= 5000) {
+							lastProgressWrite = Date.now();
+							void db.update(downloads).set({ downloadedBytes: progress.downloaded, totalBytes: progress.total })
+								.where(and(eq(downloads.id, id), eq(downloads.status, 'downloading')))
+								.then(undefined, (error) => console.warn('[Veloce] Could not save stream progress', error));
+						}
+					}
 				});
 				running.set(id, { proc, intent: 'normal' });
 				const result = await promise;

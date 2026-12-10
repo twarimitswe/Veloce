@@ -759,6 +759,8 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
         let embedded_stream = embed_origin.is_some();
         let save_path = save_path_str.clone();
         let id = download_id.clone();
+        let progress_state = state.clone();
+        let progress_id = download_id.clone();
         let result = tokio::task::spawn_blocking(move || {
             if cancel_flag.load(Ordering::SeqCst) {
                 return Err("cancelled".to_string());
@@ -769,7 +771,19 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
             );
             let stream_referer = embed_origin.as_deref().or(referer.as_deref())
                 .filter(|_| formats::is_manifest_format_url(&page_url));
-            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, embedded_stream)
+            let last_write = std::sync::Mutex::new(None::<std::time::Instant>);
+            let publish = |progress: ytdlp::StreamProgress| {
+                let mut last = last_write.lock().unwrap();
+                if last.is_none_or(|time| time.elapsed().as_secs() >= 5) {
+                    let _ = progress_state.db.update_download_progress(&progress_id, progress.downloaded as i64, progress.total as i64);
+                    *last = Some(std::time::Instant::now());
+                }
+                drop(last);
+                let percent = (100.0 * progress.downloaded as f64 / progress.total.max(1) as f64).min(99.9);
+                progress_state.emit_progress(&progress_id, progress.downloaded, progress.total, progress.speed_bps, progress.eta_secs, percent);
+            };
+            let on_progress = embedded_stream.then_some(&publish as &(dyn Fn(ytdlp::StreamProgress) + Sync));
+            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, on_progress)
         })
         .await
         .map_err(|e| format!("yt-dlp merge task failed: {e}"))?;
