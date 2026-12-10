@@ -239,7 +239,7 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 | Home | `.ani.poster > a[href*="/watch/"]` | Visible poster link | Matching show or episode page |
 | Episode | `#player-wrapper #player`, then `#player-wrapper #player iframe[src]` | Player area before playback, then the active iframe | Browser-exposed source from the selected MegaPlay server. Preserve the episode for Source page and send only the MegaPlay origin as the manifest referrer. |
 | Episode download dialog | `#downloadModalBody a[href]` and `#w-servers [download-data]` | Clicked download link or player badge | Site-provided file or browser download page |
-| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist` | Player menu | `extension/static/anikoto-batch.js` follows episode links and explicit prequel/sequel or matching season titles in the watch-order panel. It prepares one episode at a time and sends jobs to the standard download queue with series and season folders. |
+| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist` | Player menu | Review one season or linked seasons and choose a starting episode. Confirmation creates `seasons/<series>/<season>/` before the browser resolves and queues the selected episodes. |
 
 ---
 
@@ -381,7 +381,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.17** adds Anikoto episode batches and linked-season folders. Chromium and Gecko builds offer Veloce or the browser in the download review. Hidden tabs suspend observation.
+- Extension **v1.8.18** adds Anikoto batch review, episode range selection, and a dedicated seasons folder. Chromium and Gecko builds offer Veloce or the browser in the download review. Hidden tabs suspend observation.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
