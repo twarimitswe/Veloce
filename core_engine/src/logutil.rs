@@ -1,4 +1,4 @@
-//! Diagnostic logging gated by `--quiet`, plus always-on auto-tune traces.
+//! Diagnostic logging gated by `--quiet`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,16 +48,18 @@ macro_rules! elog {
     }};
 }
 
-/// Always-on auto-tune / concurrency diagnostics (bypass `--quiet`).
+/// Auto-tune and concurrency diagnostics for verbose runs.
 /// Prefixed with wall clock + elapsed since download start.
 #[macro_export]
 macro_rules! atune_log {
     ($elapsed:expr, $($arg:tt)*) => {{
-        eprintln!(
-            "[atune {} +{:.2}s] {}",
-            $crate::logutil::wall_clock(),
-            ($elapsed).as_secs_f64(),
-            format!($($arg)*)
-        );
+        if !$crate::logutil::is_quiet() {
+            eprintln!(
+                "[atune {} +{:.2}s] {}",
+                $crate::logutil::wall_clock(),
+                ($elapsed).as_secs_f64(),
+                format_args!($($arg)*)
+            );
+        }
     }};
 }
