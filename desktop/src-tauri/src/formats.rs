@@ -13,9 +13,43 @@ pub enum MediaSource {
     TikTok,
     Twitter,
     MediaFire,
+    Anikoto,
     GitHub,
     Direct,
     Generic,
+}
+
+pub fn anikoto_episode_url(value: &str) -> Option<String> {
+    static EPISODE: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)^/watch/[a-z0-9_-]+(?:/ep-[0-9.]+)?/?$").expect("Anikoto watch path")
+    });
+    let mut url = url::Url::parse(value).ok()?;
+    if url.scheme() == "https"
+        && detect_source(value) == MediaSource::Anikoto
+        && EPISODE.is_match(url.path())
+        && url.username().is_empty()
+        && url.password().is_none()
+    {
+        url.set_fragment(None);
+        return Some(url.into());
+    }
+    None
+}
+
+pub fn mega_play_origin(referer: Option<&str>) -> Option<String> {
+    let url = url::Url::parse(referer?).ok()?;
+    (url.scheme() == "https" && url.host_str() == Some("megaplay.buzz") && url.path().starts_with("/stream/"))
+        .then(|| format!("{}/", url.origin().ascii_serialization()))
+}
+
+pub fn download_source_page<'a>(url: &'a str, referer: Option<&str>, source_page: Option<&'a str>) -> &'a str {
+    source_page.unwrap_or_else(|| {
+        if is_manifest_format_url(url) && mega_play_origin(referer).is_some() {
+            "https://anikototv.bz/home"
+        } else {
+            url
+        }
+    })
 }
 
 /// A single downloadable format.
@@ -151,6 +185,11 @@ impl FormatCache {
 
 /// Detect the media source from a URL.
 pub fn detect_source(url: &str) -> MediaSource {
+    if url::Url::parse(url).ok().is_some_and(|url| {
+        matches!(url.host_str(), Some("anikototv.bz" | "www.anikototv.bz"))
+    }) {
+        return MediaSource::Anikoto;
+    }
     let lower = url.to_lowercase();
     if lower.contains("youtube.com") || lower.contains("youtu.be") {
         MediaSource::YouTube
@@ -396,6 +435,9 @@ pub fn fail_reason_for_source(source: MediaSource, last_err: Option<&str>) -> St
         }
         MediaSource::Twitter => {
             "X/Twitter returned no formats. Open the post in your browser while logged in, then retry.".into()
+        }
+        MediaSource::Anikoto => {
+            "Open the Anikoto episode, select a server, and click the in-player Veloce badge.".into()
         }
         _ => {
             if let Some(raw) = last_err.filter(|s| !s.is_empty()) {
@@ -714,6 +756,23 @@ mod tests {
     use super::*;
 
     // ── detect_source ────────────────────────────────────────────────────
+
+    #[test]
+    fn detects_anikoto_from_its_host() {
+        assert_eq!(detect_source("https://anikototv.bz/watch/example/ep-23"), MediaSource::Anikoto);
+        assert_eq!(detect_source("https://example.org/anikototv.bz"), MediaSource::Generic);
+    }
+
+    #[test]
+    fn keeps_anikoto_source_page_and_embed_origin_separate() {
+        let page = "https://anikototv.bz/watch/example/ep-23";
+        let embed = "https://megaplay.buzz/stream/s-2/123/sub?autostart=1";
+        let manifest = "https://cdn.example.test/video.m3u8?signature=fixture";
+        assert_eq!(anikoto_episode_url(&format!("{page}#player")).as_deref(), Some(page));
+        assert_eq!(mega_play_origin(Some(embed)).as_deref(), Some("https://megaplay.buzz/"));
+        assert_eq!(download_source_page(manifest, Some(embed), Some(page)), page);
+        assert_eq!(download_source_page(manifest, Some(embed), None), "https://anikototv.bz/home");
+    }
 
     #[test]
     fn test_detect_source_youtube() {

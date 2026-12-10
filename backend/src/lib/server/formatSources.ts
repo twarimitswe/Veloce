@@ -5,10 +5,32 @@ export type MediaSource =
 	| 'tiktok'
 	| 'twitter'
 	| 'mediafire'
+	| 'anikoto'
 	| 'direct'
 	| 'generic';
 
 export type FormatKind = 'direct' | 'progressive' | 'adaptive' | 'manifest';
+
+export function anikotoEpisodeUrl(value: unknown): string | undefined {
+	if (typeof value !== 'string' || !URL.canParse(value)) return;
+	const url = new URL(value);
+	if (url.protocol === 'https:' && detectMediaSource(url.href) === 'anikoto' &&
+		/^\/watch\/[a-z0-9_-]+(?:\/ep-[0-9.]+)?\/?$/i.test(url.pathname) && !url.username && !url.password) {
+		return url.origin + url.pathname + url.search;
+	}
+}
+
+export function megaPlayOrigin(referer?: string | null): string | undefined {
+	if (!referer || !URL.canParse(referer)) return;
+	const url = new URL(referer);
+	if (url.protocol === 'https:' && url.hostname === 'megaplay.buzz' && url.pathname.startsWith('/stream/')) {
+		return url.origin + '/';
+	}
+}
+
+export function downloadSourcePage(url: string, referer?: string | null, sourcePage?: string | null): string {
+	return sourcePage || (isManifestFormatUrl(url) && megaPlayOrigin(referer) ? 'https://anikototv.bz/home' : url);
+}
 
 export function detectMediaSource(url: string): MediaSource {
 	try {
@@ -18,6 +40,7 @@ export function detectMediaSource(url: string): MediaSource {
 		if (h.includes('tiktok.com')) return 'tiktok';
 		if (h.includes('twitter.com') || h === 'x.com') return 'twitter';
 		if (h.includes('mediafire.com')) return 'mediafire';
+		if (h === 'anikototv.bz' || h === 'www.anikototv.bz') return 'anikoto';
 	} catch { /* ignore */ }
 	return 'generic';
 }
@@ -70,6 +93,9 @@ export function isDnsFailure(error: string): boolean {
 /** User-facing error — always matched to the URL's platform, never a generic cross-site message. */
 export function failReasonForSource(source: MediaSource, lastErr?: string): string {
 	const err = (lastErr || '').toLowerCase();
+	if (source === 'anikoto') {
+		return 'Open the Anikoto episode, select a server, and click the in-player Veloce badge.';
+	}
 
 	if (source === 'instagram') {
 		if (err.includes('secretstorage') || err.includes('failed to decrypt')) {

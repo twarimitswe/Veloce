@@ -1,10 +1,26 @@
 import { describe, it, expect } from 'vitest';
 import {
+	anikotoEpisodeUrl,
 	detectMediaSource,
+	downloadSourcePage,
 	failReasonForSource,
 	isInstagramMediaPageUrl,
-	isManifestFormatUrl
+	isManifestFormatUrl,
+	megaPlayOrigin
 } from '../src/lib/server/formatSources';
+
+it('keeps the Anikoto episode separate from the CDN and uses the embed origin for HLS', () => {
+	const episode = 'https://anikototv.bz/watch/example/ep-23';
+	const playlist = 'https://cdn.example.test/video.m3u8?signature=fixture';
+	const embed = 'https://megaplay.buzz/stream/s-2/123/sub?autostart=1';
+	expect(anikotoEpisodeUrl(episode + '#player')).toBe(episode);
+	expect(anikotoEpisodeUrl('https://anikototv.bz/home')).toBeUndefined();
+	expect(megaPlayOrigin(embed)).toBe('https://megaplay.buzz/');
+	expect(megaPlayOrigin('https://example.test/stream/s-2/123')).toBeUndefined();
+	expect(downloadSourcePage(playlist, embed, episode)).toBe(episode);
+	expect(downloadSourcePage(playlist, embed)).toBe('https://anikototv.bz/home');
+	expect(downloadSourcePage(playlist, 'https://example.test/watch')).toBe(playlist);
+});
 
 describe('detectMediaSource', () => {
 	it('detects known platforms', () => {
@@ -19,6 +35,11 @@ describe('detectMediaSource', () => {
 });
 
 describe('failReasonForSource', () => {
+	it('recognizes Anikoto by hostname and gives episode-specific guidance', () => {
+		expect(detectMediaSource('https://anikototv.bz/watch/example/ep-23')).toBe('anikoto');
+		expect(detectMediaSource('https://example.com/anikototv.bz/watch/example')).toBe('generic');
+		expect(failReasonForSource('anikoto')).toContain('select a server');
+	});
 	it('returns Instagram-specific guidance for Instagram URLs', () => {
 		const msg = failReasonForSource('instagram', 'Instagram sent an empty media response');
 		expect(msg.toLowerCase()).toContain('instagram');

@@ -1,5 +1,12 @@
 import { describe, it, expect, vi } from 'vitest';
-import { isDirectFileUrl, isExtractorDomain, normalizeFormatUrl, finalizeFormatsForPicker, isInstagramSilentDashUrl, listFormats, resolveMediafireDownload, type MediaFormat } from '../src/lib/server/extractor';
+import { isDirectFileUrl, isExtractorDomain, normalizeFormatUrl, finalizeFormatsForPicker, getRecentFormatError, isInstagramSilentDashUrl, listFormats, resolveMediafireDownload, type MediaFormat } from '../src/lib/server/extractor';
+
+it('keeps Anikoto watch and catalog pages out of the direct-file path', async () => {
+	for (const url of ['https://anikototv.bz/home', 'https://anikototv.bz/watch/example/ep-23']) {
+		expect(await listFormats(url, { force: true })).toEqual([]);
+		expect(getRecentFormatError(url)).toContain('Anikoto episode');
+	}
+});
 
 describe('MediaFire download resolution', () => {
 	it('distinguishes a blocked page from an expired CDN and rejects reuse after a CDN failure', async () => {

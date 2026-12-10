@@ -148,6 +148,11 @@ async fn list_formats_uncached(
     force: bool,
 ) -> Result<Vec<MediaFormat>, String> {
     let formats = match source {
+        formats::MediaSource::Anikoto => {
+            let reason = formats::fail_reason_for_source(source, None);
+            record_format_fail(normalized, &reason).await;
+            return Err(reason);
+        }
         formats::MediaSource::MediaFire => {
             let info = formats::resolve_mediafire(url).await?;
             let mut file_name = util::sanitize_filename(&info.file_name);

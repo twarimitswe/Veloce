@@ -442,7 +442,7 @@ async function listFormatsUncached(
 		return formats;
 	}
 
-	if (!isExtractorDomain(url)) {
+	if (source !== 'anikoto' && !isExtractorDomain(url)) {
 		if (isTrapDownloadUrl(url)) {
 			failCache.set(cacheKey, {
 				reason: 'Redirect/API link — use the Veloce intercept format picker on the page instead of this URL directly.',
@@ -499,6 +499,8 @@ async function listFormatsBySource(
 	opts?: { force?: boolean }
 ): Promise<FormatListResult> {
 	switch (source) {
+		case 'anikoto':
+			return { formats: [], lastErr: failReasonForSource(source) };
 		case 'instagram':
 			return raceInstagramFormats(url, opts?.force === true);
 		case 'youtube':
