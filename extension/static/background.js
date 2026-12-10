@@ -1433,7 +1433,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			if (msg.action === 'preview') {
 				action = anikotoBatch.preview(_sender.tab.id, page.href, msg.allSeasons === true, quality === 'best' ? 2160 : Number(quality) || 720);
 			} else if (msg.action === 'confirm') {
-				action = anikotoBatch.confirm(_sender.tab.id, page.href, msg.planId);
+				action = anikotoBatch.confirm(_sender.tab.id, page.href, msg.planId, msg.startHere === true);
 			} else if (msg.action === 'stop') {
 				action = anikotoBatch.stop();
 			} else {

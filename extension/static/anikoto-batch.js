@@ -322,17 +322,22 @@
 				const currentIndex = seasons.findIndex((season) => season.url === seed);
 				const title = seasons[currentIndex]?.title || seasons[0].title;
 				const series = safeFolder(seasonTitle(title) || title);
+				const currentEpisode = episodeNumber(watchUrl(tabUrl));
 				const plan = {
-					id: crypto.randomUUID(), page: watchUrl(tabUrl), base, series, quality, missingSeasons,
-					seasons: seasons.map(({ title: season, episodes }) => ({
+					id: crypto.randomUUID(), page: watchUrl(tabUrl), base, series, quality, currentEpisode, missingSeasons,
+					seasons: seasons.map(({ url, title: season, episodes }, index) => ({
 						title: season,
-						episodes: episodes.map((url) => ({ url, number: episodeNumber(url) }))
+						episodes: episodes.map((url) => ({
+							url, number: episodeNumber(url),
+							earlier: Boolean(currentEpisode && currentIndex >= 0 &&
+								(index < currentIndex || (index === currentIndex && Number(episodeNumber(url)) < Number(currentEpisode))))
+						}))
 					}))
 				};
 				await api.storage.session.set({ [reviewKey(tabId)]: plan });
 				return plan;
 			},
-			async confirm(tabId, tabUrl, planId) {
+			async confirm(tabId, tabUrl, planId, startHere) {
 				if (starting) return { error: 'An Anikoto batch is already being prepared.' };
 				starting = true;
 				try {
@@ -345,6 +350,7 @@
 						return { error: 'Open the batch review again to continue.' };
 					}
 					const episodes = plan.seasons.flatMap(({ title, episodes }) => episodes
+						.filter((entry) => !startHere || !entry.earlier)
 						.map(({ url }) => ({
 							url, title, quality: plan.quality, baseDirectory: plan.base,
 							seasonFolders: { series: plan.series, season: title }

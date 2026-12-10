@@ -37,12 +37,14 @@
 				submit.type = 'button';
 				submit.className = 'menu-item menu-item-recommended';
 				submit.textContent = 'Continue';
+				const earlierCount = plan.seasons.reduce((count, season) => count + season.episodes.filter((entry) => entry.earlier).length, 0);
+				let startHere = earlierCount > 0;
 				let submitting = false;
 				function renderList() {
 					list.replaceChildren();
 					let count = 0;
 					for (const season of plan.seasons) {
-						const episodes = season.episodes;
+						const episodes = season.episodes.filter((entry) => !startHere || !entry.earlier);
 						if (!episodes.length) continue;
 						count += episodes.length;
 						const title = document.createElement('h3');
@@ -59,16 +61,42 @@
 					const missing = plan.missingSeasons ? ` · ${plan.missingSeasons} season lists unavailable` : '';
 					status.textContent = `${count} ${count === 1 ? 'episode' : 'episodes'}${missing} · ${plan.base.replace(/[\\/]+$/, '')}/seasons/${plan.series}/`;
 				}
+				if (earlierCount) {
+					const range = document.createElement('fieldset');
+					range.className = 'batch-review-range';
+					const legend = document.createElement('legend');
+					legend.textContent = 'Which episodes?';
+					range.appendChild(legend);
+					for (const option of [
+						{ text: `Start at Episode ${plan.currentEpisode}`, value: true },
+						{ text: `Include ${earlierCount} earlier ${earlierCount === 1 ? 'episode' : 'episodes'}`, value: false }
+					]) {
+						const label = document.createElement('label');
+						const input = document.createElement('input');
+						input.type = 'radio';
+						input.name = 'veloce-batch-range';
+						input.checked = option.value === startHere;
+						input.addEventListener('change', () => {
+							startHere = option.value;
+							renderList();
+						});
+						label.append(input, ' ' + option.text);
+						range.appendChild(label);
+					}
+					menu.insertBefore(range, cancel);
+				}
 				submit.addEventListener('click', () => {
 					submitting = true;
 					submit.disabled = true;
-					sendMessage({ type: 'VELOCE_ANIKOTO_BATCH', action: 'confirm', planId: plan.id }, (result) => {
+					for (const input of menu.querySelectorAll('input')) input.disabled = true;
+					sendMessage({ type: 'VELOCE_ANIKOTO_BATCH', action: 'confirm', planId: plan.id, startHere }, (result) => {
 						if (!isOpen()) return;
 						if (result?.ok) {
 							close();
 							showVeloceToast(`Preparing ${result.count} ${result.count === 1 ? 'episode' : 'episodes'} for the Veloce queue…`);
 						} else {
 							submitting = false;
+							for (const input of menu.querySelectorAll('input')) input.disabled = false;
 							status.textContent = result?.error || 'Could not confirm the batch.';
 							submit.disabled = false;
 						}
