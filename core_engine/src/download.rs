@@ -141,7 +141,7 @@ pub async fn download_piece(
     if request_range {
         request = request.header(RANGE, &range_str);
     }
-    let res = request.send().await?;
+    let res = request.send().await.map_err(reqwest::Error::without_url)?;
     crate::discover::validate_download_response(url, &res)?;
 
     let status = res.status();
@@ -197,7 +197,7 @@ pub async fn download_piece(
             }
             Ok(None) => break,
             Ok(Some(Err(e))) => {
-                stream_error = Some(e.into());
+                stream_error = Some(e.without_url().into());
                 break;
             }
             Ok(Some(Ok(bytes))) => {

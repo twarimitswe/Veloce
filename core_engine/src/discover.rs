@@ -364,7 +364,8 @@ impl std::fmt::Display for DiscoveryBusy {
 impl std::error::Error for DiscoveryBusy {}
 
 async fn send_with_backoff(request: RequestBuilder) -> anyhow::Result<Response> {
-    let first = request.try_clone().context("could not prepare discovery request")?.send().await?;
+    let first = request.try_clone().context("could not prepare discovery request")?
+        .send().await.map_err(reqwest::Error::without_url)?;
     if !matches!(first.status().as_u16(), 429 | 503) {
         return Ok(first);
     }
@@ -376,7 +377,7 @@ async fn send_with_backoff(request: RequestBuilder) -> anyhow::Result<Response> 
     }
     eprintln!("   ⏸ HTTP {code} during discovery; waiting {:.1}s", delay.as_secs_f64());
     tokio::time::sleep(delay).await;
-    let retried = request.send().await?;
+    let retried = request.send().await.map_err(reqwest::Error::without_url)?;
     if matches!(retried.status().as_u16(), 429 | 503) {
         return Err(DiscoveryBusy(retried.status().as_u16(), retry_after(&retried).unwrap_or(delay)).into());
     }

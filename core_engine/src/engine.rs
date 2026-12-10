@@ -106,9 +106,9 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         args.origin.as_deref(),
     )?);
     crate::elog!(
-        "   🌐 HTTP client ready (pool: {}, referer: {})",
+        "   🌐 HTTP client ready (pool: {}, referer set: {})",
         thread_ceiling,
-        args.referer.as_deref().unwrap_or("none")
+        args.referer.is_some()
     );
     let t_init = start_time.elapsed();
 

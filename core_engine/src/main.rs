@@ -11,14 +11,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if !args.quiet {
         eprintln!("━━━ Veloce Engine ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━");
-        eprintln!(" 🔗 URL:       {}", args.url);
+        let url = url::Url::parse(&args.url).ok();
+        eprintln!(" 🔗 Host:      {}", url.as_ref().and_then(url::Url::host_str).unwrap_or("unknown"));
         eprintln!(" 💾 Save path: {}", args.save_path);
         eprintln!(" 🧵 Threads:   {} (ceiling, max 64)", args.threads);
         if args.max_rate > 0 {
             eprintln!(" 🔒 Rate cap:  {} B/s", args.max_rate);
-        }
-        if let Some(ref r) = args.referer {
-            eprintln!(" 🔗 Referer:   {}", r);
         }
         if let Some(ref o) = args.origin {
             eprintln!(" 🌐 Origin:    {}", o);
