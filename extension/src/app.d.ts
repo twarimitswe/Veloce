@@ -24,14 +24,17 @@ declare global {
 			};
 			sendMessage: (msg: object, cb?: (response: any) => void) => void;
 			connect: (info: { name: string }) => Port;
+			reload: () => void;
 		};
 		storage: {
 			session: {
 				get: (keys: string, cb: (r: Record<string, any>) => void) => void;
+				clear: () => Promise<void>;
 			};
 			local: {
 				get: (keys: string | string[] | object, cb: (r: Record<string, any>) => void) => void;
 				set: (obj: Record<string, any>, cb?: () => void) => void;
+				clear: () => Promise<void>;
 			};
 		};
 	};

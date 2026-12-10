@@ -22,6 +22,7 @@
 	let threadCount = $state(8);
 	let asPlaylist = $state(false);
 	let showSettings = $state(false);
+	let confirmBrowserReset = $state(false);
 
 	// Local editable copies of server settings (synced when the store updates).
 	let sMaxConcurrent = $state(10);
@@ -46,6 +47,16 @@
 			}
 		}
 	});
+
+	async function resetBrowserData() {
+		try {
+			await Promise.all([chrome.storage.local.clear(), chrome.storage.session.clear()]);
+			localStorage.removeItem('veloce_base_dir');
+			chrome.runtime.reload();
+		} catch {
+			downloadActionError.set('Could not clear Veloce browser data.');
+		}
+	}
 
 	function saveSettings() {
 		wsClient.updateSettings({
@@ -324,6 +335,17 @@
 				>
 					Save settings
 				</button>
+				{#if confirmBrowserReset}
+					<div class="flex flex-col gap-2 text-xs">
+						<p>Clear Veloce’s browser preferences and reload the extension?</p>
+						<div class="flex gap-2">
+							<button type="button" class="border border-white/25 px-2 py-1" onclick={() => confirmBrowserReset = false}>Cancel</button>
+							<button type="button" class="border border-white px-2 py-1" onclick={resetBrowserData}>Clear and reload</button>
+						</div>
+					</div>
+				{:else}
+					<button type="button" class="text-xs self-start hover:underline" onclick={() => confirmBrowserReset = true}>Reset browser data</button>
+				{/if}
 			</div>
 		{/if}
 	</div>
