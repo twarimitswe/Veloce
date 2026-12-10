@@ -12,6 +12,7 @@
 #   veloce status            Show status of both services
 #   veloce logs              Follow backend coordinator logs
 #   veloce logs desktop      Follow desktop app logs
+#   veloce reset             Clear local database and logs, then restart
 #   veloce kill              Kill everything immediately (no systemd)
 #
 # The script is installed by setup.sh as ~/.local/bin/veloce
@@ -236,6 +237,48 @@ cmd_logs() {
     fi
 }
 
+cmd_reset() {
+    have_systemd || die "systemd required for reset."
+    command -v sqlite3 >/dev/null || die "Install sqlite3 to verify the Veloce database before reset."
+    command -v fuser >/dev/null || die "Install psmisc to check for an open Veloce database."
+    command -v ss >/dev/null || die "Install iproute2 to check the coordinator port."
+    local database logs reply unit restart_unit=veloce service_open=false
+    local port="${VELOCE_PORT:-14921}"
+    [[ "$port" =~ ^[0-9]{1,5}$ ]] || die "VELOCE_PORT must be numeric."
+    database="$(realpath -m -- "${VELOCE_DB_PATH:-$HOME/.local/share/Veloce/veloce.db}")"
+    logs="$(log_directory)"
+
+    if [[ -e "$database" ]]; then
+        local tables
+        tables="$(sqlite3 -readonly -batch "$database" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('devices','downloads','playlist_jobs')")" ||
+            die "Could not read the database at $database."
+        [[ "$tables" == "3" ]] || die "The selected file is not a Veloce database."
+        if fuser -s -- "$database"; then service_open=true; fi
+    fi
+    if svc_active veloce-desktop; then restart_unit=veloce-desktop; fi
+    if svc_active "$restart_unit" && [[ "$service_open" == false ]]; then
+        die "The running coordinator does not have $database open. Set VELOCE_DB_PATH to its database and try again."
+    fi
+    info "Delete Veloce's download history, settings, and log files, then restart $restart_unit."
+    printf '  Database: %s\n  Logs: %s\n' "$database" "$logs"
+    info "Downloaded files and partial files stay on disk. Reset removes their history entries."
+    printf 'Type RESET to continue: '
+    read -r reply || exit 1
+    [[ "$reply" == RESET ]] || { info "Reset cancelled."; return; }
+
+    for unit in veloce veloce-desktop; do
+        if svc_active "$unit"; then svc_action stop "$unit" || die "Could not stop $unit."; fi
+    done
+    if { [[ -e "$database" ]] && fuser -s -- "$database"; } ||
+        [[ -n "$(ss -Hltn "sport = :$port")" ]]; then
+        die "A process still has the database or coordinator port open. Close it and retry."
+    fi
+    rm -f -- "$database" "$database-wal" "$database-shm" "$database-journal" \
+        "$logs/coordinator.log" "$logs/desktop.log"
+    svc_action start "$restart_unit" || die "Local data cleared. Could not restart $restart_unit."
+    ok "Veloce restarted with a fresh database and logs."
+}
+
 cmd_kill_all() {
     # Hard kill without systemd — useful if services are stuck
     info "Killing all Veloce processes..."
@@ -262,6 +305,7 @@ usage() {
     printf "  ${CYAN}veloce status${RESET}            Show status of all services\n"
     printf "  ${CYAN}veloce logs${RESET}              Follow backend coordinator logs\n"
     printf "  ${CYAN}veloce logs --desktop${RESET}    Follow desktop app logs\n"
+    printf "  ${CYAN}veloce reset${RESET}             Clear local database and logs, then restart\n"
     printf "  ${CYAN}veloce kill${RESET}              Hard-kill all Veloce processes\n\n"
     printf "Services survive terminal close — managed by systemd user session.\n\n"
 }
@@ -306,6 +350,9 @@ case "$CMD" in
             printf "\n  (Run '${BOLD}veloce --help${RESET}' to see all commands)\n\n"
         fi
         ;;
+    reset)
+        [[ -z "$TARGET" ]] || die "Usage: veloce reset"
+        cmd_reset ;;
     kill)   cmd_kill_all ;;
     help|--help|-h) usage ;;
     *) err "Unknown command '$CMD'."; usage; exit 1 ;;
