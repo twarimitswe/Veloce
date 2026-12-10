@@ -30,6 +30,7 @@ export interface DownloadItem {
 	id: string;
 	fileName: string;
 	sourceUrl?: string;
+	browserManaged?: boolean;
 	status: DownloadStatus;
 	activity?: 'resuming' | 'retrying' | 'refreshingLink';
 	failureTitle?: string;

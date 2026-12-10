@@ -394,7 +394,9 @@
 
 					{#if d.status === 'error'}
 						<p class="text-[11px] opacity-80">{d.error || 'The download stopped before it finished.'}</p>
-						{#if !d.isPlaylist && d.sourceUrl && /^https?:\/\//i.test(d.sourceUrl)}
+						{#if d.browserManaged}
+							<p class="text-[11px] opacity-70">Open Source page and use Drive’s Download button. Choose Veloce or the browser in the review.</p>
+						{:else if !d.isPlaylist && d.sourceUrl && /^https?:\/\//i.test(d.sourceUrl)}
 							<p class="text-[11px] opacity-70">Open Source page and select the same download again to retry.</p>
 						{/if}
 					{:else}
@@ -450,8 +452,10 @@
 								<button type="button" onclick={() => wsClient.removeDownload(d.id)}
 									class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Remove</button>
 							{:else}
-								<button type="button" onclick={() => wsClient.resumeDownload(d.id)}
-									class="text-[10px] px-2 py-0.5 border border-white hover:bg-[#002a55] cursor-pointer">Retry</button>
+								{#if !d.browserManaged}
+									<button type="button" onclick={() => wsClient.resumeDownload(d.id)}
+										class="text-[10px] px-2 py-0.5 border border-white hover:bg-[#002a55] cursor-pointer">Retry</button>
+								{/if}
 								<button type="button" onclick={() => wsClient.removeDownload(d.id)}
 									class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Remove</button>
 							{/if}

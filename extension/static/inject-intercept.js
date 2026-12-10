@@ -111,18 +111,6 @@
 		return /subject\/download|video-download|wefeed-h5api|wefeed-seo-bff|h5-api\.aoneroom/i.test(String(url || ''));
 	}
 
-	function notifyIntercept(href, download) {
-		logImportant('download anchor click', { href, download });
-		try {
-			window.postMessage({
-				source: 'veloce-page-hook',
-				type: 'VELOCE_INTERCEPT',
-				href,
-				download,
-				source: 'anchor.click'
-			}, '*');
-		} catch { /* ignore */ }
-	}
 
 	window.addEventListener('message', (e) => {
 		if (e.source !== window || !e.data || e.data.source !== 'veloce-extension') return;
@@ -195,7 +183,11 @@
 				const download = this.getAttribute('download') || '';
 				if (href && /^https?:/i.test(href)) {
 					if (readCoordinatorOnline()) {
-						notifyIntercept(href, download);
+						const request = new CustomEvent('veloce-download-request', {
+							cancelable: true,
+							detail: { href, download, target: this.target, rel: this.rel, referrerPolicy: this.referrerPolicy }
+						});
+						if (!document.dispatchEvent(request)) return;
 					} else {
 						logImportant('SKIP anchor.click — coordinator offline', { href, download });
 					}

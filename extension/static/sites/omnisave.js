@@ -361,7 +361,7 @@
 			pendingQualityLabel = '';
 			interceptLog('step 5: opening Veloce format menu', formats[0]);
 			closeMenu();
-			openFormatMenu(location.href.split('#')[0], document.body, document.body, formats);
+			openFormatMenu(location.href.split('#')[0], document.body, document.body, formats, detail);
 			return true;
 		}
 

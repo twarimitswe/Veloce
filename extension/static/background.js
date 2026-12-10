@@ -1,4 +1,7 @@
 // Route popup and tab events through the coordinator WebSocket held offscreen.
+if (typeof importScripts === 'function') importScripts('browser-downloads.js');
+const chrome = globalThis.browser ?? globalThis.chrome;
+const { driveDownloadSource, driveFileId, browserOwnsDownload } = globalThis.__veloceBrowserDownloads;
 
 const WS_URL = 'ws://127.0.0.1:14921/ws';
 const RECONNECT_BASE_MS = 2000;
@@ -18,11 +21,14 @@ const savedForegroundTab = chrome.storage.session.get('veloce_foreground_tab')
 	.then((state) => state.veloce_foreground_tab ?? null, () => null);
 
 const CONTENT_SCRIPT_FILES = [
+	'browser-downloads.js',
 	'sites/registry.js',
 	'sites/youtube.js',
 	'sites/instagram.js',
 	'sites/omnisave.js',
 	'sites/mediafire.js',
+	'sites/opendrive.js',
+	'sites/googledrive.js',
 	'content.js'
 ];
 const downloads = {};
@@ -310,6 +316,9 @@ function broadcastToExtension(msg) {
 const COMPLETION_NOTIFICATION_PREFIX = 'veloce-done-';
 const REPEAT_NOTIFICATION_PREFIX = 'veloce-repeat-';
 const downloadRequests = new BoundedMap(40);
+const driveRequestUrls = new BoundedMap(200);
+const driveReviewJobs = new BoundedMap(40);
+const snapshotWaiters = new Set();
 
 function reportDownloadRequest(requestId, message, isError = false) {
 	const request = downloadRequests.get(requestId);
@@ -322,6 +331,14 @@ function reportDownloadRequest(requestId, message, isError = false) {
 
 function hasDownloadSource(download) {
 	return /^https?:\/\//i.test(download?.sourceUrl ?? '');
+}
+
+function finishDriveReview(downloadId, request, error) {
+	const review = driveReviewJobs.get(downloadId) || request;
+	driveReviewJobs.delete(downloadId);
+	if (review?.tabId == null || !review.reviewId) return;
+	void chrome.tabs.sendMessage(review.tabId, { type: 'VELOCE_DRIVE_REVIEW', reviewId: review.reviewId, error })
+		.catch(() => {});
 }
 
 async function askToRepeatDownload(data) {
@@ -337,11 +354,13 @@ async function askToRepeatDownload(data) {
 	const notificationId = REPEAT_NOTIFICATION_PREFIX + data.requestId;
 	await chrome.storage.session.set({ veloce_repeat_download: { notificationId, fileName: data.fileName, ...request } });
 	broadcastToExtension({ type: 'VELOCE_REPEAT_DOWNLOAD', notificationId, fileName: data.fileName });
-	await chrome.notifications.create(notificationId, {
-		type: 'basic', iconUrl: NOTIF_ICON, title: 'Download another copy?',
-		message: String(data.fileName ?? 'This file').slice(0, 250),
-		buttons: [{ title: 'Download another copy' }, { title: 'Keep original' }]
-	});
+	if (chrome.notifications?.onButtonClicked) {
+		await chrome.notifications.create(notificationId, {
+			type: 'basic', iconUrl: NOTIF_ICON, title: 'Download another copy?',
+			message: String(data.fileName ?? 'This file').slice(0, 250),
+			buttons: [{ title: 'Download another copy' }, { title: 'Keep original' }]
+		});
+	}
 }
 
 async function answerRepeatDownload(notificationId, confirm) {
@@ -356,7 +375,7 @@ async function answerRepeatDownload(notificationId, confirm) {
 	}
 }
 
-chrome.notifications?.onButtonClicked.addListener((id, button) => {
+chrome.notifications?.onButtonClicked?.addListener((id, button) => {
 	void answerRepeatDownload(id, button === 0).catch(console.error);
 });
 
@@ -423,6 +442,7 @@ function forgetDownload(id) {
 function handleWsMessage(data) {
 	switch (data.type) {
 		case 'DOWNLOAD_CONFIRM_REQUIRED':
+			finishDriveReview(null, downloadRequests.get(data.requestId));
 			void askToRepeatDownload(data).catch(console.error);
 			break;
 		case 'DOWNLOAD_SNAPSHOT':
@@ -435,10 +455,13 @@ function handleWsMessage(data) {
 					const prev = downloads[d.downloadId];
 					const downloaded = d.downloaded ?? prev?.downloaded ?? 0;
 					const total = d.total ?? prev?.total ?? 0;
+					const driveSource = driveDownloadSource(d.sourceUrl);
+					if (driveSource) driveRequestUrls.set(d.downloadId, d.sourceUrl);
 					snapshot[d.downloadId] = {
 						id: d.downloadId,
 						fileName: d.fileName ?? prev?.fileName ?? 'Unknown file',
-						sourceUrl: d.sourceUrl ?? prev?.sourceUrl,
+						sourceUrl: driveSource ?? d.sourceUrl ?? prev?.sourceUrl,
+						browserManaged: Boolean(driveSource) || prev?.browserManaged === true,
 						status,
 						activity: status === 'queued' || status === 'downloading' ? prev?.activity : undefined,
 						downloaded,
@@ -458,11 +481,19 @@ function handleWsMessage(data) {
 				}
 				for (const id of Object.keys(downloads)) delete downloads[id];
 				Object.assign(downloads, snapshot);
+				for (const ready of snapshotWaiters) ready();
 				broadcastToExtension({ type: 'VELOCE_STATE', connected, downloads, selectedDirectory });
 			}
 			break;
 		case 'DOWNLOAD_ACK': {
 			const prev = downloads[data.downloadId];
+			const review = downloadRequests.get(data.requestId);
+			if (review?.reviewId && data.downloadId) {
+				if (data.alreadyActive || data.status === 'completed') finishDriveReview(data.downloadId, review);
+				else driveReviewJobs.set(data.downloadId, { tabId: review.tabId, reviewId: review.reviewId });
+			}
+			const driveSource = driveDownloadSource(data.sourceUrl);
+			if (driveSource) driveRequestUrls.set(data.downloadId, data.sourceUrl);
 			const status = data.status ?? 'queued';
 			const activity = data.activity ?? (status === 'queued' ? (
 				prev?.status === 'paused' ? 'resuming' : prev?.status === 'error' ? 'retrying' : prev?.activity
@@ -470,7 +501,8 @@ function handleWsMessage(data) {
 			if (!data.alreadyActive || !prev) {
 				upsertDownload(data.downloadId, {
 					fileName: data.fileName,
-					...(data.sourceUrl ? { sourceUrl: data.sourceUrl } : {}),
+					...(data.sourceUrl ? { sourceUrl: driveSource ?? data.sourceUrl } : {}),
+					browserManaged: Boolean(driveSource) || prev?.browserManaged === true,
 					status,
 					activity,
 					queuedAt: data.queuedAt ?? prev?.queuedAt ?? Date.now(),
@@ -495,6 +527,7 @@ function handleWsMessage(data) {
 			});
 			break;
 		case 'PROGRESS':
+			if (data.speedBps > 0) finishDriveReview(data.downloadId);
 			upsertDownload(data.downloadId, {
 				status: 'downloading',
 				activity: data.speedBps > 0 ? undefined : downloads[data.downloadId]?.activity,
@@ -506,6 +539,7 @@ function handleWsMessage(data) {
 			});
 			break;
 		case 'DOWNLOAD_COMPLETED': {
+			finishDriveReview(data.downloadId);
 			const prev = downloads[data.downloadId];
 			const tot = Math.max(
 				data.total ?? 0,
@@ -546,9 +580,17 @@ function handleWsMessage(data) {
 				: prev?.activity === 'resuming' ? 'Could not resume'
 				: prev?.activity === 'retrying' || prev?.activity === 'refreshingLink' ? 'Retry failed'
 				: 'Download failed';
-			const error = data.error || 'The download stopped before it finished.';
+			const engineError = data.error || 'The download stopped before it finished.';
+			const driveNeedsBrowser = engineError.startsWith('Google Drive did not return the file.');
+			const error = driveNeedsBrowser
+				? 'Drive returned a confirmation page instead of the video. Choose Continue in browser to use your signed-in session.'
+				: engineError;
+			finishDriveReview(data.downloadId, request, error);
 			const sourceHint = hasDownloadSource(prev) && !prev.isPlaylist
-				? ' Open Source page in Veloce and select the same download again.' : '';
+				? prev.browserManaged
+					? ' Open Source page and choose the browser if Drive requires your signed-in session.'
+					: ' Open Source page in Veloce and select the same download again.'
+				: '';
 			upsertDownload(data.downloadId, {
 				status: 'error',
 				activity: undefined,
@@ -558,7 +600,7 @@ function handleWsMessage(data) {
 				etaSecs: 0
 			});
 			if (data.requestId) reportDownloadRequest(data.requestId, error, true);
-			notify(`veloce-err-${data.downloadId ?? Date.now()}`, `${title}: ${name}`, error + sourceHint);
+			if (!driveNeedsBrowser) notify(`veloce-err-${data.downloadId ?? Date.now()}`, `${title}: ${name}`, error + sourceHint);
 			break;
 		}
 		case 'FILE_ACTION_ERROR': {
@@ -900,6 +942,21 @@ async function enrichDownloadPayload(payload, tabId) {
 	return out;
 }
 
+function refreshDownloadHistory() {
+	return new Promise((resolve) => {
+		const finish = () => {
+			clearTimeout(deadline);
+			snapshotWaiters.delete(finish);
+			resolve();
+		};
+		const deadline = setTimeout(finish, 1200);
+		snapshotWaiters.add(finish);
+		void wsSendAsync({ type: 'GET_DOWNLOAD_SNAPSHOT' }).then((sent) => {
+			if (!sent) finish();
+		}, finish);
+	});
+}
+
 async function startDownload(payload, tabId) {
 	payload = { ...payload, queuedAt: payload?.queuedAt ?? Date.now() };
 	interceptLog('step 6: queue download requested', {
@@ -907,7 +964,11 @@ async function startDownload(payload, tabId) {
 		url: payload?.url,
 		directUrl: payload?.directUrl
 	});
-	const enriched = await enrichDownloadPayload(payload, tabId);
+	const { reviewId, ...request } = payload;
+	const enriched = await enrichDownloadPayload(request, tabId);
+	const browserUrl = enriched.directUrl || enriched.url;
+	const driveId = driveDownloadSource(browserUrl) && driveFileId(browserUrl);
+
 	let linked = await ensureConnected(6000);
 	if (!linked) {
 		interceptLog('step 6b: FAILED — coordinator offline (run: veloce start)');
@@ -915,8 +976,20 @@ async function startDownload(payload, tabId) {
 		notify('veloce-offline', 'Veloce offline', 'Start the backend: veloce start');
 		return false;
 	}
+	if (driveId) {
+		await refreshDownloadHistory();
+		const sameFile = Object.values(downloads).filter((item) =>
+			driveFileId(item.sourceUrl) === driveId &&
+			/^(?:queued|downloading|paused|error)$/.test(item.status) && driveRequestUrls.has(item.id)
+		);
+		const existing = sameFile.find((item) => item.status === 'downloading' || item.status === 'queued') ??
+			sameFile.reduce((best, item) => !best || item.downloaded > best.downloaded ? item : best, null);
+		enriched.url = existing ? driveRequestUrls.get(existing.id) : payload.url;
+		if (existing) enriched.fileName = existing.fileName;
+	}
+
 	const requestId = crypto.randomUUID();
-	if (!enriched.playlist) downloadRequests.set(requestId, { payload: enriched, tabId });
+	if (!enriched.playlist) downloadRequests.set(requestId, { payload: enriched, tabId, reviewId: driveId ? reviewId : undefined });
 	const message = { type: 'NEW_DOWNLOAD', requestId, payload: enriched };
 	let sent = await wsSendAsync(message);
 	if (!sent) {
@@ -1078,14 +1151,15 @@ async function resolveInterceptTabId(tabId) {
 
 function formatsFromInterceptUrl(url, fileName) {
 	if (!url || !/^https?:/i.test(url)) return null;
-	let name = fileName || 'download';
+	const name = String(fileName || 'download').split(/[\\/]/).at(-1);
 	const dot = name.lastIndexOf('.');
-	const ext = dot > 0 ? name.slice(dot) : '.mp4';
+	const ext = dot > 0 ? name.slice(dot) : '';
 	const label = dot > 0 ? name.slice(0, dot).replace(/_/g, ' ') : name;
-	return [{ id: 'intercept', label, url, ext }];
+	return [{ id: 'intercept', label, url, ext, fileName: name, kind: 'direct' }];
 }
 
 async function openInterceptFormatMenu(tabId, payload) {
+	if (browserOwnsDownload(payload.interceptUrl || payload.url)) return false;
 	const resolvedTabId = await resolveInterceptTabId(tabId);
 	if (resolvedTabId == null || resolvedTabId < 0) {
 		interceptLog('step C2: FAILED — no tab id for format menu', payload);
@@ -1179,12 +1253,9 @@ async function materializeBlobUrl(tabId, blobUrl) {
 		console.warn('[Veloce] MAIN-world blob fetch failed, trying content script', e);
 	}
 
-	return new Promise((resolve) => {
-		chrome.tabs.sendMessage(resolvedTabId, { type: 'VELOCE_FETCH_BLOB', url: blobUrl }, (resp) => {
-			if (chrome.runtime.lastError || !resp?.ok) resolve(null);
-			else resolve(resp);
-		});
-	});
+	const response = await chrome.tabs.sendMessage(resolvedTabId, { type: 'VELOCE_FETCH_BLOB', url: blobUrl })
+		.catch(() => null);
+	return response?.ok ? response : null;
 }
 
 async function startBlobDownload({ base64, mime, fileName, baseDirectory, sourceUrl, pageUrl }) {
@@ -1212,96 +1283,6 @@ async function startBlobDownload({ base64, mime, fileName, baseDirectory, source
 	});
 }
 
-// ── Intercept native browser downloads when coordinator is online ─────────────
-chrome.downloads.onCreated.addListener(async (item) => {
-	const url = item.url || item.finalUrl;
-	// Inline exports stay with Chrome unless the user explicitly sends them to Veloce.
-	if (!url || BROWSER_ONLY_URL.test(url) || BROWSER_ONLY_URL.test(item.finalUrl || '')) return;
-	interceptLog('step A: chrome.downloads.onCreated', {
-		url,
-		id: item.id,
-		tabId: item.tabId,
-		fileName: item.filename,
-		referrer: item.referrer
-	});
-
-	if (!connected) {
-		interceptLog('step A1: waiting for coordinator connection…');
-		await ensureConnected(2000);
-	}
-	if (!connected) {
-		interceptLog('step A2: SKIP — coordinator offline (veloce start)');
-		return;
-	}
-
-	const { veloce_intercept } = await chrome.storage.local.get('veloce_intercept');
-	if (veloce_intercept === false) {
-		interceptLog('step A2: SKIP — intercept disabled in popup');
-		return;
-	}
-
-	let pageUrl = item.referrer || undefined;
-	if (!pageUrl && item.tabId >= 0) {
-		try {
-			const tab = await chrome.tabs.get(item.tabId);
-			if (tab?.url && /^https?:/i.test(tab.url)) {
-				pageUrl = tab.url.split('#')[0];
-			}
-		} catch { /* ignore */ }
-	}
-	if (!pageUrl) {
-		try {
-			const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
-			if (tab?.url && /^https?:/i.test(tab.url)) {
-				pageUrl = tab.url.split('#')[0];
-			}
-		} catch { /* ignore */ }
-	}
-
-	let fileName = item.filename || '';
-	if (!fileName) {
-		try {
-			const parts = new URL(url).pathname.split('/').filter(Boolean);
-			fileName = parts.pop() || 'download';
-		} catch {
-			fileName = 'download';
-		}
-	}
-
-	const listUrl = resolveInterceptListUrl(pageUrl, url);
-	interceptLog('step C: routing to format menu in tab', {
-		listUrl,
-		interceptUrl: url,
-		pageUrl,
-		fileName,
-		tabId: item.tabId,
-		directFile: isInterceptableMediaUrl(url),
-		trapUrl: isInterceptTrapUrl(url)
-	});
-
-	// Open the Veloce menu FIRST. Only cancel the native download once we know the
-	// menu is up — otherwise a tab with no content script (just opened, or orphaned
-	// by an extension reload) loses the download entirely with nothing to replace it.
-	const opened = await openInterceptFormatMenu(item.tabId, {
-		pageUrl: pageUrl || url,
-		interceptUrl: url,
-		listUrl,
-		fileName
-	});
-	if (!opened) {
-		interceptLog('step D: FAILED to open format menu — leaving native download running', { tabId: item.tabId });
-		return;
-	}
-
-	try {
-		await chrome.downloads.cancel(item.id);
-		interceptLog('step B: cancelled native browser download (menu is up)', { id: item.id });
-	} catch (e) {
-		interceptLog('step B: cancel failed', e?.message);
-	}
-	interceptLog('step D: format menu message sent', { tabId: item.tabId });
-});
-
 // Relay from the persistent offscreen WebSocket holder.
 chrome.runtime.onMessage.addListener((msg, sender) => {
 	if (!msg?.type?.startsWith('VELOCE_WS_')) return;
@@ -1327,6 +1308,40 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 				sendResponse({ connected, downloads, selectedDirectory, settings });
 			})();
 			return true;
+
+		case 'VELOCE_GOOGLE_DRIVE_FILE_SIZE': {
+			const fileId = driveFileId(_sender.url);
+			if (!fileId) return false;
+			(async () => {
+				let size;
+				if (_sender.tab?.id != null && Number.isInteger(_sender.frameId)) {
+					try {
+						const [result] = await chrome.scripting.executeScript({
+							target: { tabId: _sender.tab.id, frameIds: [_sender.frameId] },
+							world: 'MAIN',
+							args: [fileId],
+							func: (expectedId) => {
+								if (location.hostname !== 'drive.google.com' || !location.pathname.split('/').includes(expectedId)) return null;
+								const file = window.viewerData?.itemJson;
+								if (!Array.isArray(file) || !file[11]?.startsWith?.('video/')) return null;
+								const bytes = Number(file[25]?.[2]);
+								return Number.isSafeInteger(bytes) && bytes > 0 ? bytes : null;
+							}
+						});
+						size = result?.result;
+					} catch { /* Fall back to the coordinator's known length. */ }
+				}
+				const row = size ? null : Object.values(downloads).find((item) =>
+					Number.isSafeInteger(item.total) && item.total > 0 && driveFileId(item.sourceUrl) === fileId
+				);
+				sendResponse({ bytes: size || row?.total || null });
+			})();
+			return true;
+		}
+
+		case 'VELOCE_SAVE_DIRECTORY':
+			sendResponse({ path: selectedDirectory || settings?.baseDirectory || null });
+			return false;
 
 		case 'VELOCE_GET_STATE':
 			(async () => {
@@ -1454,24 +1469,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	}
 });
 
-function setupContextMenus() {
+async function setupContextMenus() {
 	if (!chrome.contextMenus) return;
-	chrome.contextMenus.removeAll(() => {
-		chrome.contextMenus.create({
-			id: 'veloce-download-link',
-			title: 'Download link with Veloce',
-			contexts: ['link']
-		});
-		chrome.contextMenus.create({
-			id: 'veloce-download-media',
-			title: 'Download media with Veloce',
-			contexts: ['image', 'video', 'audio']
-		});
-		chrome.contextMenus.create({
-			id: 'veloce-download-page-links',
-			title: 'Download all media links on page',
-			contexts: ['page']
-		});
+	await chrome.contextMenus.removeAll();
+	chrome.contextMenus.create({
+		id: 'veloce-download-link',
+		title: 'Download link with Veloce',
+		contexts: ['link']
+	});
+	chrome.contextMenus.create({
+		id: 'veloce-download-media',
+		title: 'Download media with Veloce',
+		contexts: ['image', 'video', 'audio']
+	});
+	chrome.contextMenus.create({
+		id: 'veloce-download-page-links',
+		title: 'Download all media links on page',
+		contexts: ['page']
 	});
 }
 
@@ -1699,7 +1713,7 @@ if (chrome.contextMenus) {
 chrome.runtime.onInstalled.addListener((details) => {
 	chrome.storage.local.set({ veloce_intercept: true });
 	void chrome.alarms.clear('veloce-keepalive');
-	setupContextMenus();
+	void setupContextMenus().catch((error) => console.warn('[Veloce] Could not set up context menus', error));
 	void connectCoordinator();
 	if (details.reason === 'update' || details.reason === 'install') {
 		void reinjectContentOnActiveTab();
