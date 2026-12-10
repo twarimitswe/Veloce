@@ -12,6 +12,7 @@ node_modules/
 .wrangler/
 .svelte-kit/
 build/
+/extension/build-firefox/
 dist/
 
 # Tauri-generated capability/ACL schemas (regenerated every build)

@@ -44,3 +44,18 @@ for (const file of files) {
         extractInlineScripts(path.join(buildDir, file));
     }
 }
+
+const firefoxDir = './build-firefox';
+fs.rmSync(firefoxDir, { recursive: true, force: true });
+fs.cpSync(buildDir, firefoxDir, { recursive: true });
+const firefoxManifestPath = path.join(firefoxDir, 'manifest.json');
+const firefoxManifest = JSON.parse(fs.readFileSync(firefoxManifestPath, 'utf8'));
+firefoxManifest.background = { scripts: ['browser-downloads.js', 'background.js'] };
+firefoxManifest.permissions = firefoxManifest.permissions.filter((permission) => permission !== 'offscreen');
+firefoxManifest.content_security_policy = {
+    extension_pages: "script-src 'self'; object-src 'self'; connect-src 'self' ws://127.0.0.1:14921;"
+};
+firefoxManifest.browser_specific_settings = {
+    gecko: { id: 'veloce@twarimitswe.github.io', strict_min_version: '128.0' }
+};
+fs.writeFileSync(firefoxManifestPath, JSON.stringify(firefoxManifest, null, 2) + '\n');
