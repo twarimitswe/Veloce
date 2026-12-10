@@ -10,24 +10,84 @@
 
 	window.__veloceRegisterSite?.('anikoto', (ctx) => {
 		const { captureActive, clipRectToViewport, visiblePlayerRect, placeBadge, removeBadge,
-			shouldAttemptBadge, openFormatMenu, showVeloceToast, sendMessage } = ctx;
+			shouldAttemptBadge, openFormatMenu, openBatchDialog, showVeloceToast, sendMessage } = ctx;
 		const isHost = () => /^(?:www\.)?anikototv\.bz$/i.test(location.hostname);
 		let playerBadge;
 		let lastFrame;
 		let playerRequest;
 
-		function batchActions() {
-			const send = (allSeasons, stop = false) => sendMessage({
-				type: 'VELOCE_ANIKOTO_BATCH', allSeasons, stop
-			}, (response) => {
-				showVeloceToast(response?.error || (response?.ok
-					? (stop ? 'Stopped preparing more episodes.' : 'Preparing episodes for the Veloce queue…')
-					: 'Reconnect Veloce and try again.'), Boolean(response?.error || !response?.ok));
+		function reviewBatch(allSeasons) {
+			const { menu, cancel, isOpen, close } = openBatchDialog(allSeasons ? 'Review all seasons' : 'Review all episodes');
+			const status = document.createElement('div');
+			status.className = 'menu-status';
+			status.setAttribute('role', 'status');
+			status.textContent = 'Loading the episode list…';
+			menu.insertBefore(status, cancel);
+			sendMessage({ type: 'VELOCE_ANIKOTO_BATCH', action: 'preview', allSeasons }, (plan) => {
+				if (!isOpen()) return;
+				if (!plan?.id) {
+					status.textContent = plan?.error || 'Could not load the episode list.';
+					return;
+				}
+				const list = document.createElement('div');
+				list.className = 'batch-review-list';
+				list.tabIndex = 0;
+				list.setAttribute('aria-label', 'Episodes to download');
+				const submit = document.createElement('button');
+				submit.type = 'button';
+				submit.className = 'menu-item menu-item-recommended';
+				submit.textContent = 'Continue';
+				let submitting = false;
+				function renderList() {
+					list.replaceChildren();
+					let count = 0;
+					for (const season of plan.seasons) {
+						const episodes = season.episodes;
+						if (!episodes.length) continue;
+						count += episodes.length;
+						const title = document.createElement('h3');
+						title.textContent = `${season.title} (${episodes.length})`;
+						const entries = document.createElement('ul');
+						for (const { number } of episodes) {
+							const item = document.createElement('li');
+							item.textContent = `Episode ${number}`;
+							entries.appendChild(item);
+						}
+						list.append(title, entries);
+					}
+					submit.disabled = submitting || count === 0;
+					const missing = plan.missingSeasons ? ` · ${plan.missingSeasons} season lists unavailable` : '';
+					status.textContent = `${count} ${count === 1 ? 'episode' : 'episodes'}${missing} · ${plan.base.replace(/[\\/]+$/, '')}/seasons/${plan.series}/`;
+				}
+				submit.addEventListener('click', () => {
+					submitting = true;
+					submit.disabled = true;
+					sendMessage({ type: 'VELOCE_ANIKOTO_BATCH', action: 'confirm', planId: plan.id }, (result) => {
+						if (!isOpen()) return;
+						if (result?.ok) {
+							close();
+							showVeloceToast(`Preparing ${result.count} ${result.count === 1 ? 'episode' : 'episodes'} for the Veloce queue…`);
+						} else {
+							submitting = false;
+							status.textContent = result?.error || 'Could not confirm the batch.';
+							submit.disabled = false;
+						}
+					});
+				});
+				menu.insertBefore(list, cancel);
+				menu.insertBefore(submit, cancel);
+				renderList();
 			});
+		}
+
+		function batchActions() {
 			return [
-				{ label: 'Download all episodes', action: () => send(false) },
-				{ label: 'Download linked seasons', action: () => send(true) },
-				{ label: 'Stop preparing episodes', action: () => send(false, true) }
+				{ label: 'Download all episodes', action: () => reviewBatch(false) },
+				{ label: 'Download all seasons', action: () => reviewBatch(true) },
+				{ label: 'Stop preparing episodes', action: () =>
+					sendMessage({ type: 'VELOCE_ANIKOTO_BATCH', action: 'stop' }, (response) => {
+						showVeloceToast(response?.ok ? 'Stopped preparing more episodes.' : 'Could not stop the batch.', !response?.ok);
+					}) }
 			];
 		}
 

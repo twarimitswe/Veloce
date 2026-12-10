@@ -444,6 +444,10 @@ function forgetDownload(id) {
 function handleWsMessage(data) {
 	const batchResult = batchRequests.get(data.requestId);
 	if (batchResult) {
+		if (data.type === 'ANIKOTO_FOLDERS_READY') {
+			batchResult({ error: data.error });
+			return;
+		}
 		if (data.type === 'DOWNLOAD_ACK') batchResult(data.alreadyActive ? 'existing' : 'queued');
 		if (data.type === 'DOWNLOAD_ERROR') batchResult('unavailable');
 		if (data.type === 'DOWNLOAD_CONFIRM_REQUIRED') {
@@ -1397,7 +1401,12 @@ const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 	getBaseDirectory: () => selectedDirectory || settings?.baseDirectory,
 	readPlayer: readAnikotoPlayerSources,
 	notify,
-	queueEpisode: (payload) => new Promise((resolve) => {
+	prepareFolders: (payload) => sendAnikotoBatchRequest('PREPARE_ANIKOTO_FOLDERS', payload),
+	queueEpisode: (payload) => sendAnikotoBatchRequest('NEW_DOWNLOAD', payload)
+});
+
+function sendAnikotoBatchRequest(type, payload) {
+	return new Promise((resolve) => {
 		const requestId = crypto.randomUUID();
 		const finish = (result) => {
 			batchRequests.delete(requestId);
@@ -1406,23 +1415,30 @@ const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 		};
 		const timeout = setTimeout(() => finish('offline'), 8000);
 		batchRequests.set(requestId, finish);
-		void wsSendAsync({ type: 'NEW_DOWNLOAD', requestId, payload }).then((sent) => {
+		void wsSendAsync({ type, requestId, payload }).then((sent) => {
 			if (!sent) finish('offline');
 		}, () => finish('offline'));
-	})
-});
+	});
+}
 
 // ── Messages from popup & content scripts ─────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	switch (msg.type) {
 		case 'VELOCE_ANIKOTO_BATCH': {
-			if (_sender.frameId !== 0) return false;
+			if (_sender.frameId !== 0 || _sender.tab?.id == null) return false;
 			const page = URL.parse(_sender.url || '');
 			if (!page || !/^(?:www\.)?anikototv\.bz$/.test(page.hostname) || !page.pathname.startsWith('/watch/')) return false;
 			const quality = settings?.playlistFormats?.videoQuality;
-			const action = msg.stop
-				? anikotoBatch.stop()
-				: anikotoBatch.start(page.href, msg.allSeasons === true, quality === 'best' ? 2160 : Number(quality) || 720);
+			let action;
+			if (msg.action === 'preview') {
+				action = anikotoBatch.preview(_sender.tab.id, page.href, msg.allSeasons === true, quality === 'best' ? 2160 : Number(quality) || 720);
+			} else if (msg.action === 'confirm') {
+				action = anikotoBatch.confirm(_sender.tab.id, page.href, msg.planId);
+			} else if (msg.action === 'stop') {
+				action = anikotoBatch.stop();
+			} else {
+				return false;
+			}
 			void action.then((result) => sendResponse(result || { ok: true }), () => sendResponse({ error: 'Could not prepare the Anikoto batch.' }));
 			return true;
 		}

@@ -14,8 +14,22 @@
 		return watchUrl(value)?.replace(/\/ep-\d+(?:\.\d+)?$/, '');
 	}
 
+	function episodeNumber(url) {
+		return /\/ep-(\d+(?:\.\d+)?)$/.exec(url)?.[1];
+	}
+
+	function seasonTitle(name) {
+		return name.replace(/\s+(?:(?:\d+(?:st|nd|rd|th)\s+)?season\s*\d*|part\s+\d+)$/i, '').trim();
+	}
+
+	function seasonNumber(title) {
+		return Number(/\b(\d+)(?:st|nd|rd|th)\s+season\b|\b(?:season|part)\s+(\d+)\b/i.exec(title)?.slice(1).find(Boolean)) || 1;
+	}
+
 	function safeFolder(name) {
-		return String(name || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim().replace(/[. ]+$/, '').slice(0, 100) || 'Anikoto';
+		const cleaned = String(name || '').replace(/[<>:"/\\|?*\u0000-\u001f]/g, '_').trim()
+			.slice(0, 100).trimEnd().replace(/[. ]+$/, '') || 'Anikoto';
+		return /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(cleaned) ? '_' + cleaned.slice(0, 99) : cleaned;
 	}
 
 	async function readPage(catalog, allSeasons) {
@@ -50,8 +64,12 @@
 						.filter((item) => /^(?:prequel|sequel)$/i.test(item.querySelector('.serieslabelitem')?.textContent.trim() ||
 							item.getAttribute('data-relation') || '') ||
 							(current && item !== current && title && seriesTitle(item.querySelector('img[alt]')?.alt) === seriesTitle(title)))
-						.map((item) => (item.matches('a[href]') ? item : item.querySelector('a[href]'))?.href)
-						.filter(Boolean);
+						.map((item) => ({
+							url: (item.matches('a[href]') ? item : item.querySelector('a[href]'))?.href,
+							relation: (item.querySelector('.serieslabelitem')?.textContent.trim() ||
+								item.getAttribute('data-relation') || '').toLowerCase()
+						}))
+						.filter((season) => season.url);
 					catalogResult = { title, episodes, seasons };
 					if (allSeasons && !current && document.querySelector('#watch-order')) {
 						seasonTimeout ||= setTimeout(() => finish(catalogResult), 3500);
@@ -83,17 +101,13 @@
 		});
 	}
 
-	globalThis.__veloceCreateAnikotoBatch = ({ api, ensureConnected, getBaseDirectory, queueEpisode, readPlayer, notify }) => {
+	globalThis.__veloceCreateAnikotoBatch = ({ api, ensureConnected, getBaseDirectory, prepareFolders, queueEpisode, readPlayer, notify }) => {
 		let running = false;
 		let tabId;
 		let starting = false;
+		const reviewKey = (id) => `${storageKey}-review-${id}`;
 
-		async function navigate(url) {
-			if (tabId == null) {
-				const tab = await api.tabs.create({ url: 'about:blank', active: false });
-				tabId = tab.id;
-				await api.storage.session.set({ [storageKey]: tabId });
-			}
+		async function navigate(targetId, url) {
 			await new Promise((resolve, reject) => {
 				const cleanup = () => {
 					clearTimeout(timer);
@@ -101,7 +115,7 @@
 					api.tabs.onRemoved.removeListener(removed);
 				};
 				const updated = (id, change, tab) => {
-					if (id !== tabId || change.status !== 'complete') return;
+					if (id !== targetId || change.status !== 'complete') return;
 					const matches = url === seasonUrl(url) ? seasonUrl(tab.url) === url : watchUrl(tab.url) === url;
 					// A new tab can emit its initial about:blank completion after update().
 					if (!matches) return;
@@ -109,8 +123,8 @@
 					resolve();
 				};
 				const removed = (id) => {
-					if (id === tabId) {
-						tabId = undefined;
+					if (id === targetId) {
+						if (id === tabId) tabId = undefined;
 						cleanup();
 						reject(new Error('The episode tab was closed.'));
 					}
@@ -121,21 +135,80 @@
 				}, 20_000);
 				api.tabs.onUpdated.addListener(updated);
 				api.tabs.onRemoved.addListener(removed);
-				void api.tabs.update(tabId, { url }).catch((error) => {
+				void api.tabs.update(targetId, { url }).catch((error) => {
 					cleanup();
 					reject(error);
 				});
 			});
 		}
 
-		async function loadPage(url, catalog, allSeasons = false) {
-			await navigate(url);
-			const [result] = await api.scripting.executeScript({ target: { tabId }, func: readPage, args: [catalog, allSeasons] });
+		async function readCatalog(targetId, allSeasons) {
+			const [result] = await api.scripting.executeScript({
+				target: { tabId: targetId }, func: readPage, args: [true, allSeasons]
+			});
 			return result?.result;
 		}
 
+		async function collectSeasons(seed, sourceTab, allSeasons) {
+			const pending = [seed];
+			const seen = new Set();
+			const seasons = [];
+			const predecessors = new Map();
+			let workTab;
+			let missingSeasons = 0;
+			try {
+				while (pending.length) {
+					const url = pending.shift();
+					seen.add(url);
+					let catalog;
+					try {
+						if (!allSeasons && sourceTab != null) {
+							catalog = await readCatalog(sourceTab, false);
+						} else {
+							if (workTab == null) workTab = (await api.tabs.create({ url: 'about:blank', active: false })).id;
+							await navigate(workTab, url);
+							catalog = await readCatalog(workTab, allSeasons);
+						}
+					} catch { /* Report a season whose catalog cannot be loaded. */ }
+					const episodes = [...new Set((catalog?.episodes || []).map(watchUrl).filter((item) =>
+						item && seasonUrl(item) === url && episodeNumber(item)))].sort((a, b) => Number(episodeNumber(a)) - Number(episodeNumber(b)));
+					if (!episodes.length) missingSeasons++;
+					else seasons.push({ url, title: safeFolder(catalog.title || url.split('/').at(-1)), episodes });
+					if (!allSeasons) continue;
+					for (const item of catalog?.seasons || []) {
+						const linked = seasonUrl(item.url);
+						if (!linked || linked === url) continue;
+						if (item.relation === 'prequel' || item.relation === 'sequel') {
+							const [before, after] = item.relation === 'prequel' ? [linked, url] : [url, linked];
+							if (!predecessors.has(after)) predecessors.set(after, new Set());
+							predecessors.get(after).add(before);
+						}
+						if (!seen.has(linked) && !pending.includes(linked)) pending.push(linked);
+					}
+				}
+			} finally {
+				if (workTab != null) await api.tabs.remove(workTab).catch(() => {});
+			}
+			// Follow explicit watch-order links before falling back to the titles' season numbers.
+			const remaining = seasons.sort((a, b) => seasonNumber(a.title) - seasonNumber(b.title));
+			const ordered = [];
+			while (remaining.length) {
+				const index = remaining.findIndex((season) => !remaining.some((other) => predecessors.get(season.url)?.has(other.url)));
+				ordered.push(remaining.splice(Math.max(0, index), 1)[0]);
+			}
+			return { seasons: ordered, missingSeasons };
+		}
+
 		async function resolveEpisode(episode) {
-			const info = await loadPage(episode.url, false);
+			if (tabId == null) {
+				tabId = (await api.tabs.create({ url: 'about:blank', active: false })).id;
+				await api.storage.session.set({ [storageKey]: tabId });
+			}
+			await navigate(tabId, episode.url);
+			const [result] = await api.scripting.executeScript({
+				target: { tabId }, func: readPage, args: [false, false]
+			});
+			const info = result?.result;
 			if (!info) return null;
 			let sources = [];
 			if (info.frame) {
@@ -158,7 +231,7 @@
 			const score = ({ height }) => height === limit ? 10000 : height > 0 && height < limit ? 5000 + height : height === 0 ? 4000 : 3999 - height;
 			const best = choices.sort((a, b) => score(b) - score(a))[0];
 			if (!best) return null;
-			const number = /\/ep-(\d+(?:\.\d+)?)$/.exec(episode.url)[1].padStart(2, '0');
+			const number = episodeNumber(episode.url).padStart(2, '0');
 			return {
 				url: best.stream ? best.url : episode.url,
 				directUrl: best.stream ? undefined : best.url,
@@ -166,33 +239,12 @@
 				referer: best.referer,
 				fileName: `${episode.title} - Episode ${number}${best.ext}`,
 				ext: best.ext,
-				baseDirectory: episode.directory
+				baseDirectory: episode.baseDirectory || episode.directory,
+				seasonFolders: episode.seasonFolders
 			};
 		}
 
 		async function advance(batch) {
-			if (batch.pendingSeasons.length) {
-				const url = batch.pendingSeasons.shift();
-				batch.seasons.push(url);
-				const catalog = await loadPage(url, true, batch.allSeasons).catch(() => null);
-				if (!catalog) {
-					batch.missingSeasons++;
-					return;
-				}
-				const title = safeFolder(catalog.title || url.split('/').at(-1));
-				batch.title ||= title.replace(/\s+(?:(?:\d+(?:st|nd|rd|th)\s+)?season\s*\d*|part\s+\d+)$/i, '').trim() || title;
-				const directory = [batch.base, 'playlists', batch.title, title].join('/');
-				const episodes = [...new Set(catalog.episodes.map(watchUrl).filter((item) =>
-					item && seasonUrl(item) === url && item !== url))];
-				batch.episodes.push(...episodes.map((episode) => ({ url: episode, directory, title, quality: batch.quality })));
-				if (batch.allSeasons) {
-					for (const linked of (catalog.seasons || []).map(seasonUrl)) {
-						if (!linked || batch.seasons.includes(linked) || batch.pendingSeasons.includes(linked)) continue;
-						batch.pendingSeasons.push(linked);
-					}
-				}
-				return;
-			}
 			const episode = batch.episodes[batch.index];
 			const payload = await resolveEpisode(episode).catch(() => null);
 			const result = payload ? await queueEpisode(payload) : 'unavailable';
@@ -213,7 +265,27 @@
 				if (!batch || batch.finished) return;
 				tabId = session[storageKey];
 				if (tabId != null && !(await api.tabs.get(tabId).catch(() => null))) tabId = undefined;
-				while (!batch.cancelled && (batch.pendingSeasons.length || batch.index < batch.episodes.length)) {
+				// Finish discovery for batches already approved in an older extension.
+				if (!batch.cancelled && batch.pendingSeasons?.length) {
+					for (const seed of batch.pendingSeasons) {
+						const result = await collectSeasons(seed, null, batch.allSeasons);
+						batch.missingSeasons += result.missingSeasons;
+						for (const season of result.seasons) {
+							batch.title ||= seasonTitle(season.title) || season.title;
+							const directory = [batch.base, 'playlists', batch.title, season.title].join('/');
+							for (const url of season.episodes) {
+								if (!batch.episodes.some((item) => item.url === url)) {
+									batch.episodes.push({ url, directory, quality: batch.quality, title: season.title });
+								}
+							}
+						}
+					}
+					batch.pendingSeasons = [];
+					const current = (await api.storage.local.get(storageKey))[storageKey];
+					batch.cancelled = Boolean(current?.cancelled);
+					await api.storage.local.set({ [storageKey]: batch });
+				}
+				while (!batch.cancelled && batch.index < batch.episodes.length) {
 					if (!await ensureConnected()) return;
 					if (await advance(batch) === false) return;
 					const current = (await api.storage.local.get(storageKey))[storageKey];
@@ -235,26 +307,62 @@
 
 		function wake() { void run().catch((error) => console.warn('[Veloce] Anikoto batch paused', error.message)); }
 		api.alarms.onAlarm.addListener((alarm) => { if (alarm.name === alarmName) wake(); });
+		api.tabs.onRemoved.addListener((id) => { void api.storage.session.remove(reviewKey(id)).catch(() => {}); });
 
 		return {
 			wake,
-			async start(tabUrl, allSeasons, quality) {
+			async preview(tabId, tabUrl, allSeasons, quality) {
 				const seed = seasonUrl(tabUrl);
-				if (!seed || starting) return { error: 'Open an Anikoto episode to start.' };
+				if (!seed) return { error: 'Open an Anikoto episode to start.' };
+				if (!await ensureConnected()) return { error: 'Connect Veloce to review the destination.' };
+				const base = getBaseDirectory()?.trim();
+				if (!base) return { error: 'Set a download folder in Veloce first.' };
+				const { seasons, missingSeasons } = await collectSeasons(seed, tabId, allSeasons);
+				if (!seasons.length) return { error: 'Anikoto did not list any available episodes.' };
+				const currentIndex = seasons.findIndex((season) => season.url === seed);
+				const title = seasons[currentIndex]?.title || seasons[0].title;
+				const series = safeFolder(seasonTitle(title) || title);
+				const plan = {
+					id: crypto.randomUUID(), page: watchUrl(tabUrl), base, series, quality, missingSeasons,
+					seasons: seasons.map(({ title: season, episodes }) => ({
+						title: season,
+						episodes: episodes.map((url) => ({ url, number: episodeNumber(url) }))
+					}))
+				};
+				await api.storage.session.set({ [reviewKey(tabId)]: plan });
+				return plan;
+			},
+			async confirm(tabId, tabUrl, planId) {
+				if (starting) return { error: 'An Anikoto batch is already being prepared.' };
 				starting = true;
 				try {
 					const previous = (await api.storage.local.get(storageKey))[storageKey];
 					if (previous && !previous.finished) return { error: 'An Anikoto batch is already being prepared.' };
 					if (!await ensureConnected()) return { error: 'Connect Veloce before queuing episodes.' };
-					const base = getBaseDirectory()?.replace(/[\\/]+$/, '');
-					if (!base) return { error: 'Set a download folder in Veloce first.' };
+					const key = reviewKey(tabId);
+					const plan = (await api.storage.session.get(key))[key];
+					if (!plan || plan.id !== planId || plan.page !== watchUrl(tabUrl)) {
+						return { error: 'Open the batch review again to continue.' };
+					}
+					const episodes = plan.seasons.flatMap(({ title, episodes }) => episodes
+						.map(({ url }) => ({
+							url, title, quality: plan.quality, baseDirectory: plan.base,
+							seasonFolders: { series: plan.series, season: title }
+						})));
+					if (!episodes.length) return { error: 'No episodes are available in this selection.' };
+					const prepared = await prepareFolders({
+						pageUrl: plan.page, baseDirectory: plan.base, series: plan.series,
+						seasons: [...new Set(episodes.map((episode) => episode.title))]
+					});
+					if (prepared === 'offline') return { error: 'Could not reach Veloce to create the season folders.' };
+					if (prepared?.error) return { error: prepared.error };
 					await api.storage.local.set({ [storageKey]: {
-						base, quality, allSeasons, title: '', seasons: [], pendingSeasons: [seed],
-						episodes: [], index: 0, queued: 0, existing: 0, unavailable: [], missingSeasons: 0
+						episodes, index: 0, queued: 0, existing: 0, unavailable: [], missingSeasons: 0
 					} });
+					await api.storage.session.remove(key);
 					await api.alarms.create(alarmName, { periodInMinutes: 1 });
 					wake();
-					return { ok: true };
+					return { ok: true, count: episodes.length };
 				} finally {
 					starting = false;
 				}
