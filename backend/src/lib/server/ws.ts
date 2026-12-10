@@ -24,7 +24,7 @@ console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
 import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
-import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, megaPlayOrigin } from './formatSources';
+import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
 	parsePlaylistFormatSettings,
@@ -1388,6 +1388,25 @@ export function setupWebSocketServer(server: Server) {
 					if (!result.ok) {
 						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
 					}
+					return;
+				}
+
+				if (data.type === 'PREPARE_ANIKOTO_FOLDERS') {
+					const { pageUrl, series, seasons, baseDirectory } = data.payload ?? {};
+					let error: string | undefined;
+					if (!anikotoEpisodeUrl(pageUrl) || !isSeasonFolderName(series) ||
+						!Array.isArray(seasons) || !seasons.length || !seasons.every(isSeasonFolderName)) {
+						error = 'Invalid Anikoto season folder.';
+					} else {
+						const root = typeof baseDirectory === 'string' && baseDirectory.trim() ? baseDirectory : runtime.baseDirectory;
+						try {
+							await Promise.all([...new Set(seasons)].map((season) =>
+								mkdir(path.resolve(root, 'seasons', series, season), { recursive: true })));
+						} catch {
+							error = 'Could not create the Anikoto season folders.';
+						}
+					}
+					ws.send(JSON.stringify({ type: 'ANIKOTO_FOLDERS_READY', requestId: data.requestId, error }));
 					return;
 				}
 

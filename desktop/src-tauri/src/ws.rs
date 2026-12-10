@@ -522,6 +522,34 @@ async fn handle_message(
             });
         }
 
+        "PREPARE_ANIKOTO_FOLDERS" => {
+            let payload = &data["payload"];
+            let page = payload["pageUrl"].as_str().and_then(crate::formats::anikoto_episode_url);
+            let series = payload["series"].as_str().filter(|name| crate::formats::is_season_folder_name(name));
+            let seasons = payload["seasons"].as_array().and_then(|values| {
+                values.iter().map(|value| value.as_str().filter(|name| crate::formats::is_season_folder_name(name)))
+                    .collect::<Option<Vec<_>>>()
+            });
+            let error = if let (Some(_), Some(series), Some(seasons)) = (page, series, seasons.filter(|items| !items.is_empty())) {
+                let base = payload["baseDirectory"].as_str().filter(|value| !value.trim().is_empty())
+                    .map(std::path::PathBuf::from).unwrap_or_else(|| state.app.get_runtime_settings().0);
+                let directory = base.join("seasons").join(series);
+                let mut error = None;
+                for season in seasons {
+                    if tokio::fs::create_dir_all(directory.join(season)).await.is_err() {
+                        error = Some("Could not create the Anikoto season folders.");
+                        break;
+                    }
+                }
+                error
+            } else {
+                Some("Invalid Anikoto season folder.")
+            };
+            let _ = tx.send(serde_json::json!({
+                "type": "ANIKOTO_FOLDERS_READY", "requestId": data["requestId"], "error": error
+            }).to_string());
+        }
+
         "NEW_DOWNLOAD" => {
             let payload = &data["payload"];
             let raw_url = payload["url"].as_str().unwrap_or("");
