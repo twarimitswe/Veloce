@@ -4,6 +4,7 @@
 		wsClient,
 		selectedDirectory,
 		downloads,
+		episodeGroups,
 		downloadActionError,
 		repeatDownload,
 		answerRepeatDownload,
@@ -11,6 +12,7 @@
 		interceptEnabled,
 		settings,
 		type DownloadItem,
+		type EpisodeGroup,
 		type PlaylistTrack,
 		type VeloceSettings
 	} from '$lib/wsClient';
@@ -74,7 +76,7 @@
 
 	// Keep the request timestamp across progress updates and reconnects.
 	let downloadList = $derived(
-		Object.values($downloads).sort((a, b) => (b.queuedAt ?? 0) - (a.queuedAt ?? 0))
+		visibleDownloads($downloads, $episodeGroups)
 	);
 	let downloadSearch = $state('');
 	let downloadSearchTerms = $derived(searchTerms(downloadSearch));
@@ -85,8 +87,11 @@
 	let playlistTracks = $state<PlaylistTrack[] | null>(null);
 	let trackSearch = $state('');
 	let trackSearchTerms = $derived(searchTerms(trackSearch));
+	let openedTracks = $derived(
+		(openPlaylist ? downloadList.find((item) => item.id === openPlaylist)?.episodeTracks : undefined) ?? playlistTracks
+	);
 	let matchingTracks = $derived(
-		trackSearchTerms.length ? playlistTracks?.filter((track) => matchesSearch(track.title, trackSearchTerms)) ?? [] : playlistTracks ?? []
+		trackSearchTerms.length ? openedTracks?.filter((track) => matchesSearch(track.title, trackSearchTerms)) ?? [] : openedTracks ?? []
 	);
 	let tracksUnavailable = $state(false);
 	let openedPlaylistRevision = $derived.by(() => {
@@ -127,13 +132,58 @@
 	const inputClass =
 		'w-full bg-[#000d1f] border border-white/30 px-3 py-2 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-white';
 
+	function visibleDownloads(items: Record<string, DownloadItem>, groups: EpisodeGroup[]): DownloadItem[] {
+		const groupedIds = new Set<string>();
+		const parents = groups.map((group): DownloadItem => {
+			let downloaded = 0, total = 0, speedBps = 0;
+			const episodeTracks = group.episodes.map((episode, index): PlaylistTrack => {
+				const child = episode.jobId ? items[episode.jobId] : undefined;
+				if (episode.jobId) groupedIds.add(episode.jobId);
+				downloaded += child?.downloaded ?? 0;
+				total += child?.total ?? 0;
+				speedBps += child?.speedBps ?? 0;
+				const status = child?.status ?? (episode.outcome === 'existing' ? 'completed'
+					: episode.outcome === 'unavailable' || group.finished ? 'error' : 'queued');
+				return { index, title: episode.title, sourceUrl: episode.sourceUrl, status,
+					error: status === 'error' ? readableFailure(child?.error, true) : undefined };
+			});
+			const saved = episodeTracks.filter((track) => track.status === 'completed').length;
+			const count = episodeTracks.length;
+			const active = episodeTracks.some((track) => track.status === 'downloading' || track.status === 'queued');
+			const status = saved === count ? 'completed' : group.mode === 'paused' ? 'paused'
+				: group.mode === 'stopped' ? 'error' : active || !group.finished ? 'downloading' : 'error';
+			return {
+				id: group.id, fileName: group.title, sourceUrl: group.sourceUrl, queuedAt: group.queuedAt, updatedAt: group.queuedAt,
+				isPlaylist: true, episodeTracks, episodeMode: group.mode, playlistCurrent: saved, playlistTotal: count,
+				status, downloaded, total, speedBps, etaSecs: 0,
+				error: group.mode === 'stopped' ? 'The batch was cancelled. Completed episodes are still available.'
+					: status === 'error' ? 'Some episodes need another attempt. Retry the batch to refresh their links.' : undefined
+			};
+		});
+		return [...parents.filter((_, index) => !groups[index].hidden), ...Object.values(items).filter((item) => !groupedIds.has(item.id))]
+			.sort((a, b) => (b.queuedAt ?? 0) - (a.queuedAt ?? 0));
+	}
+
+	function readableFailure(error: string | undefined, episode = false): string {
+		if (!error) return episode ? 'No usable download link was found. Retry or open the episode.' : 'The download stopped before it finished.';
+		if (/403|410|forbidden|reject(?:ed)? the stream|expired/i.test(error)) return 'The source link expired or was rejected. Open the source page to refresh it.';
+		if (/resolve host|name resolution|timed?\s*out|error sending request|connection (?:reset|refused)|failed to connect/i.test(error)) {
+			return 'The connection to the source was interrupted. Retry when you’re back online.';
+		}
+		if (/yt-dlp|ffmpeg|traceback|status code|process exited/i.test(error)) return 'The video stream stopped before it could be saved. Retry or open the source page.';
+		return error.split('\n')[0];
+	}
+
 	function statusText(d: DownloadItem): string {
+		if (d.episodeMode === 'stopped') return 'Cancelled';
+		if (d.episodeTracks && d.status === 'error') return 'Needs attention';
+		if (d.episodeTracks && d.status === 'downloading' && !d.speedBps) return 'Preparing episodes…';
 		if (d.status === 'error') return d.failureTitle ?? 'Failed';
 		if (d.activity === 'resuming') return 'Resuming…';
 		if (d.activity === 'retrying') return 'Retrying…';
 		if (d.activity === 'refreshingLink') return 'Retrying with a fresh link…';
 		if (d.status === 'downloading' && !d.speedBps && !d.isPlaylist) return 'Waiting for data…';
-		return d.status;
+		return d.status.charAt(0).toUpperCase() + d.status.slice(1);
 	}
 
 	function pct(d: DownloadItem): number {
@@ -393,11 +443,9 @@
 					</div>
 
 					{#if d.status === 'error'}
-						<p class="text-[11px] opacity-80">{d.error || 'The download stopped before it finished.'}</p>
+						<p class="text-[11px] opacity-80">{d.episodeTracks ? d.error : readableFailure(d.error)}</p>
 						{#if d.browserManaged}
 							<p class="text-[11px] opacity-70">Open Source page and use Drive’s Download button. Choose Veloce or the browser in the review.</p>
-						{:else if !d.isPlaylist && d.sourceUrl && /^https?:\/\//i.test(d.sourceUrl)}
-							<p class="text-[11px] opacity-70">Open Source page and select the same download again to retry.</p>
 						{/if}
 					{:else}
 						<div class="h-1 w-full bg-white/15">
@@ -408,10 +456,14 @@
 						</div>
 						<div class="flex justify-between text-[10px] opacity-60">
 							<span>
-								{#if d.status === 'completed'}
+								{#if d.episodeTracks}
+									{d.playlistCurrent} of {d.playlistTotal} episodes saved
+								{:else if d.status === 'completed'}
 									{formatBytes(d.total || d.downloaded)}
-								{:else}
+								{:else if d.downloaded || d.total}
 									{formatBytes(d.downloaded)}{d.total ? ` / ${formatBytes(d.total)}` : ''}
+								{:else if d.status === 'paused'}
+									Paused before any data was saved
 								{/if}
 							</span>
 							{#if d.status === 'downloading' && d.speedBps > 0}
@@ -419,10 +471,13 @@
 							{:else if d.status === 'completed'}
 								<button type="button" title="Show in folder" onclick={() => wsClient.revealFile(d.id)}
 									class="cursor-pointer hover:underline">Done</button>
-							{:else}
+							{:else if d.total && !d.episodeTracks}
 								<span>{pct(d)}%</span>
 							{/if}
 						</div>
+					{/if}
+					{#if d.status === 'paused' && (d.downloaded || d.episodeTracks)}
+						<p class="text-[11px] opacity-80">{d.downloaded ? 'Resume to continue from saved progress.' : 'Resume to continue preparing episodes.'}</p>
 					{/if}
 
 					<div class="flex gap-1 flex-wrap">
@@ -434,7 +489,7 @@
 							<button type="button" onclick={() => togglePlaylist(d.id)} aria-expanded={openPlaylist === d.id}
 								aria-controls={`tracks-${d.id}`}
 								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">
-								{openPlaylist === d.id ? 'Hide tracks' : 'Show tracks'}
+								{openPlaylist === d.id ? (d.episodeTracks ? 'Hide episodes' : 'Hide tracks') : (d.episodeTracks ? 'Show episodes' : 'Show tracks')}
 							</button>
 						{/if}
 						{#if d.status === 'downloading' || d.status === 'queued'}
@@ -449,6 +504,10 @@
 								class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Cancel</button>
 						{:else if d.status === 'error'}
 							{#if d.isPlaylist}
+								{#if d.episodeTracks && d.episodeMode !== 'stopped'}
+									<button type="button" onclick={() => wsClient.resumeDownload(d.id)}
+										class="text-[10px] px-2 py-0.5 border border-white hover:bg-[#002a55] cursor-pointer">Retry episodes</button>
+								{/if}
 								<button type="button" onclick={() => wsClient.removeDownload(d.id)}
 									class="text-[10px] px-2 py-0.5 border border-white/25 hover:bg-[#002a55] cursor-pointer">Remove</button>
 							{:else}
@@ -472,15 +531,15 @@
 						<div id={`tracks-${d.id}`} class="border-t border-white/20 pt-1">
 							{#if tracksUnavailable}
 								<p class="text-xs py-1">Could not load the tracks. Close and reopen this list to retry.</p>
-							{:else if playlistTracks === null}
+							{:else if openedTracks === null}
 								<p class="text-xs py-1">Loading tracks…</p>
-							{:else if playlistTracks.length === 0}
+							{:else if openedTracks.length === 0}
 								<p class="text-xs py-1">No tracks are available.</p>
 							{:else}
 								<div class="flex items-baseline justify-between gap-2 pb-1">
-									<label for={`track-search-${d.id}`} class="text-[10px] opacity-70">Search tracks</label>
+									<label for={`track-search-${d.id}`} class="text-[10px] opacity-70">{d.episodeTracks ? 'Search episodes' : 'Search tracks'}</label>
 									{#if trackSearchTerms.length}
-										<span class="text-[10px] opacity-70" aria-live="polite">{matchingTracks.length} of {playlistTracks.length}</span>
+										<span class="text-[10px] opacity-70" aria-live="polite">{matchingTracks.length} of {openedTracks.length}</span>
 									{/if}
 								</div>
 								<input id={`track-search-${d.id}`} type="search" autocomplete="off" bind:value={trackSearch}
@@ -490,16 +549,20 @@
 								{/if}
 								<ol class="max-h-60 overflow-y-auto divide-y divide-white/10" aria-label="Playlist tracks">
 									{#each matchingTracks as track (track.index)}
-										<li class="flex items-center gap-2 py-1.5 text-[11px]">
+										<li class="flex items-center flex-wrap gap-2 py-1.5 text-[11px]">
 											<span class="w-5 shrink-0 text-right opacity-60">{track.index + 1}</span>
 											{#if track.status === 'completed'}{@render completedIcon()}{/if}
 											<span class="flex-1 min-w-0 break-words">{track.title}</span>
-											<span class="shrink-0 opacity-70 capitalize">{track.status}</span>
+											<span class="shrink-0 opacity-70 capitalize">{track.status === 'error' ? 'Failed' : track.status}</span>
 											{#if track.status === 'completed'}
 												<button type="button" onclick={() => wsClient.openPlaylistTrack(d.id, track.index)}
 													aria-label={`Open ${track.title}`}
 													class="shrink-0 border border-white/25 px-1.5 hover:bg-[#002a55] cursor-pointer">Open</button>
+											{:else if track.sourceUrl && track.status === 'error'}
+												<a href={track.sourceUrl} target="_blank" rel="noopener noreferrer"
+													class="shrink-0 border border-white/25 px-1.5 hover:bg-[#002a55]">Source page</a>
 											{/if}
+											{#if track.error}<p class="w-full pl-7 opacity-70">{track.error}</p>{/if}
 										</li>
 									{/each}
 								</ol>

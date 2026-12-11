@@ -44,15 +44,31 @@ export interface DownloadItem {
 	isPlaylist?: boolean;
 	playlistCurrent?: number;
 	playlistTotal?: number;
+	episodeTracks?: PlaylistTrack[];
+	episodeMode?: 'running' | 'paused' | 'stopped';
 }
 
 export interface PlaylistTrack {
 	index: number;
 	title: string;
 	status: DownloadStatus;
+	sourceUrl?: string;
+	error?: string;
+}
+
+export interface EpisodeGroup {
+	id: string;
+	title: string;
+	sourceUrl: string;
+	queuedAt: number;
+	mode: 'running' | 'paused' | 'stopped';
+	finished: boolean;
+	hidden?: boolean;
+	episodes: { title: string; sourceUrl: string; jobId?: string; outcome?: 'existing' | 'unavailable' }[];
 }
 
 export const downloads = writable<Record<string, DownloadItem>>({});
+export const episodeGroups = writable<EpisodeGroup[]>([]);
 
 const hasChrome = typeof chrome !== 'undefined' && !!chrome.runtime?.id;
 
@@ -74,9 +90,14 @@ class VeloceWebSocketClient {
 	private keepalivePort: { disconnect(): void } | null = null;
 	private listening = false;
 	private downloadRevision = 0;
+	private groupRevision = 0;
 
 	private handleRuntimeMessage(msg: { type?: string; [key: string]: unknown }) {
 		switch (msg.type) {
+			case 'VELOCE_ANIKOTO_GROUPS':
+				this.groupRevision++;
+				episodeGroups.set(Array.isArray(msg.groups) ? msg.groups as EpisodeGroup[] : []);
+				break;
 			case 'VELOCE_REPEAT_DOWNLOAD':
 				if (typeof msg.notificationId === 'string' && typeof msg.fileName === 'string') {
 					repeatDownload.set({ notificationId: msg.notificationId, fileName: msg.fileName });
@@ -157,7 +178,8 @@ class VeloceWebSocketClient {
 		});
 
 		const downloadRevision = this.downloadRevision;
-		void chromeSend<{ connected: boolean; downloads: Record<string, DownloadItem>; selectedDirectory: string | null; settings: VeloceSettings | null }>({
+		const groupRevision = this.groupRevision;
+		void chromeSend<{ connected: boolean; downloads: Record<string, DownloadItem>; selectedDirectory: string | null; settings: VeloceSettings | null; groups?: EpisodeGroup[] }>({
 			type: 'VELOCE_CONNECT'
 		}).then((state) => {
 			isConnected.set(!!state?.connected);
@@ -165,6 +187,7 @@ class VeloceWebSocketClient {
 			if (state?.downloads && downloadRevision === this.downloadRevision) {
 				downloads.set(state.downloads);
 			}
+			if (state?.groups && groupRevision === this.groupRevision) episodeGroups.set(state.groups);
 			if (state?.settings) settings.set(state.settings);
 		}).catch(() => {
 			isConnected.set(false);
@@ -182,7 +205,12 @@ class VeloceWebSocketClient {
 	}
 
 	pauseDownload(id: string) {
-		void chromeSend({ type: 'VELOCE_CONTROL', action: 'PAUSE_DOWNLOAD', downloadId: id });
+		downloadActionError.set(null);
+		void chromeSend<{ ok: boolean }>({ type: 'VELOCE_CONTROL', action: 'PAUSE_DOWNLOAD', downloadId: id })
+			.then((response) => {
+				if (!response?.ok) throw new Error();
+			})
+			.catch(() => downloadActionError.set('Could not pause the download. Check the coordinator connection.'));
 	}
 	resumeDownload(id: string) {
 		downloadActionError.set(null);
@@ -190,7 +218,7 @@ class VeloceWebSocketClient {
 			.then((response) => {
 				if (!response?.ok) throw new Error();
 			})
-			.catch(() => downloadActionError.set('Could not reach the coordinator. Reconnect and try again.'));
+			.catch(() => downloadActionError.set('Could not resume this download. Check the connection and whether another episode batch is being prepared.'));
 	}
 	cancelDownload(id: string) {
 		void chromeSend({ type: 'VELOCE_CONTROL', action: 'CANCEL_DOWNLOAD', downloadId: id });
