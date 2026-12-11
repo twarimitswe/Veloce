@@ -3,7 +3,9 @@
 	const STORAGE_KEY = 'veloce_omni_links';
 
 	function createOmniSaveSite(ctx) {
-		const { isHttpUrl, interceptLog, openFormatMenu, showVeloceToast, formatsFromDownloadAnchor, closeMenu } = ctx;
+		const { captureActive, clipRectToViewport, placeBadge, removeBadge, shouldAttemptBadge, isHttpUrl,
+			interceptLog, openFormatMenu, showVeloceToast, formatsFromDownloadAnchor, closeMenu } = ctx;
+		let badgeKey;
 
 		let links = [];
 		let captions = [];
@@ -13,6 +15,8 @@
 		let qualityRetryGen = 0;
 		let subtitleRetryGen = 0;
 		let lastRawStorage = null;
+		let cachedPage;
+		let cachedAt = 0;
 
 		const RETRY_POLL_MS = 300;
 		const RETRY_TIMEOUT_MS = 2500;
@@ -22,9 +26,7 @@
 			return /videodownloader\.site|moviebox\.|netfilm\.|aoneroom\.com/i.test(h);
 		}
 
-		function sanitizeFileStem(name) {
-			return String(name || 'download').replace(/[\\/:*?"<>|]/g, '_').replace(/\s+/g, ' ').trim() || 'download';
-		}
+		const sanitizeFileStem = (name) => globalThis.__veloceMedia.sanitizeName(name) || 'download';
 
 		function isRandomDownloadName(name) {
 			const n = String(name || '').trim();
@@ -57,16 +59,26 @@
 			return sanitizeFileStem(modalTitle || movieTitle || extractPageTitle());
 		}
 
+		function cacheFormats(data) {
+			if (data.pageUrl !== location.href.split('#')[0] || Date.now() - Number(data.ts || 0) > 600000) return;
+			links = Array.isArray(data.links) ? data.links : [];
+			captions = Array.isArray(data.captions) ? data.captions : [];
+			movieTitle = data.movie || '';
+			cachedPage = data.pageUrl;
+			cachedAt = data.ts;
+		}
+
 		function loadFromStorage() {
+			if (cachedPage !== location.href.split('#')[0] || Date.now() - cachedAt > 600000) {
+				links = [];
+				captions = [];
+				movieTitle = '';
+			}
 			try {
 				const raw = sessionStorage.getItem(STORAGE_KEY);
 				if (!raw || raw === lastRawStorage) return;
 				lastRawStorage = raw;
-				const data = JSON.parse(raw);
-				if (Date.now() - (data.ts || 0) > 600000) return;
-				links = Array.isArray(data.links) ? data.links : [];
-				captions = Array.isArray(data.captions) ? data.captions : [];
-				if (data.movie) movieTitle = data.movie;
+				cacheFormats(JSON.parse(raw));
 			} catch { /* ignore */ }
 		}
 
@@ -101,12 +113,15 @@
 			const fmt = (link.format || 'mp4').toLowerCase().replace(/^hevc$/, 'mp4');
 			const title = resolveMediaTitle(movie);
 			const fileName = `${title}_${resLabel}.${fmt.replace(/^\./, '')}`;
+			const manifest = /\.(?:m3u8|mpd)$/i.test(new URL(url).pathname);
 			return [{
 				id: 'intercept',
 				label: `${qualityLabel} — ${fmt.toUpperCase()}`,
 				url,
 				ext: `.${fmt.replace(/^\./, '')}`,
-				fileName
+				fileName,
+				kind: manifest ? 'manifest' : 'direct',
+				streamUrl: manifest ? url : undefined
 			}];
 		}
 
@@ -126,7 +141,8 @@
 				label: `${lang} subtitle`,
 				url,
 				ext,
-				fileName
+				fileName,
+				kind: 'direct'
 			}];
 		}
 
@@ -224,6 +240,33 @@
 			setTimeout(() => retryLoadAndOpen(modalBtn, sectionKind, gen, startedAt), RETRY_POLL_MS);
 		}
 
+		function modalFormats() {
+			return [
+				...links.flatMap((link) => formatFromQualityLink(link, qualityLabelToResLabel(link.resolution ?? link.res ?? link.quality), movieTitle) || []),
+				...captions.flatMap((caption) => formatFromCaption(caption, '', movieTitle) || [])
+			];
+		}
+
+		function scan() {
+			if (!captureActive()) return true;
+			const anchor = document.getElementById('download-modal-title');
+			const url = location.href.split('#')[0];
+			if (badgeKey && (badgeKey !== url || !anchor)) {
+				removeBadge(badgeKey);
+				badgeKey = undefined;
+			}
+			if (!anchor || !shouldAttemptBadge(url, anchor)) return true;
+			loadFromStorage();
+			if (!links.length && !captions.length) return true;
+			if (placeBadge(url, anchor, url, false, () => {
+				loadFromStorage();
+				const formats = modalFormats();
+				if (formats.length) openFormatMenu(url, anchor, null, formats, null, resolveMediaTitle(movieTitle));
+				else showVeloceToast('Reopen Download Options to refresh the available formats.', true);
+			})) badgeKey = url;
+			return true;
+		}
+
 		function parseDownloadModalButton(target) {
 			const title = document.getElementById('download-modal-title');
 			if (!title) return null;
@@ -259,9 +302,8 @@
 		}
 
 		function onDownloadLinksMessage(data) {
-			links = Array.isArray(data.links) ? data.links : [];
-			captions = Array.isArray(data.captions) ? data.captions : [];
-			if (data.movie) movieTitle = data.movie;
+			cacheFormats(data);
+			scan();
 			interceptLog('step 0: cached OmniSave links', {
 				count: links.length,
 				captions: captions.length,
@@ -365,28 +407,9 @@
 			return true;
 		}
 
-		function setup() {
-			try {
-				const omniModalObs = new MutationObserver(() => {
-					if (document.getElementById('download-modal-title')) {
-						loadFromStorage();
-						if (links.length || captions.length) {
-							interceptLog('step 0: OmniSave modal open — links ready', {
-								count: links.length,
-								captions: captions.length,
-								qualities: links.map((l) => l.resolution ?? l.res)
-							});
-						}
-					}
-				});
-				omniModalObs.observe(document.documentElement, { childList: true, subtree: true });
-			} catch { /* ignore */ }
-		}
-
 		function onInit() {
 			if (!isHost()) return;
 			loadFromStorage();
-			setup();
 			interceptLog('MovieBox / OmniSave family detected — page hook + modal intercept active', {
 				host: location.hostname,
 				cachedLinks: links.length,
@@ -397,6 +420,12 @@
 		return {
 			id: 'omnisave',
 			isHost,
+			scan,
+			handleMutationNodes: scan,
+			isElementForeground(element) {
+				if (element.id !== 'download-modal-title') return null;
+				return Boolean(clipRectToViewport(element.getBoundingClientRect()));
+			},
 			onInit,
 			onDownloadLinksMessage,
 			handleDocumentClick,
