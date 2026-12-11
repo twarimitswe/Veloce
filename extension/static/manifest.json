@@ -37,6 +37,7 @@
     {
       "matches": ["<all_urls>"],
       "js": [
+        "media-utils.js",
         "browser-downloads.js",
         "sites/registry.js",
         "sites/youtube.js",
@@ -48,6 +49,7 @@
         "sites/opendrive.js",
         "sites/googledrive.js",
         "sites/anikoto.js",
+        "sites/catchall.js",
         "content.js"
       ],
       "run_at": "document_start",
@@ -61,7 +63,7 @@
         "*://*.opendrive.com/*",
         "*://od.lk/*"
       ],
-      "js": ["inject-intercept.js"],
+      "js": ["media-utils.js", "inject-intercept.js"],
       "run_at": "document_start",
       "world": "MAIN",
       "all_frames": false

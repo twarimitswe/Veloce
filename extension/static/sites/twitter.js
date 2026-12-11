@@ -1,20 +1,21 @@
 // X / Twitter — timeline cards and single-tweet permalink pages; blob→status URL resolution.
 (function () {
-	const HOST_RE = /twitter\.com|x\.com/i;
+	const { hostIs, normalizeFormatUrl, watchNavigation } = globalThis.__veloceMedia;
+	const hostMatches = (host) => hostIs(host, 'twitter.com') || hostIs(host, 'x.com');
 	const STATUS_RE = /^\/([A-Za-z0-9_]{1,15})\/status\/(\d+)/;
 
 	function createTwitterSite(ctx) {
 		function isHost() {
-			return HOST_RE.test(location.hostname);
+			return hostMatches(location.hostname);
 		}
 
 		function canonicalStatusUrl(href) {
 			try {
 				const u = new URL(href, location.origin);
-				if (!HOST_RE.test(u.hostname)) return null;
+				if (!hostMatches(u.hostname)) return null;
 				const m = u.pathname.match(STATUS_RE);
 				if (!m) return null;
-				return `${u.origin}/${m[1]}/status/${m[2]}`;
+				return normalizeFormatUrl(u.href);
 			} catch {
 				return null;
 			}
@@ -71,7 +72,19 @@
 			id: 'twitter',
 			isHost,
 			canonicalStatusUrl,
-			resolveDownloadUrl
+			normalizeKey: canonicalStatusUrl,
+			resolveDownloadUrl,
+			shouldBadgeElement: (element) => element.tagName === 'VIDEO',
+			processMediaElement(element) {
+				const url = findStatusUrl(element) || canonicalStatusUrl(location.href);
+				if (url && ctx.shouldAttemptBadge(url, element) && ctx.placeBadge(url, element, url, true)) return url;
+				return null;
+			},
+			scan() {
+				for (const video of document.querySelectorAll('video')) if (!ctx.watchElement(video)) break;
+				return true;
+			},
+			hookNavigation: () => watchNavigation(ctx.resetPageCapture)
 		};
 	}
 

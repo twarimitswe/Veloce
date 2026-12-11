@@ -134,6 +134,15 @@
 			parseDownloadApiBody(JSON.parse(text));
 		} catch { /* ignore */ }
 	}
+	function reportMedia(url, mime, status) {
+		if (status !== 200 || !document.documentElement?.hasAttribute('data-veloce-capture-media')) return;
+		if (/\.(?:m4s|ts|cmfv|cmfa)(?:[?#]|$)/i.test(url)) return;
+		const media = globalThis.__veloceMedia?.mediaFormat?.(url, mime);
+		// Some browsers inject the bridge before the shared helper during a hot reload.
+		if (!media && !/^(?:video\/|audio\/|application\/(?:vnd\.apple\.mpegurl|x-mpegurl|dash\+xml))/i.test(mime || '')) return;
+		window.postMessage({ source: 'veloce-page-hook', type: 'VELOCE_MEDIA_RESOURCE', url, mime }, '*');
+	}
+
 
 	// MovieBox / OmniSave API uses axios/XHR; some mirrors also use fetch.
 	try {
@@ -145,6 +154,7 @@
 		};
 		XMLHttpRequest.prototype.send = function veloceXHRSend(...args) {
 			this.addEventListener('load', function veloceXHRLoad() {
+					reportMedia(this.responseURL, this.getResponseHeader('content-type'), this.status);
 				try {
 					const rt = this.responseType;
 					if (rt && rt !== '' && rt !== 'text') return;
@@ -162,6 +172,7 @@
 		if (typeof nativeFetch === 'function') {
 			window.fetch = function veloceFetch(input, init) {
 				const url = typeof input === 'string' ? input : input?.url || '';
+					try { reportMedia(res.url, res.headers.get('content-type'), res.status); } catch { /* Page response still passes through. */ }
 				return nativeFetch.call(this, input, init).then((res) => {
 					if (isDownloadApiUrl(url)) {
 						res.clone().text().then((text) => inspectDownloadApiResponse(url, text)).catch(() => {});

@@ -4,6 +4,8 @@
 		'ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ' +
 		'ytd-compact-video-renderer, ytd-playlist-video-renderer, yt-lockup-view-model, ' +
 		'ytd-reel-item-renderer, ytd-reel-video-renderer';
+	const playerPlaceholder = '#movie_player, ytm-player, ytd-reel-video-renderer[is-active] #player';
+	const playerChange = playerPlaceholder + ', video';
 
 	function createYoutubeSite(ctx) {
 		const {
@@ -28,6 +30,7 @@
 			watchElement,
 			isSocialFeedPage,
 			visibleMediaRect,
+			visiblePlayerRect,
 			clipRectToViewport,
 			mediaVisibleRect,
 			isDedicatedMediaPage: coreIsDedicatedMediaPage,
@@ -136,16 +139,6 @@
 			return true;
 		}
 
-		function walkCardDeep(card, visit) {
-			if (!card || typeof visit !== 'function') return;
-			function walk(node) {
-				if (!node || node.nodeType !== 1) return;
-				visit(node);
-				for (const child of node.children || []) walk(child);
-				if (node.shadowRoot) walk(node.shadowRoot);
-			}
-			walk(card);
-		}
 
 		function findWatchLinkInCard(card) {
 			if (!card) return null;
@@ -161,42 +154,31 @@
 				if (a.classList?.contains('yt-simple-endpoint')) s += 5;
 				return s;
 			};
-			walkCardDeep(card, (node) => {
-				if (node.tagName !== 'A') return;
+			for (const node of globalThis.__veloceMedia.queryOpenRoots(card, 'a[href]')) {
 				const href = node.getAttribute('href') || node.href;
-				if (!href || href.startsWith('#')) return;
+				if (!href || href.startsWith('#')) continue;
 				const url = canonicalUrl(href);
-				if (!url) return;
+				if (!url) continue;
 				const s = scoreLink(node, url);
 				if (s > bestScore) {
 					bestScore = s;
 					best = { anchor: node, url };
 				}
-			});
+			}
 			return best;
 		}
 
 		function findLayoutElInCard(card) {
 			if (!card) return null;
-			let thumb = null;
-			walkCardDeep(card, (node) => {
-				if (thumb) return;
-				if (node.tagName === 'YTD-THUMBNAIL') thumb = node;
-				if (node.id === 'thumbnail' || node.id === 'thumbnail-link') thumb = node;
-			});
+			const [thumb] = globalThis.__veloceMedia.queryOpenRoots(card, 'ytd-thumbnail, #thumbnail, #thumbnail-link');
 			return thumb || card.querySelector?.('#content') || card;
 		}
 
 		function isCardReady(card) {
 			if (!card) return false;
 			if (findWatchLinkInCard(card)) return true;
-			let content = null;
-			walkCardDeep(card, (node) => {
-				if (content) return;
-				if (node.id === 'content') content = node;
-			});
-			if (!content) content = card.querySelector?.('#content');
-			return !!(content && content.textContent?.trim());
+			const [content] = globalThis.__veloceMedia.queryOpenRoots(card, '#content');
+			return Boolean(content?.textContent.trim());
 		}
 
 		function findWatchUrl(el) {
@@ -246,6 +228,8 @@
 
 		function isElementForeground(el) {
 			if (!isHost()) return null;
+			if (el === document.documentElement) return isWatchPage();
+			if (el.matches(playerPlaceholder)) return Boolean(visiblePlayerRect(el));
 			if (findFeedCard(el)) {
 				const card = findFeedCard(el);
 				const layoutEl = findLayoutElInCard(card) || el;
@@ -347,16 +331,17 @@
 
 			const url = canonicalUrl();
 			const video = findMainPlayerVideo();
-			if (!url || !video) return null;
-			if (!shouldBadgeElement(video)) return null;
+			const anchor = (video && !isHoverPreview(video) && visiblePlayerRect(video) ? video : null) ||
+				[...document.querySelectorAll(playerPlaceholder)].find((player) =>
+					!player.closest('ytd-video-preview, ytd-miniplayer') && visiblePlayerRect(player)) || document.documentElement;
+			if (!url || !anchor) return null;
 
 			const urlKey = normalizeBadgeKey(url);
-			if (!shouldAttemptBadge?.(urlKey, video)) return null;
-			if (video.getAttribute(SCANNED_ATTR) && badges.has(urlKey)) return url;
+			if (!shouldAttemptBadge?.(urlKey, anchor)) return null;
 
-			const placed = placeBadge(url, video, url, true);
+			const placed = placeBadge(url, anchor, url, true);
 			if (!placed) return null;
-			video.setAttribute(SCANNED_ATTR, '1');
+			anchor.setAttribute(SCANNED_ATTR, '1');
 			return url;
 		}
 
@@ -412,21 +397,14 @@
 		}
 
 		function processMediaElement(el) {
+			if (isWatchPage() && isMainPlayerEl(el) && !isHoverPreview(el)) return processWatchPage();
 			const card = findFeedCard(el);
 			if (card) return processFeedCard(card);
 			return null;
 		}
 
 		function queryFeedCards() {
-			const cards = [];
-			function walk(node) {
-				if (!node || node.nodeType !== 1) return;
-				if (node.matches?.(FEED_CARD)) cards.push(node);
-				for (const child of node.children || []) walk(child);
-				if (node.shadowRoot) walk(node.shadowRoot);
-			}
-			walk(document.documentElement);
-			return cards;
+			return [...globalThis.__veloceMedia.queryOpenRoots(document.documentElement, FEED_CARD)];
 		}
 
 		function watchFeedCard(card) {
@@ -494,12 +472,7 @@
 				}
 			};
 
-			window.addEventListener('popstate', onRoute);
-			window.navigation?.addEventListener('currententrychange', onRoute);
-			const push = history.pushState.bind(history);
-			const replace = history.replaceState.bind(history);
-			history.pushState = (...args) => { push(...args); onRoute(); };
-			history.replaceState = (...args) => { replace(...args); onRoute(); };
+			return globalThis.__veloceMedia.watchNavigation(onRoute);
 		}
 
 		function scan(watchBudgetRef) {
@@ -539,6 +512,7 @@
 
 		function handleMutationNodes(nodes) {
 			if (!isHost()) return false;
+			if (isWatchPage() && globalThis.__veloceMedia.hasAddedElement(nodes, playerChange)) processWatchPage();
 			for (const node of nodes) {
 				if (node.nodeType !== 1) continue;
 				if (node.matches?.(FEED_CARD)) watchFeedCard(node);
@@ -570,6 +544,7 @@
 			feedCardSelector: FEED_CARD,
 			isHost,
 			isWatchPage,
+			isPlayerPlaceholder: (element) => element?.matches?.(playerPlaceholder) === true,
 			canonicalUrl,
 			normalizeKey,
 			findFeedCard,

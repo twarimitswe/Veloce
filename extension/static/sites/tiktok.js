@@ -5,7 +5,8 @@
 // of the card, which breaks point hit-testing. See AGENTS.md "IG/TikTok overlays
 // block center".
 (function () {
-	const VIDEO_URL_RE = /\/@([^/]+)\/video\/(\d+)/;
+	const VIDEO_URL_RE = /^\/@([\w.]+)\/video\/(\d+)\/?$/;
+	const playerPlaceholder = '[data-e2e="browse-video"], [data-e2e="video-player"]';
 	const FEED_CARD =
 		'[data-e2e="recommend-list-item-container"], [data-e2e="explore-item"], ' +
 		'[data-e2e="user-post-item"], [data-e2e="search_video-item"], ' +
@@ -24,17 +25,16 @@
 			CARD_WATCH_ATTR,
 			BADGE_MARGIN_PX,
 			isNearViewport,
+			visiblePlayerRect,
 			shouldStartPrefetch: coreShouldStartPrefetch,
 			closeMenu,
 			resetScanStateDeep,
 			cardIo,
 			watchElement,
-			cardViewportScore,
 			eagerPrefetch,
 			setPrefetchFocus
 		} = ctx;
 
-		let scrollScanTimer = null;
 
 		function isHost() {
 			return /tiktok\.com/i.test(location.hostname);
@@ -137,16 +137,16 @@
 		function processVideoPage() {
 			if (!captureActive() || !isVideoPermalinkPage()) return null;
 			const url = canonicalUrl();
-			const video = document.querySelector('video');
-			if (!url || !video) return null;
+			if (!url) return null;
+			const anchor = [...document.querySelectorAll('video')].find((media) => !media.closest('aside, nav, header') && visiblePlayerRect(media)) ||
+				[...document.querySelectorAll(playerPlaceholder)].find((player) => visiblePlayerRect(player)) || document.documentElement;
 
 			const urlKey = normalizeBadgeKey(url);
-			if (!shouldAttemptBadge?.(urlKey, video)) return null;
-			if (video.getAttribute(SCANNED_ATTR) && badges.has(urlKey)) return url;
+			if (!shouldAttemptBadge?.(urlKey, anchor)) return null;
 
-			const placed = placeBadge(url, video, url, true);
+			const placed = placeBadge(url, anchor, url, true);
 			if (!placed) return null;
-			video.setAttribute(SCANNED_ATTR, '1');
+			anchor.setAttribute(SCANNED_ATTR, '1');
 			return url;
 		}
 
@@ -167,16 +167,6 @@
 			cardIo.observe(card);
 		}
 
-		function scanFeedCardsVisible() {
-			if (!captureActive() || !isHost()) return;
-			const cards = queryFeedCards()
-				.filter((card) => isNearViewport(card, BADGE_MARGIN_PX))
-				.sort((a, b) => cardViewportScore(a) - cardViewportScore(b));
-			for (const card of cards) {
-				watchFeedCard(card);
-				processFeedCard(card);
-			}
-		}
 
 		function scanFeedCards(watchBudgetRef) {
 			for (const card of queryFeedCards()) {
@@ -189,11 +179,6 @@
 			}
 		}
 
-		function scheduleScrollScan() {
-			if (!isHost()) return;
-			clearTimeout(scrollScanTimer);
-			scrollScanTimer = setTimeout(scanFeedCardsVisible, 120);
-		}
 
 		function resetCapture() {
 			closeMenu();
@@ -226,11 +211,7 @@
 				}
 			};
 
-			window.addEventListener('popstate', onRoute);
-			const push = history.pushState.bind(history);
-			const replace = history.replaceState.bind(history);
-			history.pushState = (...args) => { push(...args); onRoute(); };
-			history.replaceState = (...args) => { replace(...args); onRoute(); };
+			return globalThis.__veloceMedia.watchNavigation(onRoute);
 		}
 
 		function scan(watchBudgetRef) {
@@ -242,18 +223,12 @@
 				if (url) eagerPrefetch(url);
 			}
 			scanFeedCards(watchBudgetRef);
-			scanFeedCardsVisible();
-			return true;
-		}
-
-		function scanSubtree() {
-			if (!isHost()) return false;
-			scanFeedCardsVisible();
 			return true;
 		}
 
 		function handleMutationNodes(nodes) {
 			if (!isHost()) return false;
+			if (isVideoPermalinkPage() && globalThis.__veloceMedia.hasAddedElement(nodes, playerPlaceholder + ', video')) processVideoPage();
 			for (const node of nodes) {
 				if (node.nodeType !== 1) continue;
 				if (node.matches?.(FEED_CARD)) watchFeedCard(node);
@@ -263,7 +238,6 @@
 					}
 				}
 			}
-			scanFeedCardsVisible();
 			return true;
 		}
 
@@ -283,6 +257,11 @@
 			id: 'tiktok',
 			feedCardSelector: FEED_CARD,
 			isHost,
+			isPlayerPlaceholder: (element) => element?.matches?.(playerPlaceholder) === true,
+			isElementForeground(element) {
+				if (element === document.documentElement) return isVideoPermalinkPage();
+				return element.matches(playerPlaceholder) ? !!visiblePlayerRect(element) : null;
+			},
 			canonicalUrl,
 			normalizeKey,
 			findFeedCard,
@@ -294,11 +273,9 @@
 			processMediaElement,
 			watchFeedCard,
 			scan,
-			scanSubtree,
 			handleMutationNodes,
 			getWatchBudget,
 			getScanDebounceMs,
-			scheduleScrollScan,
 			resetCapture,
 			hookNavigation,
 			onSpaNavigation,

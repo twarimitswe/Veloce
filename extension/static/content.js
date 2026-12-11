@@ -15,6 +15,7 @@
 	}
 	window.__veloceContentSession = contentSession;
 	const teardownFns = [];
+	const { normalizeFormatUrl, mediaFormat, sanitizeName, urlLeaf, fileExtension, siteId, watchNavigation, hostIs } = globalThis.__veloceMedia;
 	const { browserOwnsDownload, driveFileId } = globalThis.__veloceBrowserDownloads;
 
 	// Debug logging removed
@@ -22,41 +23,37 @@
 	// Page hook is injected via manifest MAIN-world content_script — no backup <script> tag.
 
 	const FILE_EXT = /\.(mp4|mkv|webm|avi|mov|m4v|mp3|wav|flac|ogg|m4a|zip|rar|7z|tar|gz|bz2|pdf|png|jpe?g|gif|webp|svg|docx?|xlsx?|pptx?|csv|json|xml|iso)(\?|#|$)/i;
-	const PLAYER_FILE_EXT = /\.(?:mp4|m4v|webm|ogv|mov|mkv|mp3|m4a|ogg|opus|wav|flac)$/i;
-	const PLAYER_MIME_EXTENSIONS = new Map([
-		['video/mp4', '.mp4'], ['video/webm', '.webm'], ['video/ogg', '.ogv'],
-		['video/quicktime', '.mov'], ['video/x-matroska', '.mkv'],
-		['audio/mp4', '.m4a'], ['audio/webm', '.webm'], ['audio/mpeg', '.mp3'],
-		['audio/ogg', '.ogg'], ['audio/opus', '.opus'], ['audio/wav', '.wav'],
-		['audio/flac', '.flac']
-	]);
-	const STREAM_MIME_TYPES = new Set(['application/vnd.apple.mpegurl', 'application/x-mpegurl', 'application/dash+xml']);
 	const encryptedPlayers = new WeakSet();
-	const VIDEO_SITES = /youtube\.com|youtu\.be|instagram\.com|tiktok\.com|twitter\.com|x\.com|vimeo\.com|facebook\.com|twitch\.tv/i;
+	const VIDEO_DOMAINS = ['youtube.com', 'youtu.be', 'instagram.com', 'tiktok.com', 'twitter.com', 'x.com', 'vimeo.com', 'facebook.com', 'twitch.tv'];
+	const isVideoHost = (host) => VIDEO_DOMAINS.some((domain) => hostIs(host, domain));
 	const CDN_IMAGE = /fbcdn\.net|cdninstagram\.com/i;
 	const CARD_WATCH_ATTR = 'data-veloce-card-watch';
 
 	/** Site handlers — see extension/static/sites/*.js */
-	let siteHandlers = [];
+	let activeSite = null;
+	let navigationCleanup;
 	let yt = null;
 	let ig = null;
 	let omni = null;
 	let mf = null;
-	let tt = null;
 	let od = null;
 	let gd = null;
 	let anikoto = null;
 
 	function initSiteHandlers(ctx) {
-		siteHandlers = window.__veloceCreateSiteHandlers?.(ctx) || [];
-		yt = siteHandlers.find((h) => h.id === 'youtube') || null;
-		ig = siteHandlers.find((h) => h.id === 'instagram') || null;
-		omni = siteHandlers.find((h) => h.id === 'omnisave') || null;
-		mf = siteHandlers.find((h) => h.id === 'mediafire') || null;
-		tt = siteHandlers.find((h) => h.id === 'tiktok') || null;
-		od = siteHandlers.find((h) => h.id === 'opendrive') || null;
-		gd = siteHandlers.find((h) => h.id === 'googledrive') || null;
-		anikoto = siteHandlers.find((h) => h.id === 'anikoto') || null;
+		navigationCleanup?.();
+		activeSite?.disconnect?.();
+		activeSite = window.__veloceCreateSiteHandler(ctx);
+		const handler = (id) => activeSite?.id === id ? activeSite : null;
+		yt = handler('youtube');
+		ig = handler('instagram');
+		omni = handler('omnisave');
+		mf = handler('mediafire');
+		od = handler('opendrive');
+		gd = handler('googledrive');
+		anikoto = handler('anikoto');
+		activeSite?.onInit?.();
+		navigationCleanup = activeSite?.hookNavigation?.();
 	}
 
 	function isYoutubeHost() { return !!yt?.isHost?.(); }
@@ -260,12 +257,9 @@
 	function formatsFromDownloadAnchor(anchor) {
 		const href = anchor?.href;
 		if (!href || !isHttpUrl(href)) return null;
-		let originalName = 'download';
-		try {
-			originalName = decodeURIComponent(new URL(href).pathname.split('/').filter(Boolean).pop() || originalName);
-		} catch { /* Use the download label if the URL is not a filename. */ }
+		const originalName = urlLeaf(href) || 'download';
 		let fileName = anchor.getAttribute('download') || originalName;
-		const extension = /\.[a-z0-9]{1,12}$/i;
+		const extension = fileExtension;
 		if (!extension.test(fileName)) fileName += extension.exec(originalName)?.[0] || '';
 		const ext = extension.exec(fileName)?.[0] || '';
 		const dot = ext ? fileName.length - ext.length : -1;
@@ -289,18 +283,10 @@
 	function directPlayerFormats(element, resolvedUrl) {
 		if (!isPlayerAnchor(element)) return null;
 		const { url: source, mime } = playerSource(element);
-		if (!source || (resolvedUrl && resolvedUrl !== source) || browserOwnsDownload(source) ||
-			STREAM_MIME_TYPES.has(mime) || isManifestFormat({ url: source })) return null;
-		const parsed = URL.parse(source);
-		if (!parsed || !/^https?:$/.test(parsed.protocol)) return null;
-		if (PLAYER_FILE_EXT.test(parsed.pathname)) return formatsFromDownloadAnchor({ href: source, getAttribute: () => null });
-		const ext = PLAYER_MIME_EXTENSIONS.get(mime);
-		if (!ext || /\.[a-z0-9]{1,12}$/i.test(parsed.pathname)) return null;
-		const name = document.title.trim() || (element.tagName === 'AUDIO' ? 'Audio' : 'Video');
-		return formatsFromDownloadAnchor({
-			href: source,
-			getAttribute: () => name.toLowerCase().endsWith(ext) ? name : name + ext
-		});
+		if (!source || (resolvedUrl && normalizeBadgeKey(resolvedUrl) !== normalizeBadgeKey(source)) ||
+			browserOwnsDownload(source) || isManifestFormat({ url: source })) return null;
+		const format = mediaFormat(source, mime);
+		return format?.kind === 'direct' ? [format] : null;
 	}
 
 	const INTERCEPT_MEDIA_EXT = /\.(mp4|mkv|webm|avi|mov|m4v|mp3|wav|flac|ogg|m4a|zip|rar|7z|tar|gz|bz2|pdf|png|jpe?g|gif|webp|svg|iso)(\?|#|$)/i;
@@ -338,14 +324,11 @@
 	function resolveDownloadUrl(raw, anchor) {
 		if (!raw) return null;
 
-		for (const h of siteHandlers) {
-			if (!h.isHost?.() || !h.resolveDownloadUrl) continue;
-			const resolved = h.resolveDownloadUrl(raw, anchor);
-			if (resolved) return resolved;
-		}
+		const resolved = activeSite?.resolveDownloadUrl?.(raw, anchor);
+		if (resolved) return resolved;
 
 		if (isBrowserOnlyUrl(raw)) {
-			if (!VIDEO_SITES.test(location.hostname)) return null;
+			if (!isVideoHost(location.hostname)) return null;
 			const post = anchor ? findPostUrl(anchor) : null;
 			if (post) return post;
 			const ytUrl = canonicalYoutubeUrl();
@@ -367,7 +350,7 @@
 		try {
 			const u = new URL(url);
 			if (/mediafire\.com/i.test(u.hostname) && /\/file\//i.test(u.pathname)) return true;
-			if (!VIDEO_SITES.test(u.hostname)) return false;
+			if (!isVideoHost(u.hostname)) return false;
 			if (FILE_EXT.test(u.pathname)) return false;
 			if (/googlevideo\.com/i.test(u.hostname)) return false;
 			return true;
@@ -421,22 +404,7 @@
 
 	/** Canonical cache key — must match backend/background normalizeFormatUrl. */
 	function normalizeBadgeKey(url) {
-		for (const h of siteHandlers) {
-			if (!h.normalizeKey) continue;
-			const key = h.normalizeKey(url);
-			if (key) return key;
-		}
-		try {
-			const u = new URL(url);
-			u.hash = '';
-			if (VIDEO_SITES.test(u.hostname) && /\/(p|reels?|tv)\//.test(u.pathname)) {
-				const p = u.pathname.replace(/\/reels\//i, '/reel/').replace(/\/+$/, '');
-				return `${u.origin}${p}`;
-			}
-			return `${u.origin}${u.pathname}${u.search}`;
-		} catch {
-			return url;
-		}
+		return normalizeFormatUrl(url);
 	}
 
 	/** One badge per feed card / post — not per carousel slide or nested media node. */
@@ -454,13 +422,10 @@
 		const semantic = anchor.closest('article, [role="article"], [data-testid="tweet"]');
 		if (semantic) return semantic;
 
-		for (const h of siteHandlers) {
-			if (!h.isHost?.() || !h.findBadgeRoot) continue;
-			const root = h.findBadgeRoot(anchor);
-			if (root) return root;
-		}
+		const siteRoot = activeSite?.findBadgeRoot?.(anchor);
+		if (siteRoot) return siteRoot;
 
-		if (VIDEO_SITES.test(location.hostname)) {
+		if (isVideoHost(location.hostname)) {
 			let node = anchor;
 			let candidate = anchor;
 			for (let i = 0; i < 18 && node; i++) {
@@ -658,6 +623,31 @@
 		.batch-review-range { margin: 0 10px 6px; padding: 5px; font-size: 12px; }
 		.batch-review-range label { display: block; padding: 3px; cursor: pointer; }
 		.batch-review button:disabled { opacity: 0.5; cursor: default; }
+		.batch-review-field { display: grid; gap: 5px; padding: 6px 10px; font-size: 12px; }
+		.batch-review-field[hidden] { display: none; }
+		.batch-review-field input, .batch-review-field select {
+			box-sizing: border-box;
+			min-width: 0;
+			width: 100%;
+			padding: 6px;
+			font: inherit;
+			color: #fff;
+			background: #000d1f;
+			border: 1px solid rgba(255,255,255,0.5);
+		}
+		.batch-review-footer { display: flex; }
+		.batch-review-path {
+			margin: 4px 0;
+			padding: 4px 8px;
+			border: 0;
+			background: transparent;
+			color: inherit;
+			font: inherit;
+			text-decoration: underline;
+			text-align: left;
+			overflow-wrap: anywhere;
+			cursor: pointer;
+		}
 	`;
 	shadow.appendChild(style);
 
@@ -730,27 +720,38 @@
 
 	function suspendCapture() {
 		stopCaptureObservation();
-		anikoto?.disconnect();
+		activeSite?.disconnect?.();
+		activeSite?.reset?.();
+		setNetworkCapture(false);
 		closeMenu();
 		for (const key of [...badgeKeys]) removeBadge(key);
-		document.querySelectorAll(`[${WATCH_ATTR}], [${SCANNED_ATTR}]`).forEach((el) => {
+		for (const el of watchedElements) {
 			try { mediaIo.unobserve(el); } catch { /* ignore */ }
 			el.removeAttribute(WATCH_ATTR);
 			el.removeAttribute(SCANNED_ATTR);
-		});
+		}
+		watchedElements.clear();
+		resetScanStateDeep(document.documentElement);
 	}
 
 	function resumeCapture() {
 		if (!captureActive()) return;
-		captureObserver?.observe(document.documentElement, {
+		observeRoot(document.documentElement);
+		setNetworkCapture(activeSite?.id === 'catchall');
+		scan();
+	}
+
+	function observeRoot(root) {
+		captureObserver?.observe(root, {
 			childList: true,
 			subtree: true,
+			attributes: ['catchall', 'mediafire', 'opendrive', 'anikoto', 'googledrive'].includes(activeSite?.id),
+			...(activeSite?.id === 'catchall' ? { attributeFilter: ['src', 'href', 'download', 'type'] } : {}),
 			...(mf?.isHost?.() ? { attributeFilter: ['href', 'hidden', 'style', 'class'] } : {}),
 			...(od?.isHost?.() ? { attributeFilter: ['src'] } : {}),
 			...(anikoto?.isHost() ? { attributeFilter: ['src'] } : {}),
 			...(gd?.isHost?.() ? { attributeFilter: ['aria-label', 'data-tooltip', 'aria-disabled', 'disabled', 'src'] } : {})
 		});
-		scan();
 	}
 
 	function syncForegroundState(active) {
@@ -845,13 +846,13 @@
 	}
 
 	function isSocialFeedPage() {
-		if (!VIDEO_SITES.test(location.hostname)) return false;
+		if (!isVideoHost(location.hostname)) return false;
 		if (isDedicatedMediaPage()) return false;
 		return !/\/(p|reel|tv)\/[^/?#]+/.test(location.pathname);
 	}
 
 	function isDedicatedMediaPage() {
-		if (!VIDEO_SITES.test(location.hostname) && !/mediafire\.com/i.test(location.hostname)) return false;
+		if (!isVideoHost(location.hostname) && !/mediafire\.com/i.test(location.hostname)) return false;
 		if (/mediafire\.com/i.test(location.hostname) && /\/file\/[^/]+\/[^/]+/i.test(location.pathname)) {
 			return true;
 		}
@@ -862,12 +863,7 @@
 	}
 
 	function shouldBadgeMediaElement(el) {
-		for (const h of siteHandlers) {
-			if (!h.isHost?.() || !h.shouldBadgeElement) continue;
-			const ok = h.shouldBadgeElement(el);
-			if (ok === false) return false;
-		}
-		return true;
+		return activeSite?.shouldBadgeElement?.(el) !== false;
 	}
 
 	/** Primary modal player — largest visible video dialog (main reel, not DM sidebar). */
@@ -987,7 +983,7 @@
 
 	function isPlayerAnchor(element) {
 		return /^(?:VIDEO|AUDIO|IFRAME)$/.test(element?.tagName ?? '') ||
-			(anikoto?.isHost() && anikoto.isPlayerPlaceholder(element));
+			activeSite?.isPlayerPlaceholder?.(element) === true;
 	}
 
 	function* playerClippingAncestors(element) {
@@ -1042,11 +1038,8 @@
 	function isElementForeground(el, cachedOverlay) {
 		if (!el?.isConnected) return false;
 
-		for (const h of siteHandlers) {
-			if (!h.isHost?.() || !h.isElementForeground) continue;
-			const siteFg = h.isElementForeground(el);
-			if (siteFg !== null && siteFg !== undefined) return siteFg;
-		}
+		const siteFg = activeSite?.isElementForeground?.(el);
+		if (siteFg != null) return siteFg;
 
 		const tag = el.tagName?.toLowerCase();
 		if (!isPlayerAnchor(el) && tag !== 'a') return false;
@@ -1085,6 +1078,8 @@
 	function shouldReanchorBadge(entry, newAnchor) {
 		if (!newAnchor?.isConnected) return false;
 		if (!entry.anchor?.isConnected) return true;
+		if (!isElementForeground(newAnchor)) return false;
+		if (entry.anchor === document.documentElement || (isPlayerAnchor(newAnchor) && !isPlayerAnchor(entry.anchor))) return true;
 		const newScore = mediaDisplayScore(newAnchor);
 		const oldScore = mediaDisplayScore(entry.anchor);
 		if (newScore > oldScore * 1.15) return true;
@@ -1120,22 +1115,14 @@
 	}
 
 	function shouldPrefetchUrl(url) {
-		for (const h of siteHandlers) {
-			if (!h.shouldPrefetchUrl) continue;
-			const r = h.shouldPrefetchUrl(url);
-			if (r === false) return false;
-		}
-		return true;
+		return activeSite?.shouldPrefetchUrl?.(url) !== false;
 	}
 
 	/** Start format prefetch when a badge is placed — YouTube always (badge is already near viewport). */
 	function shouldStartPrefetch(resolvedUrl, anchor) {
 		if (!shouldPrefetchUrl(resolvedUrl)) return false;
-		for (const h of siteHandlers) {
-			if (!h.isHost?.() || !h.shouldStartPrefetch) continue;
-			const r = h.shouldStartPrefetch(resolvedUrl, anchor);
-			if (r !== null && r !== undefined) return r;
-		}
+		const decision = activeSite?.shouldStartPrefetch?.(resolvedUrl, anchor);
+		if (decision != null) return decision;
 		return isNearViewport(anchor, PREFETCH_MARGIN_PX);
 	}
 
@@ -1216,12 +1203,20 @@
 	}
 	syncInjectCoordinatorState.lastOnline = null;
 
+	function setNetworkCapture(active) {
+		document.documentElement?.toggleAttribute('data-veloce-capture-media', active);
+	}
+
 	function setupInjectBridge() {
 		window.addEventListener('message', (e) => {
 			if (e.source !== window || !e.data) return;
 			const data = e.data;
 			if (data.source === 'veloce-page-hook' && data.type === 'VELOCE_HOOK_LOG') {
 				if (data.important) interceptLog(`page hook: ${data.step}`, data.detail);
+				return;
+			}
+			if (data.source === 'veloce-page-hook' && data.type === 'VELOCE_MEDIA_RESOURCE' && captureActive()) {
+				activeSite?.receiveResource?.(data.url, data.mime);
 				return;
 			}
 			if (data.source === 'veloce-page-hook' && data.type === 'VELOCE_DOWNLOAD_LINKS') {
@@ -1363,6 +1358,7 @@
 			node.removeAttribute(SCANNED_ATTR);
 			node.removeAttribute?.(CARD_WATCH_ATTR);
 			try { mediaIo.unobserve(node); } catch { /* ignore */ }
+				watchedElements.delete(node);
 			try { igCardIo.unobserve(node); } catch { /* ignore */ }
 			node.querySelectorAll?.('video, audio, a[href]').forEach((child) => {
 				child.removeAttribute(SCANNED_ATTR);
@@ -1410,6 +1406,8 @@
 
 	document.addEventListener('click', (event) => {
 		if (!openMenu || clickTargetsVeloceUi(event)) return;
+		// Anikoto can select a player server while its quality review is open.
+		if (!event.isTrusted && openMenu.classList.contains('batch-review')) return;
 		closeMenu();
 		event.preventDefault();
 		event.stopImmediatePropagation();
@@ -1481,6 +1479,10 @@
 	function layoutRectForEntry(entry) {
 		const anchor = entry.anchor;
 		if (!anchor?.isConnected) return null;
+		if (anchor === document.documentElement) return {
+			left: 0, top: 12, right: window.innerWidth - 12, bottom: window.innerHeight,
+			width: window.innerWidth - 12, height: window.innerHeight - 12
+		};
 		const tag = anchor.tagName?.toLowerCase();
 		if (isPlayerAnchor(anchor)) return visiblePlayerRect(anchor);
 		if (gd?.isHost?.() && gd.isElementForeground(anchor) === true) {
@@ -1572,7 +1574,8 @@
 		if (event.target?.tagName === 'IFRAME') {
 			if (od?.isHost?.()) od.processFrame(event.target);
 			if (gd?.isHost?.()) gd.handleMutationNodes([event.target]);
-			if (directPlayerFormats(event.target)) watchElement(event.target);
+			if (activeSite?.id === 'catchall') processMediaElement(event.target);
+			else if (directPlayerFormats(event.target)) watchElement(event.target);
 		}
 		scheduleBadgeLayout();
 	}, true);
@@ -1650,10 +1653,14 @@
 				}
 			} catch { /* ignore */ }
 			const currentAnchor = badges.get(badgeKey)?.anchor || anchor;
-			openFormatMenu(resolvedUrl, currentAnchor, el, mf?.formatsForAnchor?.(currentAnchor) || directPlayerFormats(currentAnchor, resolvedUrl));
+			openFormatMenu(resolvedUrl, currentAnchor, el, mf?.formatsForAnchor?.(currentAnchor) ||
+				activeSite?.preloadedFormats?.(resolvedUrl, currentAnchor) || directPlayerFormats(currentAnchor, resolvedUrl) ||
+				(currentAnchor.matches?.('a[href]') && (currentAnchor.hasAttribute('download') || FILE_EXT.test(currentAnchor.href))
+					? formatsFromDownloadAnchor(currentAnchor) : null));
 		});
 		el.addEventListener('mouseenter', () => {
-			if (!activate && !directPlayerFormats(anchor, resolvedUrl) && shouldStartPrefetch(resolvedUrl, anchor)) eagerPrefetch(resolvedUrl);
+			const directAnchor = anchor.matches?.('a[href]') && (anchor.hasAttribute('download') || FILE_EXT.test(anchor.href));
+			if (!activate && !directAnchor && !directPlayerFormats(anchor, resolvedUrl) && shouldStartPrefetch(resolvedUrl, anchor)) eagerPrefetch(resolvedUrl);
 		}, { passive: true });
 
 		shadow.appendChild(el);
@@ -1683,7 +1690,7 @@
 		menu.setAttribute('aria-modal', 'true');
 	}
 
-	function openBatchDialog(heading) {
+	function openBatchDialog(heading, back) {
 		closeMenu();
 		const menu = document.createElement('div');
 		menu.className = 'menu batch-review';
@@ -1695,12 +1702,23 @@
 		cancel.className = 'menu-close';
 		cancel.textContent = 'Cancel';
 		cancel.addEventListener('click', closeMenu);
-		menu.append(title, cancel);
+		const footer = document.createElement('div');
+		footer.className = 'batch-review-footer';
+		if (back) {
+			const previous = document.createElement('button');
+			previous.className = 'menu-close';
+			previous.type = 'button';
+			previous.textContent = 'Back';
+			previous.addEventListener('click', back);
+			footer.appendChild(previous);
+		}
+		footer.appendChild(cancel);
+		menu.append(title, footer);
 		shadow.appendChild(menu);
 		openMenu = menu;
 		positionMenu(menu);
 		cancel.focus({ preventScroll: true });
-		return { menu, cancel, isOpen: () => openMenu === menu, close: closeMenu };
+		return { menu, footer, isOpen: () => openMenu === menu, close: closeMenu };
 	}
 
 	function showLoadingStatus(menu, closeBtn) {
@@ -1817,7 +1835,7 @@
 		return (name?.[1] ?? name?.[2] ?? '').trim();
 	}
 
-	function reviewDownload(menu, closeBtn, fmt, url, anchor) {
+	function reviewDownload(menu, closeBtn, fmt, url, anchor, immediate = false) {
 		menu.querySelectorAll('.menu-item, .menu-status').forEach((element) => element.remove());
 		const title = menu.querySelector('.menu-title');
 		title.textContent = 'Review download';
@@ -1873,7 +1891,7 @@
 		fileUrl?.searchParams.forEach((_value, name) => {
 			if (/^(?:sig(?:nature|n)?|token|auth|expires?|key|uuid|at|confirm|x-amz-|x-goog-)/i.test(name)) signed = true;
 		});
-		if (fmt.kind === 'direct' && !fmt.browserDownload && fmt.source !== 'mediafire' && !manifest &&
+		if (!immediate && fmt.kind === 'direct' && !fmt.browserDownload && fmt.source !== 'mediafire' && !manifest &&
 			fileUrl?.origin === location.origin && !signed) {
 			menu.tabIndex = -1;
 			menu.focus({ preventScroll: true });
@@ -1931,8 +1949,11 @@
 			}
 			const browserFormat = fmt.source === 'mediafire' && mf?.formatsForAnchor?.(anchor)?.[0];
 			const payload = {
-				url: fmt.coordinatorLink?.sourceUrl || fmt.streamUrl || sourceUrl,
-				directUrl: fmt.coordinatorLink?.directUrl || browserFormat?.url || (!manifest && fmt.url ? fmt.url : undefined),
+				url: normalizeFormatUrl(fmt.coordinatorLink?.sourceUrl || fmt.streamUrl ||
+					(fmt.kind === 'manifest' && fmt.url === url ? fmt.url : sourceUrl)),
+				directUrl: manifest ? undefined : fmt.coordinatorLink?.directUrl || browserFormat?.url || fmt.url || undefined,
+				source: fmt.source || (activeSite?.id === 'catchall' ? 'generic' : activeSite?.id),
+				formatKind: manifest ? 'manifest' : fmt.kind,
 				mediafireBrowserLink: !!browserFormat,
 				pageUrl,
 				referer: fmt.referer || pageUrl,
@@ -1956,6 +1977,7 @@
 			});
 		};
 
+		if (immediate) startWithVeloce(proceed);
 		proceed.addEventListener('click', (event) => {
 			event.stopPropagation();
 			if (!fmt.browserDownload) {
@@ -1995,10 +2017,32 @@
 		}
 	}
 
+	function displayName(url, anchor, rows) {
+		const explicit = rows?.length === 1 ? rows[0].fileName : null;
+		const card = findBadgeRoot(anchor);
+		const cardTitle = card && globalThis.__veloceMedia.queryOpenRoots(card, '#video-title, h1, h2, h3, [data-testid="tweetText"]').next().value;
+		const pageTitle = url && normalizeBadgeKey(url) === normalizeBadgeKey(location.href);
+		const pageOwnsMedia = anchor?.matches?.('video, audio, iframe') || pageTitle;
+		const values = [explicit, anchor?.getAttribute?.('download'), cardTitle?.textContent,
+			activeSite?.extractMediaName?.(url, anchor), anchor?.getAttribute?.('title'),
+			anchor?.getAttribute?.('aria-label'),
+			pageOwnsMedia && document.querySelector('meta[property="og:title"]')?.content,
+			pageOwnsMedia && document.title, urlLeaf(url)];
+		return values.filter(Boolean).map(sanitizeName).find((name) =>
+			name && !/^(?:download|videoplayback|watch|view|[a-f0-9-]{32,})(?:\.[\w]+)?$/i.test(name))?.slice(0, 180) || 'Media download';
+	}
+
 	function showFormatsInMenu(menu, closeBtn, formats, url, loading, anchor) {
 		loading?.stop();
-		const named = applyInstagramPageNames(formats, url);
-		if (named.length === 1 && named[0].kind === 'direct') {
+		const stem = (menu.dataset.fileStem || displayName(url, anchor, formats)).replace(fileExtension, '');
+		const named = formats.map((format) => {
+			if (format.fileName && (format.browserDownload || format.kind === 'direct' || !menu.dataset.fileStem)) return format;
+			const quality = /\b(?:\d{3,4}p|\d{2,3}kbps|best|audio|stream)\b/i.exec(format.label || '')?.[0];
+			const suffix = format.ext ? '.' + format.ext.replace(/^\./, '') : '';
+			return { ...format, fileName: stem + (quality ? '_' + quality : '') + suffix };
+		});
+		if (named.length === 1 && named[0].kind === 'direct' &&
+			(named[0].browserDownload || nativeDownloadChoices.has(menu) || named[0].source === 'mediafire')) {
 			reviewDownload(menu, closeBtn, named[0], url, anchor);
 			return;
 		}
@@ -2016,35 +2060,13 @@
 					fmt.action();
 					return;
 				}
-				reviewDownload(menu, closeBtn, fmt, url, anchor);
+				reviewDownload(menu, closeBtn, fmt, url, anchor, !fmt.browserDownload);
 			});
 			menu.insertBefore(button, closeBtn);
 		}
 	}
 
-	/**
-	 * Instagram badges resolve /p|/reel|/stories URLs (see sites/instagram.js) but yt-dlp
-	 * labels are often "Video by user". Prefer live page name: og:title / twitter /
-	 * description / article caption — same DOM surfaces the badge already uses.
-	 */
-	function applyInstagramPageNames(formats, postUrl) {
-		if (!ig?.extractMediaName || !formats?.length || !isInstagramHost()) return formats;
-		const stem = ig.extractMediaName(postUrl || location.href);
-		if (!stem || stem === 'instagram') return formats;
-		interceptLog('step H0: Instagram page name', { stem, postUrl });
-		return formats.map((fmt) => {
-			const ext = fmt.ext || '.mp4';
-			const parts = String(fmt.label || '').split(' — ');
-			const rest = parts.length > 1 ? parts.slice(1).join(' — ') : ext.replace(/^\./, '');
-			return {
-				...fmt,
-				label: `${stem} — ${rest}`,
-				fileName: `${stem}${ext}`
-			};
-		});
-	}
 
-	/** Playlist pages: settings-driven download only — no per-track format list. */
 	function openPlaylistOnlyMenu(pageUrl, badgeEl) {
 		closeMenu();
 		const menu = document.createElement('div');
@@ -2072,7 +2094,7 @@
 		appendPlaylistDownloadOption(menu, closeBtn, pageUrl);
 	}
 
-	function openFormatMenu(resolvedUrl, anchor, _badgeEl, preloadedFormats, nativeLink) {
+	function openFormatMenu(resolvedUrl, anchor, _badgeEl, preloadedFormats, nativeLink, mediaTitle) {
 		const pageUrl = location.href.split('#')[0];
 		const url = resolvedUrl || resolveDownloadUrl(anchor?.currentSrc || anchor?.src || anchor?.href, anchor);
 		closeMenu();
@@ -2089,7 +2111,8 @@
 
 		const title = document.createElement('div');
 		title.className = 'menu-title';
-		title.textContent = 'Select format';
+		title.textContent = mediaTitle || displayName(url, anchor, preloadedFormats);
+		menu.dataset.fileStem = title.textContent;
 		menu.appendChild(title);
 
 		const closeBtn = document.createElement('button');
@@ -2155,6 +2178,11 @@
 
 		const finishWithFormats = (formats, fromCache = false) => {
 			if (epoch !== menuEpoch || !openMenu || pendingMenuUrl !== badgeKey) return;
+			if (title.textContent === 'Media download') {
+				title.textContent = displayName(url, anchor, formats);
+				menu.dataset.fileStem = title.textContent;
+				menu.setAttribute('aria-label', title.textContent);
+			}
 			interceptLog('step H: formats ready', { badgeKey, count: formats?.length ?? 0, fromCache });
 			if (formats?.length) storeFormats(url, formats);
 			if (fromCache) loading.setInstant();
@@ -2212,7 +2240,7 @@
 				if (ytWatch !== null && ytWatch !== undefined) return ytWatch;
 			}
 			// Feed pages: video nodes resolve the same post URL — skip link observers.
-			if (VIDEO_SITES.test(location.hostname) && /\/(p|reel|tv)\//.test(href)) {
+			if (isVideoHost(location.hostname) && /\/(p|reel|tv)\//.test(href)) {
 				return !isSocialFeedPage();
 			}
 			return a.hasAttribute('download') || FILE_EXT.test(href);
@@ -2226,6 +2254,7 @@
 			if (!node || node.nodeType !== 1) return;
 			if (node.hasAttribute?.(WATCH_ATTR) || node.hasAttribute?.(SCANNED_ATTR) || node.hasAttribute?.(CARD_WATCH_ATTR)) {
 				try { mediaIo.unobserve(node); } catch { /* ignore */ }
+				watchedElements.delete(node);
 				try { cardIo.unobserve(node); } catch { /* ignore */ }
 				try { igCardIo.unobserve(node); } catch { /* ignore */ }
 				node.removeAttribute(WATCH_ATTR);
@@ -2243,7 +2272,7 @@
 			if (!captureActive()) return;
 			for (const entry of entries) {
 				if (!entry.isIntersecting) continue;
-				yt?.processFeedCard?.(entry.target);
+				activeSite?.processFeedCard?.(entry.target);
 			}
 		},
 		{ rootMargin: `${BADGE_MARGIN_PX}px`, threshold: 0.01 }
@@ -2267,18 +2296,19 @@
 		if (!shouldBadgeMediaElement(el)) return null;
 		if (el.mediaKeys || encryptedPlayers.has(el)) return null;
 
-		for (const h of siteHandlers) {
-			if (!h.isHost?.() || !h.processMediaElement) continue;
-			const siteResult = h.processMediaElement(el);
-			if (siteResult) return siteResult;
-		}
+		const siteResult = activeSite?.processMediaElement?.(el);
+		if (siteResult || activeSite?.id === 'catchall') return siteResult;
+		return processDirectLink(el);
+	}
+
+	function processDirectLink(el) {
 
 		const tag = el.tagName;
 		let anchor = el;
 		const player = tag === 'A' ? null : playerSource(el);
 		let rawUrl = tag === 'A' ? el.href : (player.url || '');
 		let url = rawUrl ? resolveDownloadUrl(rawUrl, anchor) : null;
-		if (player && (STREAM_MIME_TYPES.has(player.mime) || isManifestFormat({ url: player.url }))) {
+		if (player && (mediaFormat(player.url, player.mime)?.kind === 'manifest' || isManifestFormat({ url: player.url }))) {
 			url = location.href.split('#')[0];
 		}
 
@@ -2302,7 +2332,7 @@
 				if (key !== urlKey && badge.anchor === el) removeBadge(key);
 			}
 		}
-		if (!url) return null;
+		if (!url || siteContext.isTrapUrl(url)) return null;
 		if (!shouldAttemptBadge(urlKey, anchor)) return null;
 		if (el !== anchor && !shouldAttemptBadge(urlKey, el)) return null;
 		if (anchor.getAttribute(SCANNED_ATTR) && badges.has(urlKey)) return url;
@@ -2310,7 +2340,8 @@
 		const overlay = findMediaOverlay();
 		if (overlay && !overlay.contains(el) && !overlay.contains(anchor)) return null;
 
-		const startPrefetch = !directPlayerFormats(anchor, url) && shouldStartPrefetch(url, anchor);
+		const directLink = tag === 'A' && (el.hasAttribute('download') || FILE_EXT.test(el.href));
+		const startPrefetch = !directLink && !directPlayerFormats(anchor, url) && shouldStartPrefetch(url, anchor);
 		const placed = placeBadge(url, anchor, rawUrl || url, startPrefetch);
 		if (!placed) return null;
 
@@ -2321,28 +2352,31 @@
 	}
 
 	let watchBudget = 80;
+	const watchedElements = new Set();
 
 	function watchElement(el) {
-		if (!captureActive() || !el || el.getAttribute(WATCH_ATTR) || watchBudget <= 0) return;
+		if (!captureActive() || watchBudget <= 0) return false;
+		if (!el || el.getAttribute(WATCH_ATTR)) return true;
 		const tag = el.tagName;
 		if (tag === 'A') {
-			if (!shouldWatchLink(el)) return;
+			if (!shouldWatchLink(el)) return true;
 		} else if (tag === 'IFRAME') {
-			if (!directPlayerFormats(el)) return;
+			if (!directPlayerFormats(el) && activeSite?.id !== 'catchall') return true;
 		} else if (tag !== 'VIDEO' && tag !== 'AUDIO') {
-			return;
+			return true;
 		}
 		watchBudget--;
 		el.setAttribute(WATCH_ATTR, '1');
+		watchedElements.add(el);
 		mediaIo.observe(el);
 		if (isNearViewport(el, BADGE_MARGIN_PX)) processMediaElement(el);
+		return true;
 	}
 
 	function scanSubtree(root) {
 		if (!captureActive() || !root) return;
-		for (const h of siteHandlers) {
-			if (h.isHost?.() && h.scanSubtree?.()) return;
-		}
+		if (activeSite?.scanSubtree?.(root)) return;
+
 		if (root.nodeType === 1) watchElement(root);
 		if (watchBudget <= 0) return;
 		const candidates = root.querySelectorAll?.(
@@ -2368,15 +2402,8 @@
 	function scan() {
 		if (!captureActive()) return;
 		pruneBadges();
-		watchBudget = 80;
-		for (const h of siteHandlers) {
-			const budget = h.getWatchBudget?.();
-			if (budget != null) watchBudget = budget;
-		}
-		const budgetRef = { value: watchBudget };
-		for (const h of siteHandlers) {
-			if (h.isHost?.() && h.scan?.(budgetRef)) return;
-		}
+		watchBudget = activeSite?.getWatchBudget?.() ?? 80;
+		if (activeSite?.scan?.({ value: watchBudget })) return;
 		scanSubtree(document.documentElement);
 	}
 
@@ -2400,7 +2427,7 @@
 		if (!href || !isHttpUrl(href) || browserOwnsDownload(href) || e.defaultPrevented || e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
 		if (!a.hasAttribute('download') && !FILE_EXT.test(href)) return;
 
-		if (!coordinatorOnline) return;
+		if (!captureActive() || !coordinatorOnline || siteContext.isTrapUrl(href)) return;
 		interceptLog('step 1: <a> link click intercepted', { href, download: a.hasAttribute('download'), isTrusted: e.isTrusted });
 		e.preventDefault();
 		e.stopPropagation();
@@ -2423,25 +2450,23 @@
 	function scheduleScan() {
 		if (!captureActive()) return;
 		if (scanTimer !== null) return;
-		let debounceMs = 200;
-		for (const h of siteHandlers) {
-			const ms = h.getScanDebounceMs?.();
-			if (ms != null) debounceMs = ms;
-		}
+		const debounceMs = activeSite?.getScanDebounceMs?.() ?? 100;
 		scanTimer = setTimeout(() => {
 			scanTimer = null;
 			if (!captureActive()) return;
 			pruneBadges();
-			watchBudget = 80;
-			for (const h of siteHandlers) {
-				const budget = h.getWatchBudget?.();
-				if (budget != null) watchBudget = budget;
-			}
+			watchBudget = activeSite?.getWatchBudget?.() ?? 80;
 			const batch = pendingMutations.splice(0);
 			const overlay = findMediaOverlay();
 			const addedNodes = [];
 			for (const m of batch) {
-				if (m.type === 'attributes' && (m.target.tagName === 'IFRAME' || gd?.isHost?.())) addedNodes.push(m.target);
+				if (m.type === 'attributes') {
+					const target = m.target.tagName === 'SOURCE' ? m.target.parentElement : m.target;
+					if (activeSite?.id === 'catchall' && target?.matches('video, audio, iframe')) processMediaElement(target);
+					else if (target) addedNodes.push(target);
+				} else if (activeSite?.id === 'catchall' && m.target.matches?.('video, audio')) {
+					processMediaElement(m.target);
+				}
 				for (const node of m.addedNodes) {
 					if (node.nodeType === 1 && node.isConnected) addedNodes.push(node);
 				}
@@ -2451,14 +2476,7 @@
 					if (node.nodeType === 1 && !node.isConnected) resetScanStateDeep(node);
 				}
 			}
-			let handled = false;
-			for (const h of siteHandlers) {
-				if (h.isHost?.() && h.handleMutationNodes?.(addedNodes, overlay)) {
-					handled = true;
-					break;
-				}
-			}
-			if (!handled) {
+			if (!activeSite?.handleMutationNodes?.(addedNodes, overlay)) {
 				for (const node of addedNodes) {
 					if (overlay && !overlay.contains(node) && node !== overlay) continue;
 					scanSubtree(node);
@@ -2470,24 +2488,12 @@
 		}, debounceMs);
 	}
 
-	// Re-scan when SPA navigates or a modal player opens/closes.
-	window.addEventListener('popstate', () => {
-		cullBackgroundBadges();
-		if (captureActive()) scan();
-	});
-	window.addEventListener('yt-navigate-finish', () => {
-		if (isYoutubeHost()) {
-			if (isYoutubeWatchPage()) {
-				yt?.onWatchVideoChanged?.();
-				return;
-			}
-			yt?.resetCapture?.();
-		} else {
-			cullBackgroundBadges();
-		}
-		if (captureActive()) scan();
-	});
-	initSiteHandlers({
+	function resetPageCapture() {
+		suspendCapture();
+		resumeCapture();
+	}
+	const siteContext = {
+
 		captureActive,
 		placeBadge,
 		removeBadge,
@@ -2533,14 +2539,21 @@
 		),
 		formatsFromDownloadAnchor,
 		get coordinatorOnline() { return coordinatorOnline; },
-		invokeScan: () => scan()
-	});
-	omni?.onInit?.();
-	teardownFns.push(() => anikoto?.disconnect());
-	ig?.hookNavigation?.();
-	yt?.hookNavigation?.();
-	mf?.hookNavigation?.();
-	tt?.hookNavigation?.();
+		invokeScan: () => scan(),
+		resetPageCapture,
+		processDirectLink,
+		observeRoot,
+		isEncrypted: (element) => element.mediaKeys || encryptedPlayers.has(element),
+		isTrapUrl: (url) => /\/(?:redirect|graphql)(?:[/?#]|$)/i.test(url) || /\/api\//i.test(url) && !mediaFormat(url)
+	};
+	initSiteHandlers(siteContext);
+	teardownFns.push(() => activeSite?.disconnect?.(), () => navigationCleanup?.());
+	teardownFns.push(watchNavigation(() => {
+		if (activeSite?.id === siteId(new URL(location.href))) return;
+		suspendCapture();
+		initSiteHandlers(siteContext);
+		resumeCapture();
+	}));
 
 	captureObserver = new MutationObserver((mutations) => {
 		if (!captureActive()) return;
@@ -2549,7 +2562,7 @@
 				const playerChange = (od?.isHost?.() || anikoto?.isHost()) && mutation.target.tagName === 'IFRAME';
 				const mediafireChange = mf?.isFilePage?.() &&
 					mutation.target.closest?.('#downloadButton, #click_download, .download_link, .dl-info, #download-btn, .download-section, .dl-btn-wrap');
-				if (!playerChange && !mediafireChange && !gd?.isHost?.()) continue;
+				if (activeSite?.id !== 'catchall' && !playerChange && !mediafireChange && !gd?.isHost?.()) continue;
 			} else if (![...mutation.addedNodes, ...mutation.removedNodes].some((node) => node.nodeType === 1)) {
 				continue;
 			}
@@ -2560,6 +2573,7 @@
 	requestForegroundState();
 
 	window.__veloceContentTeardown = () => {
+		setNetworkCapture(false);
 		extensionDead = true;
 		stopExtensionTimers();
 		for (const fn of teardownFns) {

@@ -1,22 +1,8 @@
-// Site-handler registry — each sites/*.js registers a factory via __veloceRegisterSite(id, factory).
+// Factories are registered at document start. Only the current route's factory runs.
 (function () {
-	const factories = Object.create(null);
+	const factories = new Map();
 
-	window.__veloceRegisterSite = function registerSite(id, factory) {
-		if (!id || typeof factory !== 'function') return;
-		factories[id] = factory;
-	};
-
-	window.__veloceCreateSiteHandlers = function createSiteHandlers(ctx) {
-		const handlers = [];
-		for (const id of Object.keys(factories)) {
-			try {
-				const handler = factories[id](ctx);
-				if (handler) handlers.push(handler);
-			} catch (e) {
-				console.warn('[Veloce] site handler failed to init:', id, e);
-			}
-		}
-		return handlers;
-	};
+	globalThis.__veloceRegisterSite = (id, factory) => factories.set(id, factory);
+	globalThis.__veloceCreateSiteHandler = (ctx, url = new URL(location.href)) =>
+		factories.get(globalThis.__veloceMedia.siteId(url))?.(ctx) || null;
 })();

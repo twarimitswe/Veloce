@@ -1,5 +1,5 @@
 // Route popup and tab events through the coordinator WebSocket held offscreen.
-if (typeof importScripts === 'function') importScripts('browser-downloads.js', 'anikoto-batch.js');
+if (typeof importScripts === 'function') importScripts('media-utils.js', 'browser-downloads.js', 'anikoto-batch.js');
 const chrome = globalThis.browser ?? globalThis.chrome;
 const { driveDownloadSource, driveFileId, browserOwnsDownload } = globalThis.__veloceBrowserDownloads;
 
@@ -21,15 +21,19 @@ const savedForegroundTab = chrome.storage.session.get('veloce_foreground_tab')
 	.then((state) => state.veloce_foreground_tab ?? null, () => null);
 
 const CONTENT_SCRIPT_FILES = [
+	'media-utils.js',
 	'browser-downloads.js',
 	'sites/registry.js',
 	'sites/youtube.js',
 	'sites/instagram.js',
+	'sites/tiktok.js',
+	'sites/twitter.js',
 	'sites/omnisave.js',
 	'sites/mediafire.js',
 	'sites/opendrive.js',
 	'sites/googledrive.js',
 	'sites/anikoto.js',
+	'sites/catchall.js',
 	'content.js'
 ];
 const downloads = {};
@@ -122,35 +126,7 @@ async function ensureOffscreenDocument() {
 	}
 }
 
-/** Match backend normalizeFormatUrl — one cache entry per video/post. */
-function normalizeFormatUrl(url) {
-	try {
-		const u = new URL(url);
-		u.hash = '';
-		const host = u.hostname.toLowerCase();
-		if (host === 'youtu.be') {
-			const id = u.pathname.split('/').filter(Boolean)[0];
-			if (id) return `https://www.youtube.com/watch?v=${id}`;
-		}
-		if (host.includes('youtube.com')) {
-			if (u.pathname.startsWith('/shorts/')) {
-				const id = u.pathname.split('/').filter(Boolean)[1];
-				if (id) return `https://www.youtube.com/shorts/${id}`;
-			}
-			if (u.pathname === '/watch') {
-				const v = u.searchParams.get('v');
-				if (v) return `https://www.youtube.com/watch?v=${v}`;
-			}
-		}
-		if (/instagram\.com/i.test(u.hostname)) {
-			u.search = '';
-			u.pathname = u.pathname.replace(/\/reels\//i, '/reel/').replace(/\/+$/, '');
-		}
-		return u.href;
-	} catch {
-		return url;
-	}
-}
+const { normalizeFormatUrl } = globalThis.__veloceMedia;
 
 function getFormatCache(url) {
 	const key = normalizeFormatUrl(url);
@@ -238,7 +214,7 @@ async function reinjectContentOnActiveTab() {
 		try {
 			await chrome.scripting.executeScript({
 				target: { tabId: tab.id },
-				files: ['inject-intercept.js'],
+				files: ['media-utils.js', 'inject-intercept.js'],
 				world: 'MAIN'
 			});
 		} catch { /* MAIN hook may already be installed */ }
@@ -940,7 +916,10 @@ async function enrichDownloadPayload(payload, tabId) {
 	}
 
 	const mediaUrl = out.directUrl || out.url;
-	if (!out.directUrl && isManifestMediaUrl(mediaUrl)) return out;
+	if (out.formatKind === 'manifest' || isManifestMediaUrl(mediaUrl)) {
+		delete out.directUrl;
+		return out;
+	}
 	if (!out.playlist && mediaUrl && out.url === mediaUrl && out.pageUrl) {
 		out.url = out.pageUrl;
 	}
