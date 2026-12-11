@@ -357,63 +357,41 @@ pub fn format_bytes(n: u64) -> String {
     format!("{:.1} {}", size, units[unit_idx])
 }
 
-/// Open a graphical folder picker via zenity or kdialog (Linux).
-/// Returns `None` if the user cancels or no picker is installed.
+/// Open a native folder picker.
 pub fn pick_directory() -> Option<String> {
-    use std::io::Read;
+    pick_directory_result().ok().flatten()
+}
+
+pub fn pick_directory_result() -> Result<Option<String>, ()> {
     use std::process::{Command, Stdio};
 
-    let zenity = Command::new("zenity")
-        .args(["--file-selection", "--directory"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut child) = zenity {
-        let mut output = String::new();
-        if child
-            .stdout
-            .take()
-            .map_or(false, |mut o| o.read_to_string(&mut output).is_ok())
-        {
-            let trimmed = output.trim().to_string();
-            if !trimmed.is_empty() {
-                if child.wait().map_or(false, |s| s.success()) {
-                    return Some(trimmed);
-                }
-                return None; // user cancelled
-            }
+    let home = dirs::home_dir().unwrap_or_default();
+    let candidates: Vec<(&str, Vec<&str>)> = match std::env::consts::OS {
+        "windows" => vec![("powershell.exe", vec![
+            "-NoProfile", "-STA", "-Command",
+            "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.SelectedPath) }",
+        ])],
+        "macos" => vec![("osascript", vec!["-e", "POSIX path of (choose folder)"])],
+        _ => vec![
+            ("zenity", vec!["--file-selection", "--directory"]),
+            ("kdialog", vec!["--getexistingdirectory", home.to_str().unwrap_or("/")]),
+        ],
+    };
+
+    for (command, args) in candidates {
+        let Ok(output) = Command::new(command).args(args).stdin(Stdio::null()).output() else {
+            continue;
+        };
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+            return Ok((!path.is_empty()).then_some(path));
+        }
+        let error = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() == Some(1) && (error.trim().is_empty() || error.contains("(-128)")) {
+            return Ok(None);
         }
     }
-
-    let home = dirs::home_dir()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| "/".into());
-    let kdialog = Command::new("kdialog")
-        .args(["--getexistingdirectory", &home])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn();
-    if let Ok(mut child) = kdialog {
-        let mut output = String::new();
-        if child
-            .stdout
-            .take()
-            .map_or(false, |mut o| o.read_to_string(&mut output).is_ok())
-        {
-            let trimmed = output.trim().to_string();
-            if !trimmed.is_empty() {
-                if child.wait().map_or(false, |s| s.success()) {
-                    return Some(trimmed);
-                }
-                return None;
-            }
-        }
-    }
-
-    log::warn!("No graphical folder picker available (tried zenity, kdialog).");
-    None
+    Err(())
 }
 
 /// Resolve the path to the core_engine binary, checking relative to executable first,
@@ -558,6 +536,13 @@ pub fn open_path(target: &str) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
+        if path.is_dir() {
+            return spawn_detached({
+                let mut c = Command::new("explorer.exe");
+                c.arg(path);
+                c
+            });
+        }
         return spawn_detached({
             let mut c = Command::new("cmd");
             c.args(["/C", "start", "", trimmed]);

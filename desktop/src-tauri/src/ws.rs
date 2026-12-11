@@ -937,30 +937,44 @@ async fn handle_message(
         }
 
         "REQUEST_DIRECTORY_PICKER" => {
-            // Open graphical folder picker (zenity/kdialog) — backend parity.
-            let result = util::pick_directory();
-            if let Some(path) = result {
-                state.app.apply_settings_patch(&serde_json::json!({
-                    "baseDirectory": &path,
-                    "base_dir": &path,
-                }));
-
-                let _ = tx.send(
-                    serde_json::json!({
-                        "type": "DIRECTORY_SELECTED",
-                        "payload": { "path": path },
-                    })
-                    .to_string(),
-                );
-            } else {
-                let _ = tx.send(
-                    serde_json::json!({
-                        "type": "DIRECTORY_PICKER_UNAVAILABLE",
-                        "error": "No graphical folder picker found. Install zenity or kdialog, or type the path manually."
-                    })
-                    .to_string(),
-                );
-            }
+            let request_id = data["requestId"].as_str().map(str::to_owned);
+            let temporary = data["payload"]["temporary"] == true && request_id.is_some();
+            let app = Arc::clone(&state.app);
+            let tx = tx.clone();
+            tokio::spawn(async move {
+                let result = tokio::task::spawn_blocking(util::pick_directory_result)
+                    .await
+                    .unwrap_or(Err(()));
+                if temporary {
+                    let error = result.is_err().then_some("Could not open a native folder picker.");
+                    let _ = tx.send(serde_json::json!({
+                        "type": "DIRECTORY_PICKER_RESULT",
+                        "requestId": request_id,
+                        "path": result.ok().flatten(),
+                        "error": error,
+                    }).to_string());
+                } else {
+                    match result {
+                        Ok(Some(path)) => {
+                            app.apply_settings_patch(&serde_json::json!({
+                                "baseDirectory": &path,
+                                "base_dir": &path,
+                            }));
+                            let _ = tx.send(serde_json::json!({
+                                "type": "DIRECTORY_SELECTED",
+                                "payload": { "path": path },
+                            }).to_string());
+                        }
+                        Ok(None) => {}
+                        Err(()) => {
+                            let _ = tx.send(serde_json::json!({
+                                "type": "DIRECTORY_PICKER_UNAVAILABLE",
+                                "error": "Could not open a native folder picker."
+                            }).to_string());
+                        }
+                    }
+                }
+            });
         }
 
         "OPEN_FILE" | "REVEAL_FILE" => {

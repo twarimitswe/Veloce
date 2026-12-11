@@ -10,7 +10,7 @@ import { pathToFileURL } from 'node:url';
 import os from 'os';
 import { statfs, unlink, writeFile, mkdir } from 'fs/promises';
 import { existsSync, statSync } from 'fs';
-import { spawn, execSync } from 'child_process';
+import { spawn, execFile } from 'child_process';
 import type { ChildProcess } from 'child_process';
 
 const origLog = console.log;
@@ -251,23 +251,22 @@ async function freeSpaceFor(targetDir: string): Promise<number | null> {
 	}
 }
 
-function pickDirectory(): string | null {
-	const candidates = [
-		'zenity --file-selection --directory 2>/dev/null',
-		'kdialog --getexistingdirectory "$HOME" 2>/dev/null'
-	];
-	for (const cmd of candidates) {
-		try {
-			const out = execSync(cmd).toString().trim();
-			if (out) return out;
-			return null; // empty + exit 0 => user cancelled
-		} catch (e: any) {
-			if (e?.status === 1) return null; // user cancelled
-			// else: picker missing — try the next one
-		}
+async function pickDirectory(): Promise<string | null | undefined> {
+	const candidates: [string, string[]][] = process.platform === 'win32'
+		? [['powershell.exe', ['-NoProfile', '-STA', '-Command', "Add-Type -AssemblyName System.Windows.Forms; $dialog = New-Object System.Windows.Forms.FolderBrowserDialog; if ($dialog.ShowDialog() -eq 'OK') { [Console]::Write($dialog.SelectedPath) }"]]]
+		: process.platform === 'darwin'
+			? [['osascript', ['-e', 'POSIX path of (choose folder)']]]
+			: [['zenity', ['--file-selection', '--directory']], ['kdialog', ['--getexistingdirectory', os.homedir()]]];
+	for (const [command, args] of candidates) {
+		const result = await new Promise<string | null | undefined>((resolve) => {
+			execFile(command, args, { windowsHide: true }, (error, stdout, stderr) => {
+				if (!error) resolve(stdout.trim() || null);
+				else if (error.code === 1 && (!stderr.trim() || stderr.includes('(-128)'))) resolve(null);
+				else resolve(undefined);
+			});
+		});
+		if (result !== undefined) return result;
 	}
-	console.error('❌ No graphical folder picker available (tried zenity, kdialog).');
-	return null;
 }
 
 // ── Runtime settings (overridable at run time via SET_SETTINGS) ───────────────
@@ -1621,14 +1620,22 @@ export function setupWebSocketServer(server: Server) {
 						for (const downloadId of ids) broadcast({ type: 'DOWNLOAD_REMOVED', downloadId });
 					}
 				} else if (data.type === 'REQUEST_DIRECTORY_PICKER') {
-					const result = pickDirectory();
+					const result = await pickDirectory();
+					if (data.payload?.temporary === true && typeof data.requestId === 'string') {
+						if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
+							type: 'DIRECTORY_PICKER_RESULT', requestId: data.requestId,
+							path: result || undefined,
+							error: result === undefined ? 'Could not open a native folder picker.' : undefined
+						}));
+						return;
+					}
 					if (result) {
 						runtime.baseDirectory = result;
 						await persistSettings(macAddress);
 						if (ws.readyState === 1) {
 							ws.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: result } }));
 						}
-					} else if (ws.readyState === 1) {
+					} else if (result === undefined && ws.readyState === 1) {
 						ws.send(JSON.stringify({
 							type: 'DIRECTORY_PICKER_UNAVAILABLE',
 							error: 'No graphical folder picker found. Install zenity or kdialog, or type the path manually.'
