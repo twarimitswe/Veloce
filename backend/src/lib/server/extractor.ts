@@ -663,14 +663,14 @@ function youtubeAttempts(force: boolean): YtDlpAttempt[] {
 		timeoutMs: force ? 24_000 : 14_000,
 		label: 'youtube/no-cookies'
 	});
-	for (const client of ['android', 'web', 'ios'] as const) {
-		out.push({
-			cookieArgs: cookieBrowserSkip.has('chrome') ? [] : ['--cookies-from-browser', 'chrome'],
-			extraArgs: ['--extractor-args', `youtube:player_client=${client}`],
-			timeoutMs: force ? 24_000 : 14_000,
-			label: `youtube/chrome/${client}`
-		});
-	}
+	const clientAttempts = ['android', 'ios'].map((client) => ({
+		cookieArgs: [],
+		extraArgs: ['--extractor-args', `youtube:player_client=${client}`],
+		timeoutMs: force ? 24_000 : 14_000,
+		label: `youtube/public/${client}`
+	}));
+	// Both public client attempts must fit inside the bounded fallback race.
+	out.splice(3, 0, ...clientAttempts);
 	return out;
 }
 
@@ -692,7 +692,7 @@ async function raceYoutubeFormats(url: string, force: boolean): Promise<FormatLi
 		if (primaryFormats.length) return { formats: primaryFormats, lastErr: '' };
 	}
 
-	const fallbacks = attempts.slice(1, 4);
+	const fallbacks = attempts.slice(1, 5);
 	if (!fallbacks.length) return { formats: [], lastErr };
 
 	const runners = fallbacks.map((attempt) =>

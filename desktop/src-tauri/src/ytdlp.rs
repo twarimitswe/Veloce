@@ -308,18 +308,19 @@ fn youtube_attempts(force: bool) -> Vec<YtAttempt> {
     };
     out.insert(1.min(out.len()), no_cookies);
 
-    for client in ["android", "web", "ios"] {
-        out.push(YtAttempt {
-            cookie_args: vec!["--cookies-from-browser".into(), "chrome".into()],
+    let client_attempts = ["android", "ios"].into_iter().map(|client| YtAttempt {
+            cookie_args: vec![],
             extra_args: vec![
                 "--extractor-args".into(),
                 format!("youtube:player_client={client}"),
             ],
             timeout_secs: if force { 24 } else { 14 },
-            label: format!("youtube/chrome/{client}"),
+            label: format!("youtube/public/{client}"),
             allow_playlist: false,
-        });
-    }
+    });
+    // Both public clients must fit inside the bounded fallback race.
+    let offset = 3.min(out.len());
+    out.splice(offset..offset, client_attempts);
 
     out
 }
@@ -1475,9 +1476,12 @@ mod tests {
         assert!(attempts.len() >= 5);
         assert!(attempts.iter().any(|a| a.label.starts_with("youtube/chrome")));
         assert!(attempts.iter().any(|a| a.label == "youtube/no-cookies"));
-        assert!(attempts
-            .iter()
-            .any(|a| a.extra_args.iter().any(|x| x.contains("player_client"))));
+        for client in ["android", "ios"] {
+            assert!(attempts.iter().take(5).any(|attempt| {
+                attempt.cookie_args.is_empty()
+                    && attempt.label == format!("youtube/public/{client}")
+            }));
+        }
     }
 
     #[test]
