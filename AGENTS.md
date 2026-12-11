@@ -35,7 +35,7 @@ Detected in `formatSources.ts` → `detectMediaSource(url)`:
 
 | Signature | Host patterns | List formats | Download notes |
 |-----------|---------------|--------------|----------------|
-| `youtube` | `youtube.com`, `youtu.be` | yt-dlp + **`--js-runtimes node`** (required for YouTube JS challenges); Chrome → Chromium → player clients `android`/`web`/`ios` → no cookies | Progressive googlevideo URLs need **referer** = watch page |
+| `youtube` | `youtube.com`, `youtu.be` | The active player can expose muxed qualities. The coordinator uses yt-dlp + **`--js-runtimes node`**, browser cookies and public Android/iOS fallbacks. | Preserve the exact signed progressive URL and use the watch page as referrer. |
 | `instagram` | `instagram.com` | yt-dlp + cookies; try **Chrome first**, then Chromium; `/p/` and `/reel/` variants | Carousel = playlist; cookies must match browser user actually uses |
 | `tiktok` | `tiktok.com` | Generic yt-dlp race | Login often required |
 | `twitter` | `twitter.com`, `x.com` | Generic yt-dlp race | |
@@ -384,7 +384,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.25** handles late YouTube and TikTok players, matching Instagram video previews, and Google Drive file metadata before the toolbar loads. The active site handler owns these badges and reuses the same badge when its anchor changes.
+- Extension **v1.8.26** reads muxed YouTube watch and Shorts qualities from the active player and can ask the coordinator for more. Each badge keeps its existing site ownership as its player loads.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
