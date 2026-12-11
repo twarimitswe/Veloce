@@ -1616,6 +1616,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			listFormats(msg.url, sendResponse, _sender, msg.force === true);
 			return true;
 
+		case 'VELOCE_YOUTUBE_PLAYER_FORMATS': {
+			const page = URL.parse(_sender.url || '');
+			const url = URL.parse(msg.url || '');
+			const media = globalThis.__veloceMedia;
+			if (_sender.frameId !== 0 || _sender.tab?.id == null || !page || !url ||
+				media.siteId(page) !== 'youtube' || normalizeFormatUrl(page.href) !== normalizeFormatUrl(url.href)) return false;
+			const id = url.pathname === '/watch' ? url.searchParams.get('v') : /^\/shorts\/([\w-]+)$/.exec(url.pathname)?.[1];
+			if (!/^[\w-]{11}$/.test(id || '')) return false;
+			void chrome.scripting.executeScript({
+				target: { tabId: _sender.tab.id },
+				world: 'MAIN',
+				func: media.readYouTubePlayerFormats,
+				args: [id]
+			}).then(([result]) => sendResponse(result?.result || []), () => sendResponse([]));
+			return true;
+		}
+
 		case 'VELOCE_PEEK_FORMATS': {
 			const key = normalizeFormatUrl(msg.url);
 			const cached = getFormatCache(key);

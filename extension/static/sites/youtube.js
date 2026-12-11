@@ -46,6 +46,27 @@
 		let scrollScanTimer = null;
 		let lastWatchVideoId = null;
 		let lastWatchUrl = '';
+		let playerFormatsRequest;
+		let warmedPlayer;
+		let playerFormats;
+
+		function readPlayerFormats(url) {
+			if (!url || url !== canonicalUrl()) return Promise.resolve([]);
+			if (playerFormats?.url === url && playerFormats.until > Date.now()) return Promise.resolve(playerFormats.rows);
+			if (playerFormatsRequest?.url === url) return playerFormatsRequest.result;
+			const request = { url, result: null };
+			request.result = new Promise((resolve) => {
+				ctx.sendMessage({ type: 'VELOCE_YOUTUBE_PLAYER_FORMATS', url }, (formats) => {
+					const rows = url === canonicalUrl() && Array.isArray(formats) ? formats : [];
+					if (rows.length) playerFormats = { url, rows, until: Date.now() + 30_000 };
+					resolve(rows);
+				});
+			}).finally(() => {
+				if (playerFormatsRequest === request) playerFormatsRequest = null;
+			});
+			playerFormatsRequest = request;
+			return request.result;
+		}
 
 		function isHost() {
 			return /youtube\.com|youtu\.be/i.test(location.hostname);
@@ -337,6 +358,11 @@
 			if (!url || !anchor) return null;
 
 			const urlKey = normalizeBadgeKey(url);
+			const warmKey = urlKey + (video ? ':player' : ':page');
+			if (warmedPlayer !== warmKey) {
+				warmedPlayer = warmKey;
+				void readPlayerFormats(url);
+			}
 			if (!shouldAttemptBadge?.(urlKey, anchor)) return null;
 
 			const placed = placeBadge(url, anchor, url, true);
@@ -544,6 +570,7 @@
 			feedCardSelector: FEED_CARD,
 			isHost,
 			isWatchPage,
+			readPlayerFormats,
 			isPlayerPlaceholder: (element) => element?.matches?.(playerPlaceholder) === true,
 			canonicalUrl,
 			normalizeKey,

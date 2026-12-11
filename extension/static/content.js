@@ -2094,7 +2094,7 @@
 		appendPlaylistDownloadOption(menu, closeBtn, pageUrl);
 	}
 
-	function openFormatMenu(resolvedUrl, anchor, _badgeEl, preloadedFormats, nativeLink, mediaTitle) {
+	async function openFormatMenu(resolvedUrl, anchor, _badgeEl, preloadedFormats, nativeLink, mediaTitle, skipPlayerFormats = false) {
 		const pageUrl = location.href.split('#')[0];
 		const url = resolvedUrl || resolveDownloadUrl(anchor?.currentSrc || anchor?.src || anchor?.href, anchor);
 		closeMenu();
@@ -2165,7 +2165,7 @@
 
 		const badgeKey = normalizeBadgeKey(url);
 		const cached = localFormatCache.get(badgeKey);
-		if (cached?.length) {
+		if (cached?.length && (skipPlayerFormats || !yt?.readPlayerFormats)) {
 			interceptLog('step E2: local cache HIT', { badgeKey, count: cached.length });
 			showFormatsInMenu(menu, closeBtn, cached, url, null);
 			return;
@@ -2176,7 +2176,7 @@
 		pendingMenuUrl = badgeKey;
 		pendingMenuEpoch = epoch;
 
-		const finishWithFormats = (formats, fromCache = false) => {
+		const finishWithFormats = (formats, fromCache = false, fromPlayer = false) => {
 			if (epoch !== menuEpoch || !openMenu || pendingMenuUrl !== badgeKey) return;
 			if (title.textContent === 'Media download') {
 				title.textContent = displayName(url, anchor, formats);
@@ -2184,7 +2184,7 @@
 				menu.setAttribute('aria-label', title.textContent);
 			}
 			interceptLog('step H: formats ready', { badgeKey, count: formats?.length ?? 0, fromCache });
-			if (formats?.length) storeFormats(url, formats);
+			if (formats?.length && !fromPlayer) storeFormats(url, formats);
 			if (fromCache) loading.setInstant();
 			loading.stop();
 			if (!formats?.length) {
@@ -2196,7 +2196,7 @@
 				pendingMenuUrl = null;
 				return;
 			}
-			showFormatsInMenu(menu, closeBtn, formats, url, null);
+			showFormatsInMenu(menu, closeBtn, formats, url, null, anchor);
 			pendingMenuUrl = null;
 		};
 
@@ -2210,6 +2210,28 @@
 			menu.insertBefore(err, closeBtn);
 			pendingMenuUrl = null;
 		};
+
+		if (!skipPlayerFormats && yt?.readPlayerFormats) {
+			const formats = await yt.readPlayerFormats(badgeKey);
+			if (epoch !== menuEpoch || openMenu !== menu || pendingMenuUrl !== badgeKey) return;
+			if (formats.length) {
+				finishWithFormats(formats, false, true);
+				const more = document.createElement('button');
+				more.type = 'button';
+				more.className = 'menu-item';
+				more.textContent = 'Check more qualities';
+				more.addEventListener('click', (event) => {
+					event.stopPropagation();
+					void openFormatMenu(url, anchor, null, null, null, title.textContent, true);
+				});
+				menu.insertBefore(more, closeBtn);
+				return;
+			}
+			if (cached?.length) {
+				finishWithFormats(cached, true);
+				return;
+			}
+		}
 
 		let busyPort = null;
 		if (extensionAlive()) {
