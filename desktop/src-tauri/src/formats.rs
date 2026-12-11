@@ -388,6 +388,20 @@ pub fn instagram_url_variants(url: &str) -> Vec<String> {
 }
 
 /// HLS/DASH manifest URLs need special handling (omit directUrl → re-extract).
+pub fn youtube_progressive_itag(value: &str) -> Option<String> {
+    let url = url::Url::parse(value).ok()?;
+    let host = url.host_str()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || !(host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+        || url.path() != "/videoplayback"
+    {
+        return None;
+    }
+    let (_, id) = url.query_pairs().find(|(key, _)| key == "itag")?;
+    (id.len() <= 5 && !id.is_empty() && id.bytes().all(|digit| digit.is_ascii_digit()))
+        .then(|| id.into_owned())
+}
+
 pub fn is_manifest_format_url(url: &str) -> bool {
     if url.is_empty() {
         return false;
@@ -845,6 +859,13 @@ pub fn format_bytes(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn youtube_progressive_itag_requires_a_trusted_url_and_numeric_selector() {
+        assert_eq!(super::youtube_progressive_itag("https://rr1.googlevideo.com/videoplayback?itag=22&sig=abc").as_deref(), Some("22"));
+        assert_eq!(super::youtube_progressive_itag("https://rr1.googlevideo.com/videoplayback?itag=22%2B140"), None);
+        assert_eq!(super::youtube_progressive_itag("https://googlevideo.com.example/videoplayback?itag=22"), None);
+    }
+
     use super::*;
 
     // ── detect_source ────────────────────────────────────────────────────

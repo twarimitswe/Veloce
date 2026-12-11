@@ -76,6 +76,14 @@ export function classifyMediaType(header: string): { kind: 'direct' | 'manifest'
 	return ext ? { kind: 'direct', ext } : null;
 }
 
+export function youtubeProgressiveItag(value: string | undefined): string | null {
+	const url = value ? URL.parse(value) : null;
+	if (url?.protocol !== 'https:' || url.username || url.password ||
+		!/(?:^|\.)googlevideo\.com$/i.test(url.hostname) || url.pathname !== '/videoplayback') return null;
+	const id = url.searchParams.get('itag');
+	return id && /^[0-9]{1,5}$/.test(id) ? id : null;
+}
+
 export function isManifestFormatUrl(url: string): boolean {
 	if (!url) return false;
 	const u = url.toLowerCase();

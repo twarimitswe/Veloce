@@ -8,8 +8,15 @@ import {
 	isInstagramMediaPageUrl,
 	isManifestFormatUrl,
 	isSeasonFolderName,
-	megaPlayOrigin
+	megaPlayOrigin,
+	youtubeProgressiveItag
 } from '../src/lib/server/formatSources';
+
+it('accepts only numeric YouTube quality ids from trusted progressive CDN links', () => {
+	expect(youtubeProgressiveItag('https://rr1.googlevideo.com/videoplayback?itag=22&sig=abc')).toBe('22');
+	expect(youtubeProgressiveItag('https://rr1.googlevideo.com/videoplayback?itag=22%2B140')).toBeNull();
+	expect(youtubeProgressiveItag('https://googlevideo.com.example/videoplayback?itag=22')).toBeNull();
+});
 
 it('keeps the Anikoto episode separate from the CDN and uses the embed origin for HLS', () => {
 	const episode = 'https://anikototv.bz/watch/example/ep-23';

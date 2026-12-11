@@ -767,7 +767,21 @@ pub fn pump_scheduler(state: Arc<AppState>) {
 async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::JobState, referer: Option<String>) -> Result<(), String> {
     if job.failed_cdn_url.is_some() && formats::detect_source(&job.url) != formats::MediaSource::MediaFire {
         state.best_url_cache.invalidate(&formats::normalize_url(&job.url));
-        match resolve_download_with_referer(&state, &job.url, None, referer.as_deref()).await? {
+        let itag = (formats::detect_source(&job.url) == formats::MediaSource::YouTube)
+            .then(|| job.failed_cdn_url.as_deref().and_then(formats::youtube_progressive_itag))
+            .flatten();
+        let refreshed = if let Some(itag) = itag {
+            let page = job.url.clone();
+            let selector = format!("{itag}[vcodec!=none][acodec!=none]");
+            let url = tokio::task::spawn_blocking(move || ytdlp::extract_url_with_format(&page, &selector))
+                .await.ok().and_then(Result::ok)
+                .filter(|url| formats::youtube_progressive_itag(url).as_deref() == Some(itag.as_str()))
+                .ok_or("YouTube could not refresh the selected quality. Open Source page and select that quality again.")?;
+            ResolvedFetch::Url(url)
+        } else {
+            resolve_download_with_referer(&state, &job.url, None, referer.as_deref()).await?
+        };
+        match refreshed {
             ResolvedFetch::Url(url) => {
                 state.db.update_download_url(&job.id, &url).map_err(|error| error.to_string())?;
                 job.direct_url = Some(url);

@@ -24,7 +24,7 @@ console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
 import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, normalizeFormatUrl, probeMediaType, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
-import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin } from './formatSources';
+import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin, youtubeProgressiveItag } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
 	parsePlaylistFormatSettings,
@@ -451,6 +451,15 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 		// Never treat an Instagram/YouTube watch page as a downloadable file URL.
 		const pageSource = detectMediaSource(spec.pageUrl);
 		let directUrl = spec.directUrl;
+		const refreshItag = spec.cdnRetried && pageSource === 'youtube' ? youtubeProgressiveItag(directUrl) : null;
+		if (refreshItag) {
+			const refreshed = await extractMediaWithFormat(spec.pageUrl, `${refreshItag}[vcodec!=none][acodec!=none]`);
+			if (!refreshed || youtubeProgressiveItag(refreshed.url) !== refreshItag) {
+				await markError(id, 'YouTube could not refresh the selected quality. Open Source page and select that quality again.');
+				return;
+			}
+			directUrl = refreshed.url;
+		}
 		if (
 			directUrl &&
 			(detectMediaSource(directUrl) === 'instagram' ||
@@ -722,7 +731,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			await markError(id, finalSafety.reason);
 			return;
 		}
-		if (isMediafire) await db.update(downloads).set({ directUrl: finalUrl }).where(eq(downloads.id, id));
+		if (isMediafire || refreshItag) await db.update(downloads).set({ directUrl: finalUrl }).where(eq(downloads.id, id));
 		const bin = coreEngineBinaryPath();
 		const engineArgs = buildEngineCliArgs({
 			id,
@@ -884,7 +893,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					try {
 						await runDownloadJob({
 							...spec,
-							directUrl: undefined,
+							directUrl: pageSource === 'youtube' && youtubeProgressiveItag(finalUrl) ? finalUrl : undefined,
 							cdnRetried: true,
 							failedMediafireUrl: isMediafire ? finalUrl : undefined,
 							allowRename: false
