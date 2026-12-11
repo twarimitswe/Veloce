@@ -141,7 +141,8 @@
 			let fileName = parts.at(-1) || 'download';
 			try { fileName = decodeURIComponent(fileName.replace(/\+/g, ' ')); } catch { /* keep encoded name */ }
 			const ext = fileName.includes('.') ? fileName.slice(fileName.lastIndexOf('.')) : '';
-			return [{ id: 'mediafire', url: href, fileName, label: fileName, ext, source: 'mediafire', kind: 'direct' }];
+			const sizeLabel = /\(\s*(\d+(?:[.,]\d+)?\s*(?:[KMGT]B|B))\s*\)/i.exec(anchor.textContent || '')?.[1];
+			return [{ id: 'mediafire', url: href, fileName, label: fileName, ext, sizeLabel, source: 'mediafire', kind: 'direct' }];
 		}
 
 		function processFilePage() {
@@ -186,12 +187,7 @@
 				resetCapture();
 				if (captureActive()) invokeScan?.();
 			};
-			window.addEventListener('popstate', onRoute);
-			window.navigation?.addEventListener('currententrychange', onRoute);
-			const push = history.pushState.bind(history);
-			const replace = history.replaceState.bind(history);
-			history.pushState = (...args) => { push(...args); onRoute(); };
-			history.replaceState = (...args) => { replace(...args); onRoute(); };
+			return globalThis.__veloceMedia.watchNavigation(onRoute);
 		}
 
 		function scan() {
