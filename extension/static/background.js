@@ -1047,6 +1047,60 @@ async function listFormats(url, sendResponse, sender, force = false) {
 		force,
 		tabId: sender?.tab?.id,
 		failCached: isFormatFailed(key)
+const publicInstagramRequests = new Map();
+
+function resolvePublicInstagramFormat(key) {
+	const pending = publicInstagramRequests.get(key);
+	if (pending) return pending;
+	const request = publicInstagramFormat(key).then((format) => {
+		if (format) setFormatCache(key, [format]);
+		return format;
+	}).finally(() => publicInstagramRequests.delete(key));
+	publicInstagramRequests.set(key, request);
+	return request;
+}
+
+async function publicInstagramFormat(key) {
+	const page = URL.parse(key);
+	if (page?.protocol !== 'https:' || !globalThis.__veloceMedia.hostIs(page.hostname, 'instagram.com')) return null;
+	const code = /^\/(?:p|reel|tv)\/([\w-]+)$/.exec(page.pathname)?.[1];
+	if (!code) return null;
+	try {
+		const response = await fetch(`https://www.instagram.com${page.pathname}/embed/`, {
+			credentials: 'omit', signal: AbortSignal.timeout(10000), redirect: 'error'
+		});
+		if (!response.ok || !response.body) return null;
+		const reader = response.body.getReader();
+		const decoder = new TextDecoder();
+		let html = '';
+		let encoded;
+		try {
+			while (html.length < 512_000) {
+				const { value, done } = await reader.read();
+				if (done) break;
+				html += decoder.decode(value, { stream: true });
+				const offset = html.indexOf('"contextJSON"');
+				if (offset < 0) continue;
+				encoded = /^"contextJSON"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(html.slice(offset))?.[1];
+				if (encoded) break;
+			}
+		} finally {
+			void reader.cancel().catch(() => {});
+		}
+		if (!encoded) return null;
+		const { context, gql_data: data } = JSON.parse(JSON.parse(encoded));
+		const media = data?.shortcode_media;
+		if (context?.shortcode !== code || context?.copyright_blocked !== false || media?.shortcode !== code ||
+			media?.__typename !== 'GraphVideo') return null;
+		const url = URL.parse(media.video_url);
+		if (url?.protocol !== 'https:' || !['cdninstagram.com', 'fbcdn.net'].some((domain) => globalThis.__veloceMedia.hostIs(url.hostname, domain))) return null;
+		const format = globalThis.__veloceMedia.mediaFormat(url.href, 'video/mp4');
+		return format?.kind === 'direct' ? { ...format, source: 'instagram', kind: 'progressive' } : null;
+	} catch {
+		return null;
+	}
+}
+
 	});
 	if (force) clearFormatFail(key);
 
@@ -1069,6 +1123,15 @@ async function listFormats(url, sendResponse, sender, force = false) {
 		await waitForInflightFormats(key);
 		cached = getFormatCache(key);
 		if (cached?.length) {
+	const page = URL.parse(key);
+	if (force && page && globalThis.__veloceMedia.siteId(page) === 'instagram') {
+		const format = await resolvePublicInstagramFormat(key);
+		if (format) {
+			sendResponse({ type: 'FORMATS_LIST', formats: [format] });
+			return;
+		}
+	}
+
 			traceFormats('prefetch cache HIT after wait', { url: key, count: cached.length });
 			sendResponse({ type: 'FORMATS_LIST', formats: cached, cached: true });
 			return;
@@ -1419,6 +1482,16 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 				return false;
 			}
 			void action.then((result) => sendResponse(result || { ok: true }), () => sendResponse({ error: 'Could not prepare the Anikoto batch.' }));
+		case 'VELOCE_PREFETCH_IG_EMBED': {
+			const source = URL.parse(_sender.url || '');
+			const key = normalizeFormatUrl(msg.url);
+			if (_sender.frameId === 0 && _sender.tab?.id === foregroundTabId && source &&
+				globalThis.__veloceMedia.siteId(source) === 'instagram' && normalizeFormatUrl(source.href) === key &&
+				!getFormatCache(key)?.length) {
+				void resolvePublicInstagramFormat(key);
+			}
+			return false;
+		}
 			return true;
 		}
 		case 'VELOCE_ANIKOTO_PLAYER_SOURCES': {

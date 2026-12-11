@@ -49,7 +49,7 @@
 			try {
 				const u = new URL(href, location.origin);
 				if (!/instagram\.com/i.test(u.hostname)) return null;
-				const m = u.pathname.match(/^\/(p|reels?|tv)\/([A-Za-z0-9_-]+)/i);
+				const m = u.pathname.match(/^\/(?:[A-Za-z0-9._]+\/)?(p|reels?|tv)\/([A-Za-z0-9_-]+)(?:\/|$)/i);
 				if (!m) return null;
 				u.search = '';
 				u.hash = '';
@@ -148,6 +148,25 @@
 
 		function findPostVideoEl() {
 			return findLargestVideo(true) || findLargestVideo(false);
+		}
+
+		function postPreviewAnchor(url) {
+			const metadataUrl = canonicalPostUrl(metaContent('og:url') || document.querySelector('link[rel="canonical"]')?.href);
+			if (metadataUrl !== url) return null;
+			const videoMetadata = metaContent('og:video') || metaContent('og:video:url') || metaContent('og:type').startsWith('video');
+			const article = document.querySelector('main article, [role="main"] article, article');
+			const reel = /^\/(?:reel|tv)\//i.test(location.pathname);
+			if (article && (videoMetadata || (reel && article.querySelector('img'))) &&
+				clipRectToViewport(article.getBoundingClientRect())) return article;
+			return videoMetadata || (reel && metaContent('og:image') && metaContent('og:title'))
+				? document.documentElement : null;
+		}
+
+		function preloadedFormats(url) {
+			if (url !== canonicalPostUrl(location.href) || url !== canonicalPostUrl(metaContent('og:url'))) return null;
+			const direct = metaContent('og:video:secure_url') || metaContent('og:video:url') || metaContent('og:video');
+			const format = globalThis.__veloceMedia.mediaFormat(direct, metaContent('og:video:type'));
+			return format?.kind === 'direct' ? [{ ...format, source: 'instagram' }] : null;
 		}
 
 		function findReelsViewerVideo() {
@@ -302,7 +321,7 @@
 			if (isPostPage()) {
 				const video = findPostVideoEl();
 				if (video) return el === video;
-				return true;
+				return el === postPreviewAnchor(canonicalPostUrl(location.href));
 			}
 			if (isReelsViewerPage()) {
 				const video = findReelsViewerVideo();
@@ -382,7 +401,8 @@
 			const urlKey = normalizeBadgeKey(url);
 
 			const video = findPostVideoEl();
-			if (!video) {
+			const anchor = video || postPreviewAnchor(url);
+			if (!anchor) {
 				if (lastPostBadgeKey && badges.has(lastPostBadgeKey)) {
 					removeBadge(lastPostBadgeKey);
 					lastPostBadgeKey = null;
@@ -395,14 +415,17 @@
 			}
 			lastPostBadgeKey = urlKey;
 
-			if (!shouldAttemptBadge?.(urlKey, video)) return null;
-			if (video.getAttribute(SCANNED_ATTR) && badges.has(urlKey)) return url;
+			if (!shouldAttemptBadge?.(urlKey, anchor)) return null;
 
-			const placed = placeBadge(url, video, url, true);
+			const placed = placeBadge(url, anchor, url, Boolean(video));
 			if (!placed) return null;
-			video.setAttribute(SCANNED_ATTR, '1');
-			bindReelVideoPrefetch(video, () => canonicalPostUrl(location.href) || getReelsViewerUrl());
-			ctx.eagerPrefetch(url);
+			anchor.setAttribute(SCANNED_ATTR, '1');
+			if (video) {
+				bindReelVideoPrefetch(video, () => canonicalPostUrl(location.href) || getReelsViewerUrl());
+				ctx.eagerPrefetch(url);
+			} else if (!preloadedFormats(url)) {
+				ctx.sendMessage({ type: 'VELOCE_PREFETCH_IG_EMBED', url });
+			}
 			return url;
 		}
 
@@ -641,15 +664,15 @@
 				resetCapture();
 				if (captureActive()) ctx.invokeScan?.();
 			};
-			window.addEventListener('popstate', onRoute);
-			window.navigation?.addEventListener('currententrychange', onRoute);
-			document.addEventListener('playing', (event) => {
+			const stop = globalThis.__veloceMedia.watchNavigation(onRoute);
+			const onPlaying = (event) => {
 				if (event.target?.tagName === 'VIDEO' && isReelsViewerPage()) processReelsViewer();
-			}, true);
-			const push = history.pushState.bind(history);
-			const replace = history.replaceState.bind(history);
-			history.pushState = (...args) => { push(...args); onRoute(); };
-			history.replaceState = (...args) => { replace(...args); onRoute(); };
+			};
+			document.addEventListener('playing', onPlaying, true);
+			return () => {
+				stop();
+				document.removeEventListener('playing', onPlaying, true);
+			};
 		}
 
 		function processMediaElement(el) {
@@ -755,12 +778,10 @@
 
 			const og = metaContent('og:title');
 			if (og) {
-				const m =
-					og.match(/^(.+?) on Instagram:\s*[\u201c"'](.+?)[\u201d"']\s*$/) ||
-					og.match(/^(.+?) on Instagram:\s*(.+)$/);
+				const m = og.match(/^(.+?) on Instagram:\s*([\s\S]+)$/);
 				if (m) {
 					display = m[1].trim();
-					caption = m[2].trim();
+					caption = m[2].trim().replace(/^[\u201c"']|[\u201d"']$/g, '');
 				}
 			}
 
@@ -776,9 +797,9 @@
 			if (!caption) {
 				const desc = metaContent('og:description') || metaContent('description');
 				const dm =
-					desc.match(/:\s*[\u201c"'](.+?)[\u201d"']/) ||
-					desc.match(/:\s*[\u201c"']?(.{20,200})$/);
-				if (dm) caption = dm[1].replace(/^[\u201c"']|[\u201d"']$/g, '').trim();
+					desc.match(/:\s*(?:"([^"]+)"|\u201c([^\u201d]+)\u201d)/) ||
+					desc.match(/:\s+(.{20,200})$/);
+				if (dm) caption = (dm[1] || dm[2]).replace(/^[\u201c"']|[\u201d"']$/g, '').trim();
 			}
 
 			const article =
@@ -876,6 +897,7 @@
 		return {
 			id: 'instagram',
 			isHost,
+			preloadedFormats,
 			isStoriesPage,
 			isPostPage,
 			isReelsViewerPage,
