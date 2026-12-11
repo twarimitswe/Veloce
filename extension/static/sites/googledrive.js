@@ -1,7 +1,8 @@
 (function () {
-	const viewerControl = 'button[aria-label="Download"], [role="button"][data-tooltip="Download"]';
+	const viewerControl = 'button[aria-label="Download"], [role="button"][data-tooltip="Download"], a[href*="export=download"], a[href^="https://drive.usercontent.google.com/download"]';
 	const confirmationControl = 'form#download-form #uc-download-link';
 	const { driveFileId } = globalThis.__veloceBrowserDownloads;
+	const viewerMetadata = 'meta[property="og:title"], meta[property="og:url"], meta[itemprop="url"]';
 	const previewMedia = 'video, iframe[src*="youtube.googleapis.com/embed/"], iframe[src*="youtube.com/embed/"], iframe[src*="youtube-nocookie.com/embed/"]';
 
 	window.__veloceRegisterSite?.('googledrive', (ctx) => {
@@ -27,7 +28,17 @@
 
 		function findControl() {
 			const selector = isConfirmation() ? confirmationControl : viewerControl;
-			return [...document.querySelectorAll(selector)].find(isUsable);
+			return [...document.querySelectorAll(selector)].find((control) =>
+				isUsable(control) && (control.tagName !== 'A' || driveFileId(control.href) === driveFileId(location.href)));
+		}
+
+		function hasFileMetadata() {
+			if (isConfirmation()) return false;
+			const title = document.querySelector('meta[property="og:title"]')?.content.trim();
+			const url = URL.parse(document.querySelector('meta[property="og:url"], meta[itemprop="url"]')?.content || '');
+			if (!title || !url || url.origin !== location.origin) return false;
+			const id = /^\/file\/(?:u\/\d+\/)?d\/([\w-]+)(?:\/(?:view|preview))?\/?$/i.exec(url.pathname)?.[1];
+			return !!id && id === driveFileId(location.href);
 		}
 
 		function previewRect(element) {
@@ -65,7 +76,7 @@
 			const resourceKey = current.searchParams.get('resourcekey');
 			if (resourceKey) source.searchParams.set('resourcekey', resourceKey);
 
-			const form = control.form;
+			const form = control?.form;
 			const action = form && URL.parse(form.action);
 			if (!isConfirmation() || action?.origin !== source.origin || action.pathname !== source.pathname || form.method !== 'get') {
 				return { sourceUrl: source.href, directUrl: source.href };
@@ -92,8 +103,11 @@
 				viewerTitle.replace(/\s*[-–—]\s*Google Drive\s*$/i, '').trim() || 'Google Drive file';
 			const sizeLabel = fileInfo?.textContent?.match(/\(([\d.,]+\s*[KMGTP]?i?B?)\)\s*$/i)?.[1];
 			const link = coordinatorLink(control);
-			openBrowserDownloadReview(control, location.href, fileName, () => {
-				if (findControl() !== control) throw new Error('Drive changed the download control. Open the review again.');
+			const fileId = driveFileId(location.href);
+			openBrowserDownloadReview(control || findPreview() || document.documentElement, location.href, fileName, () => {
+				if (driveFileId(location.href) !== fileId || (confirmation && findControl() !== control)) {
+					throw new Error('Drive changed the download. Open the review again.');
+				}
 				if (!link || (confirmation && !link.confirmed)) throw new Error('Drive did not provide a matching download link.');
 				// Navigate this tab directly. Drive’s viewer button otherwise opens
 				// a separate tab for its confirmation page or attachment.
@@ -106,15 +120,17 @@
 			const control = findControl();
 			const key = location.href.split('#')[0];
 			if (badgeKey && badgeKey !== key) removeBadge(badgeKey);
-			if (!control) return;
-			const anchor = findPreview() || control;
+			const confirmedPage = hasFileMetadata();
+			if (!control && !confirmedPage) return true;
+			const anchor = findPreview() || control || document.documentElement;
 			if (!shouldAttemptBadge(key, anchor)) return;
 			if (placeBadge(key, anchor, key, false, () => {
 				const current = findControl();
-				if (current) openReview(current);
+				if (current || hasFileMetadata()) openReview(current);
 			})) {
 				badgeKey = key;
 			}
+			return true;
 		}
 
 		return {
@@ -122,6 +138,7 @@
 			isHost,
 			scan,
 			isElementForeground(element) {
+				if (element === document.documentElement) return hasFileMetadata();
 				if (!isConfirmation() && element.matches?.(previewMedia)) return !!previewRect(element);
 				if (!element.matches?.(viewerControl + ', ' + confirmationControl)) return null;
 				return isUsable(element);
@@ -137,8 +154,9 @@
 				return true;
 			},
 			handleMutationNodes(nodes) {
-				const selector = isConfirmation() ? confirmationControl : viewerControl + ', ' + previewMedia;
-				if (nodes.some((node) => node.matches?.(selector) || node.querySelector?.(selector))) scan();
+				const selector = isConfirmation() ? confirmationControl : viewerControl + ', ' + previewMedia + ', ' + viewerMetadata;
+				if (globalThis.__veloceMedia.hasAddedElement(nodes, selector)) scan();
+				return true;
 			}
 		};
 	});
