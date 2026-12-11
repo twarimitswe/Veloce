@@ -26,7 +26,7 @@ pub struct JobState {
     #[serde(default)]
     pub merge_via_ytdlp: bool,
     #[serde(default)]
-    pub failed_mediafire_url: Option<String>,
+    pub failed_cdn_url: Option<String>,
     #[serde(default)]
     pub mediafire_browser_link: bool,
 }
@@ -156,7 +156,7 @@ mod tests {
             error: None,
             threads: None,
             merge_via_ytdlp: false,
-            failed_mediafire_url: None,
+            failed_cdn_url: None,
             mediafire_browser_link: false,
         }
     }
@@ -287,7 +287,7 @@ mod tests {
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
-                failed_mediafire_url: None,
+                failed_cdn_url: None,
                 mediafire_browser_link: false,
             });
             q.push_back(JobState {
@@ -305,7 +305,7 @@ mod tests {
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
-                failed_mediafire_url: None,
+                failed_cdn_url: None,
                 mediafire_browser_link: false,
             });
             q.push_back(JobState {
@@ -323,7 +323,7 @@ mod tests {
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
-                failed_mediafire_url: None,
+                failed_cdn_url: None,
                 mediafire_browser_link: false,
             });
         }

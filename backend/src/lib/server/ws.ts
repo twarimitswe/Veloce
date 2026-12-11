@@ -23,7 +23,7 @@ console.log = (...args) => logWithTime(origLog, ...args);
 console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
-import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
+import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, normalizeFormatUrl, probeMediaType, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
 import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
@@ -481,6 +481,9 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			pageSource === 'instagram' &&
 			!igAudioOnly &&
 			(!directUrl || igCdn || isInstagramSilentDashUrl(directUrl));
+		const detectedType = !directUrl && pageSource === 'generic' && !isManifestFormatUrl(spec.pageUrl)
+			? await probeMediaType(spec.pageUrl, spec.referer) : null;
+		const providedManifest = isManifestFormatUrl(spec.pageUrl) || detectedType?.kind === 'manifest';
 
 		let finalUrl = directUrl || spec.pageUrl;
 		const isMediafire = pageSource === 'mediafire' || detectMediaSource(finalUrl) === 'mediafire';
@@ -514,7 +517,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			finalUrl = gh.url;
 		} else if (
 			forceIgMerge ||
-			(!directUrl && !isDirectFileUrl(spec.pageUrl) && spec.category === VIDEO_CATEGORY)
+			(!directUrl && (providedManifest || (!isDirectFileUrl(spec.pageUrl) && detectedType?.kind !== 'direct' && spec.category === VIDEO_CATEGORY)))
 		) {
 			const source = pageSource;
 			// Instagram: always merge via yt-dlp+ffmpeg when no usable engine URL.
@@ -544,7 +547,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				const intent = running.get(id)?.intent ?? 'normal';
 				running.delete(id);
 
-				if (intent === 'cancelled' || (!result.ok && result.error === 'cancelled')) {
+				if (intent === 'cancelled' || (intent === 'normal' && !result.ok && result.error === 'cancelled')) {
 					await cleanupFiles(savePath);
 					await deleteDownloadRow(id);
 					broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
@@ -576,13 +579,12 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			}
 
 			// Prefer a single muxed CDN URL for the range engine (YouTube / others).
-			const providedManifest = isManifestFormatUrl(spec.pageUrl);
 			const muxed = providedManifest ? null : await extractMediaWithFormat(
 				spec.pageUrl,
 				'best[vcodec!=none][acodec!=none]'
 			);
 			const extracted = providedManifest ? spec.pageUrl : muxed?.url ?? (source === 'youtube' ? null : await extractMediaUrl(spec.pageUrl));
-			if (extracted && !isManifestFormatUrl(extracted)) {
+			if (extracted && !providedManifest && !isManifestFormatUrl(extracted)) {
 				finalUrl = extracted;
 			} else if (source === 'youtube' || extracted) {
 				if (hasResumeState(savePath)) {
@@ -620,7 +622,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				const intent = running.get(id)?.intent ?? 'normal';
 				running.delete(id);
 
-				if (intent === 'cancelled' || (!result.ok && result.error === 'cancelled')) {
+				if (intent === 'cancelled' || (intent === 'normal' && !result.ok && result.error === 'cancelled')) {
 					await cleanupFiles(savePath);
 					await deleteDownloadRow(id);
 					broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
@@ -1430,23 +1432,11 @@ export function setupWebSocketServer(server: Server) {
 					}
 					console.log(`[Veloce] NEW_DOWNLOAD: ${data.payload?.fileName || 'file'} | host=${new URL(data.payload.directUrl || data.payload.url).hostname}`);
 
-					// Normalize URL (strip tracking params).
-					let referer = data.payload.referer || data.payload.pageUrl;
-					let rawUrl = data.payload.url;
-					if (data.payload.directUrl && referer && rawUrl === data.payload.directUrl) {
-						rawUrl = referer;
-					}
-					if (!isManifestFormatUrl(rawUrl)) {
-						try {
-							const urlObj = new URL(rawUrl);
-							for (const p of ['utm_source', 'utm_medium', 'utm_campaign', 'igsh', 'fbclid', 'gclid', 'si']) {
-								urlObj.searchParams.delete(p);
-							}
-							rawUrl = urlObj.toString();
-						} catch {
-							console.error('Invalid URL during normalization');
-						}
-					}
+					const referer = data.payload.referer || data.payload.pageUrl;
+					const requestedUrl = data.payload.url;
+					const rawUrl = data.payload.playlist
+						? requestedUrl
+						: normalizeFormatUrl(data.payload.directUrl && referer && requestedUrl === data.payload.directUrl ? referer : requestedUrl);
 
 					const threads = Math.min(64, Math.max(1, Number(data.payload.threads) || runtime.defaultThreads));
 

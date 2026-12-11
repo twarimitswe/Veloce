@@ -212,7 +212,7 @@ impl Database {
 
     pub fn update_download_url(&self, id: &str, direct_url: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
-        conn.execute("UPDATE downloads SET direct_url = ?1 WHERE id = ?2", params![direct_url, id])?;
+        conn.execute("UPDATE downloads SET direct_url = NULLIF(?1, '') WHERE id = ?2", params![direct_url, id])?;
         Ok(())
     }
 

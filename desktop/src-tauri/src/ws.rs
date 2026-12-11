@@ -210,7 +210,7 @@ pub async fn start_ws_server(app: Arc<AppState>, clients: Arc<WsClients>, port: 
                 error: None,
                 threads: None,
                 merge_via_ytdlp: false,
-                failed_mediafire_url: None,
+                failed_cdn_url: None,
                 mediafire_browser_link: false,
             };
             app.scheduler.enqueue(job);
@@ -396,28 +396,7 @@ fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSende
     }).to_string());
 }
 
-/// Strip tracking query parameters from a URL — backend parity.
-fn strip_tracking_params(url: &str) -> String {
-    if let Ok(mut parsed) = url::Url::parse(url) {
-        let tracking_params = [
-            "utm_source", "utm_medium", "utm_campaign",
-            "igsh", "fbclid", "gclid", "si",
-        ];
-        let query = parsed.query().unwrap_or("").to_string();
-        let pairs: Vec<String> = url::form_urlencoded::parse(query.as_bytes())
-            .filter(|(k, _)| !tracking_params.contains(&k.as_ref()))
-            .map(|(k, v)| format!("{}={}", k, v))
-            .collect();
-        if pairs.is_empty() {
-            parsed.set_query(None);
-        } else {
-            parsed.set_query(Some(&pairs.join("&")));
-        }
-        parsed.to_string()
-    } else {
-        url.to_string()
-    }
-}
+
 
 async fn handle_message(
     text: &str,
@@ -574,11 +553,14 @@ async fn handle_message(
                 return;
             }
 
-            // Normalize URL: strip tracking params (backend parity).
-            let url = if crate::formats::is_manifest_format_url(raw_url) {
+            let url = if is_playlist {
                 raw_url.to_string()
             } else {
-                strip_tracking_params(raw_url)
+                let canonical = match (direct_url.as_deref(), referer.as_deref()) {
+                    (Some(direct), Some(page)) if direct == raw_url => page,
+                    _ => raw_url,
+                };
+                crate::formats::normalize_url(canonical)
             };
 
             if !crate::util::is_safe_download_url(&url) {
@@ -1048,33 +1030,10 @@ mod tests {
     }
 
     #[test]
-    fn test_strip_tracking_params_removes_known_params() {
-        let url = "https://www.instagram.com/p/ABC123/?utm_source=ig_web_copy_link&igsh=abc123&si=def456";
-        let result = strip_tracking_params(url);
-        assert_eq!(result, "https://www.instagram.com/p/ABC123/");
-    }
-
-    #[test]
-    fn test_strip_tracking_params_keeps_other_params() {
-        let url = "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDMM";
-        let result = strip_tracking_params(url);
+    fn signed_generic_url_keeps_its_query() {
         assert_eq!(
-            result,
-            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=RDMM"
+            crate::formats::normalize_url("https://example.com/file?token=a&si=z#hash"),
+            "https://example.com/file?token=a&si=z"
         );
-    }
-
-    #[test]
-    fn test_strip_tracking_params_invalid_url_returns_original() {
-        let url = "not a valid url";
-        let result = strip_tracking_params(url);
-        assert_eq!(result, "not a valid url");
-    }
-
-    #[test]
-    fn test_strip_tracking_params_no_params_unchanged() {
-        let url = "https://example.com/video.mp4";
-        let result = strip_tracking_params(url);
-        assert_eq!(result, url);
     }
 }

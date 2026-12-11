@@ -148,7 +148,8 @@ async fn list_formats_uncached(
     force: bool,
 ) -> Result<Vec<MediaFormat>, String> {
     let formats = match source {
-        formats::MediaSource::Anikoto => {
+        formats::MediaSource::Anikoto | formats::MediaSource::GoogleDrive |
+        formats::MediaSource::OpenDrive | formats::MediaSource::OmniSave => {
             let reason = formats::fail_reason_for_source(source, None);
             record_format_fail(normalized, &reason).await;
             return Err(reason);
@@ -233,7 +234,23 @@ async fn list_formats_uncached(
                 }
             }
         }
+        formats::MediaSource::Generic if formats::is_manifest_format_url(url) => {
+            vec![formats::MediaFormat {
+                id: "stream".into(), label: "Stream".into(), url: normalized.into(), ext: ".mp4".into(),
+                filesize: None, file_name: None, source: Some("generic".into()), kind: Some("manifest".into()),
+            }]
+        }
         _ => {
+            let media = if source == formats::MediaSource::Generic {
+                formats::probe_media_type(url, None).await
+            } else { None };
+            if let Some((kind, ext)) = media {
+                vec![formats::MediaFormat {
+                    id: kind.into(), label: if kind == "manifest" { "Stream".into() } else { ext[1..].to_uppercase() },
+                    url: normalized.into(), ext: ext.into(), filesize: None, file_name: None,
+                    source: Some("generic".into()), kind: Some(kind.into()),
+                }]
+            } else {
             let key = normalized.to_string();
             match tokio::task::spawn_blocking(move || ytdlp::list_formats(&key, force))
                 .await
@@ -244,6 +261,7 @@ async fn list_formats_uncached(
                     record_format_fail(normalized, &reason).await;
                     return Err(reason);
                 }
+            }
             }
         }
     };
@@ -310,6 +328,15 @@ pub async fn resolve_download_url(
     page_url: &str,
     direct_url: Option<&str>,
 ) -> Result<ResolvedFetch, String> {
+    resolve_download_with_referer(state, page_url, direct_url, None).await
+}
+
+async fn resolve_download_with_referer(
+    state: &AppState,
+    page_url: &str,
+    direct_url: Option<&str>,
+    referer: Option<&str>,
+) -> Result<ResolvedFetch, String> {
     let download_url = url::Url::parse(direct_url.unwrap_or(page_url)).ok();
     let host = download_url.as_ref().and_then(url::Url::host_str).unwrap_or("unknown");
     log::info!("[Step 1: Resolve URL] host={host}");
@@ -358,6 +385,13 @@ pub async fn resolve_download_url(
     }
 
     let source = formats::detect_source(page_url);
+    if source == formats::MediaSource::Generic {
+        match formats::probe_media_type(page_url, referer).await {
+            Some(("manifest", _)) => return Ok(ResolvedFetch::Merge),
+            Some(("direct", _)) => return Ok(ResolvedFetch::Url(page_url.into())),
+            _ => {}
+        }
+    }
     let normalized = formats::normalize_url(page_url);
     if let Some(cached) = state.best_url_cache.get(&normalized) {
         if !formats::is_manifest_format_url(&cached)
@@ -504,7 +538,7 @@ pub async fn enqueue_download_job(
         log::info!(" -> MediaFire: deferring CDN scrape until engine start (fast enqueue)");
         (req.url.clone(), false)
     } else {
-        match resolve_download_url(&state, &req.url, req.direct_url.as_deref()).await? {
+        match resolve_download_with_referer(&state, &req.url, req.direct_url.as_deref(), req.referer.as_deref()).await? {
             ResolvedFetch::Url(u) => (u, false),
             ResolvedFetch::Merge => (req.url.clone(), true),
         }
@@ -693,7 +727,7 @@ pub async fn enqueue_download_job(
         error: None,
         threads: Some(job_threads),
         merge_via_ytdlp,
-        failed_mediafire_url: None,
+        failed_cdn_url: None,
         mediafire_browser_link: req.mediafire_browser_link,
     };
 
@@ -730,11 +764,35 @@ pub fn pump_scheduler(state: Arc<AppState>) {
     }
 }
 
-async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobState, referer: Option<String>) -> Result<(), String> {
+async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::JobState, referer: Option<String>) -> Result<(), String> {
+    if job.failed_cdn_url.is_some() && formats::detect_source(&job.url) != formats::MediaSource::MediaFire {
+        state.best_url_cache.invalidate(&formats::normalize_url(&job.url));
+        match resolve_download_with_referer(&state, &job.url, None, referer.as_deref()).await? {
+            ResolvedFetch::Url(url) => {
+                state.db.update_download_url(&job.id, &url).map_err(|error| error.to_string())?;
+                job.direct_url = Some(url);
+            }
+            ResolvedFetch::Merge => {
+                state.db.update_download_url(&job.id, "").map_err(|error| error.to_string())?;
+                job.merge_via_ytdlp = true;
+                job.direct_url = None;
+            }
+        }
+    }
+    if state.db.get_download(&job.id).ok().flatten().is_some_and(|row| {
+        matches!(row.status.as_str(), "paused" | "cancelled")
+    }) {
+        state.scheduler.finish(&job.id);
+        pump_scheduler(state.clone());
+        return Ok(());
+    }
     let config = Config::from_env();
     let download_id = job.id.clone();
     let save_path_str = job.save_path.clone();
-    let merge_via_ytdlp = job.merge_via_ytdlp;
+    let merge_via_ytdlp = job.merge_via_ytdlp || job.direct_url.is_none()
+        && (formats::is_manifest_format_url(&job.url)
+            || formats::detect_source(&job.url) == formats::MediaSource::Generic
+                && formats::probe_media_type(&job.url, referer.as_deref()).await.is_some_and(|(kind, _)| kind == "manifest"));
 
     // Assemble HLS/DASH or split audio/video through yt-dlp and FFmpeg.
     if merge_via_ytdlp {
@@ -772,7 +830,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                 formats::MediaSource::Instagram | formats::MediaSource::YouTube
             );
             let stream_referer = embed_origin.as_deref().or(referer.as_deref())
-                .filter(|_| formats::is_manifest_format_url(&page_url));
+                .filter(|_| manifest);
             let last_write = std::sync::Mutex::new(None::<std::time::Instant>);
             let publish = |progress: ytdlp::StreamProgress| {
                 let mut last = last_write.lock().unwrap();
@@ -785,7 +843,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                 progress_state.emit_progress(&progress_id, progress.downloaded, progress.total, progress.speed_bps, progress.eta_secs, percent);
             };
             let on_progress = embedded_stream.then_some(&publish as &(dyn Fn(ytdlp::StreamProgress) + Sync));
-            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, on_progress)
+            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, on_progress, &cancel_flag)
         })
         .await
         .map_err(|e| format!("yt-dlp merge task failed: {e}"))?;
@@ -794,8 +852,12 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
             let mut flags = state.cancellation_flags.lock().unwrap();
             flags.remove(&id);
         }
+        if state.db.get_download(&id).ok().flatten().is_some_and(|row| row.status == "paused") {
+            state.scheduler.finish(&id);
+            pump_scheduler(state.clone());
+            return Ok(());
+        }
         state.scheduler.finish(&id);
-
         match result {
             Ok(()) => {
                 let size = std::fs::metadata(&save_path_str)
@@ -844,7 +906,7 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
         let just_queued = state.db.get_download(&download_id).ok().flatten()
             .and_then(|row| row.queued_at)
             .is_some_and(|time| chrono::Utc::now().timestamp_millis().saturating_sub(time) < 30_000);
-        let previous_failure = job.failed_mediafire_url.as_deref();
+        let previous_failure = job.failed_cdn_url.as_deref();
         let resume_from_disk = util::has_resume_state(std::path::Path::new(&job.save_path));
         if (resume_from_disk || (job.mediafire_browser_link && just_queued)) && previous_failure.is_none()
             && formats::is_mediafire_cdn_for_page(media_page, candidate)
@@ -1147,16 +1209,23 @@ async fn start_engine_for_job(state: Arc<AppState>, job: crate::scheduler::JobSt
                         state_mon.scheduler.finish(&id_mon);
                         state_mon.remove_active(&id_mon).await;
                         pump_scheduler(state_mon.clone());
-                    } else if is_mediafire && job.failed_mediafire_url.is_none()
-                        && exit_status == "failed" && error.as_deref().is_some_and(formats::is_stale_mediafire_error)
+                    } else if job.failed_cdn_url.is_none() && exit_status == "failed"
+                        && error.as_deref().is_some_and(|message| {
+                            if is_mediafire {
+                                formats::is_stale_mediafire_error(message)
+                            } else {
+                                job.direct_url.is_some() && !formats::is_direct_file_url(&job.url) &&
+                                    !formats::is_intercept_catalog_url(&job.url) && formats::is_expired_cdn_error(message)
+                            }
+                        })
                     {
                         let mut retry = job;
-                        retry.failed_mediafire_url = Some(download_url);
+                        retry.failed_cdn_url = Some(download_url);
                         state_mon.cancellation_flags.lock().unwrap().remove(&id_mon);
                         let _ = state_mon.db.update_download_status(&id_mon, "queued");
                         state_mon.emit_status(&id_mon, "queued", None).await;
                         state_mon.ws_clients.broadcast_activity(&id_mon, "refreshingLink");
-                        log::info!("[MediaFire] Refreshing rejected CDN link for {id_mon}");
+                        log::info!("Refreshing rejected CDN link for {id_mon}");
                         state_mon.scheduler.retry(retry);
                         pump_scheduler(state_mon.clone());
                     } else {
@@ -1283,6 +1352,9 @@ pub async fn cancel_download_job(state: &AppState, id: &str) -> Result<(), Strin
 pub async fn pause_download_job(state: &AppState, id: &str) -> Result<(), String> {
     state.scheduler.remove_queued(id);
     let _ = state.db.update_download_status(id, "paused");
+    if let Some(flag) = state.cancellation_flags.lock().unwrap().get(id) {
+        flag.store(true, Ordering::SeqCst);
+    }
     {
         let mut engines = state.active_engines.lock().unwrap();
         if let Some(engine) = engines.get_mut(id) {
