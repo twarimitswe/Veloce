@@ -21,6 +21,11 @@ use crate::playlist;
 use crate::state::AppState;
 use crate::util;
 
+fn anikoto_folder(base: &Path, series: &str, season: &str, named: bool) -> std::path::PathBuf {
+    let root = base.join("seasons");
+    if named { root.join(season) } else { root.join(series).join(season) }
+}
+
 /// Thread-safe registry of connected WebSocket clients.
 pub struct WsClients {
     next_id: Mutex<u64>,
@@ -509,15 +514,22 @@ async fn handle_message(
                 values.iter().map(|value| value.as_str().filter(|name| crate::formats::is_season_folder_name(name)))
                     .collect::<Option<Vec<_>>>()
             });
-            let error = if let (Some(_), Some(series), Some(seasons)) = (page, series, seasons.filter(|items| !items.is_empty())) {
+            let open = payload["open"].as_bool() == Some(true);
+            let named = payload["named"].as_bool() == Some(true);
+            let error = if let (Some(_), Some(series), Some(seasons)) = (page, series, seasons.filter(|items| {
+                !items.is_empty() && (!open || items.len() == 1)
+            })) {
                 let base = payload["baseDirectory"].as_str().filter(|value| !value.trim().is_empty())
                     .map(std::path::PathBuf::from).unwrap_or_else(|| state.app.get_runtime_settings().0);
-                let directory = base.join("seasons").join(series);
                 let mut error = None;
                 for season in seasons {
-                    if tokio::fs::create_dir_all(directory.join(season)).await.is_err() {
+                    let directory = anikoto_folder(&base, series, season, named);
+                    if tokio::fs::create_dir_all(&directory).await.is_err() {
                         error = Some("Could not create the Anikoto season folders.");
                         break;
+                    }
+                    if open && util::open_path(&directory.to_string_lossy()).is_err() {
+                        error = Some("Could not open the file explorer.");
                     }
                 }
                 error
@@ -665,11 +677,14 @@ async fn handle_message(
                 .as_str()
                 .filter(|value| !value.trim().is_empty())
                 .map(String::from);
+            let mut legacy_season_directories = Vec::new();
             let season_directory = if let Some(folders) = payload.get("seasonFolders") {
                 let parts = folders["series"].as_str().zip(folders["season"].as_str());
+                let legacy_season = folders.get("legacySeason");
                 let Some((series, season)) = parts.filter(|(series, season)| {
                     source_page.is_some() && crate::formats::is_season_folder_name(series)
                         && crate::formats::is_season_folder_name(season)
+                        && legacy_season.is_none_or(|value| value.as_str().is_some_and(crate::formats::is_season_folder_name))
                 }) else {
                     let _ = tx.send(serde_json::json!({
                         "type": "DOWNLOAD_ERROR", "downloadId": null, "requestId": data["requestId"],
@@ -679,7 +694,16 @@ async fn handle_message(
                 };
                 let base = base_directory.take().map(std::path::PathBuf::from)
                     .unwrap_or_else(|| state.app.get_runtime_settings().0);
-                let directory = base.join("seasons").join(series).join(season);
+                let named = folders["named"].as_bool() == Some(true);
+                if named {
+                    legacy_season_directories.push(anikoto_folder(&base, series, season, false));
+                    if let Some(legacy) = legacy_season.and_then(serde_json::Value::as_str) {
+                        legacy_season_directories.push(anikoto_folder(&base, series, legacy, false));
+                    }
+                } else if season == "Season 01" {
+                    legacy_season_directories.push(anikoto_folder(&base, series, series, false));
+                }
+                let directory = anikoto_folder(&base, series, season, named);
                 base_directory = Some(directory.to_string_lossy().into_owned());
                 Some(directory)
             } else {
@@ -693,6 +717,9 @@ async fn handle_message(
                 source_page.is_some() && crate::formats::mega_play_origin(Some(referer)).is_some()
             });
             let existing = state.app.db.find_resumable_by_url(source_key, variant, legacy_referer, season_directory.as_deref()).ok().flatten()
+                .or_else(|| legacy_season_directories.iter().find_map(|directory| {
+                    state.app.db.find_resumable_by_url(source_key, variant, legacy_referer, Some(directory)).ok().flatten()
+                }))
                 .or_else(|| source_page.as_ref().and_then(|_| state.app.db.find_resumable_by_url(&url, variant, None, season_directory.as_deref()).ok().flatten())
                     .filter(|row| row.source_page.is_none()));
             if let Some(existing) = existing {
@@ -717,14 +744,23 @@ async fn handle_message(
                 if state.app.scheduler.is_active(&existing.id) {
                     return;
                 }
+                if season_directory.is_some() {
+                    base_directory = std::path::Path::new(&existing.save_path)
+                        .parent().map(|directory| directory.to_string_lossy().into_owned());
+                }
                 saved_path = Some(existing.save_path);
                 download_id = existing.id;
             } else if !payload["confirmRepeat"].as_bool().unwrap_or(false) {
-                if let Ok(Some(done)) = state.app.db.find_completed_on_disk_by_url(source_key, variant, season_directory.as_deref()) {
+                let done = state.app.db.find_completed_on_disk_by_url(source_key, variant, season_directory.as_deref()).ok().flatten()
+                    .or_else(|| legacy_season_directories.iter().find_map(|directory| {
+                        state.app.db.find_completed_on_disk_by_url(source_key, variant, Some(directory)).ok().flatten()
+                    }));
+                if let Some(done) = done {
                     let _ = tx.send(serde_json::json!({
                         "type": "DOWNLOAD_CONFIRM_REQUIRED",
                         "requestId": data["requestId"],
                         "fileName": done.file_name,
+                        "downloadId": done.id,
                     }).to_string());
                     return;
                 }

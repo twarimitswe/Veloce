@@ -480,10 +480,10 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			pageSource === 'instagram' &&
 			!igAudioOnly &&
 			(!directUrl || igCdn || isInstagramSilentDashUrl(directUrl));
+
 		const detectedType = !directUrl && pageSource === 'generic' && !isManifestFormatUrl(spec.pageUrl)
 			? await probeMediaType(spec.pageUrl, spec.referer) : null;
 		const providedManifest = isManifestFormatUrl(spec.pageUrl) || detectedType?.kind === 'manifest';
-
 		let finalUrl = directUrl || spec.pageUrl;
 		const isMediafire = pageSource === 'mediafire' || detectMediaSource(finalUrl) === 'mediafire';
 
@@ -938,7 +938,11 @@ interface QueueOpts {
 	ext?: string;
 	referer?: string;
 	sourcePage?: string;
-	seasonFolders?: { series: string; season: string };
+	seasonFolders?: { series: string; season: string; named?: boolean; legacySeason?: string };
+}
+
+function anikotoFolder(series: string, season: string, named: boolean) {
+	return named ? path.join('seasons', season) : path.join('seasons', series, season);
 }
 
 /**
@@ -1050,7 +1054,7 @@ async function queueDownload(opts: QueueOpts) {
 	}
 }
 
-async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadId: string } | { ok: false; error: string } | { ok: false; confirm: string }> {
+async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadId: string } | { ok: false; error: string } | { ok: false; confirm: string; downloadId: string }> {
 	const ghPage = resolveGithubDownloadUrl(opts.rawUrl);
 	if ('error' in ghPage) return { ok: false, error: ghPage.error };
 	let rawUrl = ghPage.url;
@@ -1088,9 +1092,18 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	const category = cat.category;
 	rawName = cat.rawName;
 
-	const folder = opts.seasonFolders ? path.join('seasons', opts.seasonFolders.series, opts.seasonFolders.season) : category;
+	const folders = opts.seasonFolders;
+	const folder = folders ? anikotoFolder(folders.series, folders.season, folders.named === true) : category;
 	const desiredPath = safeJoin(opts.baseDir, folder, rawName);
 	if (!desiredPath) return { ok: false, error: 'Invalid file path' };
+	const seasonDirectories = new Set([path.dirname(desiredPath)]);
+	if (folders) {
+		const legacy = folders.named ? [folders.season, folders.legacySeason]
+			: folders.season === 'Season 01' ? [folders.series] : [];
+		for (const season of legacy) {
+			if (season) seasonDirectories.add(path.resolve(opts.baseDir, anikotoFolder(folders.series, season, false)));
+		}
+	}
 
 	const sameSource = await db.select().from(downloads).where(opts.sourcePage
 		? or(
@@ -1104,7 +1117,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 	const mediafire = detectMediaSource(opts.rawUrl) === 'mediafire';
 	const matching = sameSource.filter((d) => opts.sourcePage
 		? d.fileName === rawName && (!d.sourcePage || d.sourcePage === opts.sourcePage) &&
-			(!opts.seasonFolders || path.dirname(d.savePath) === path.dirname(desiredPath))
+			(!folders || seasonDirectories.has(path.dirname(d.savePath)))
 		: mediafire || !directUrl || d.fileName === rawName || d.directUrl === directUrl);
 	const active = matching.find((d) => ['queued', 'downloading'].includes(d.status) || running.has(d.id));
 	const unfinished = matching.filter((d) => ['paused', 'error', 'failed'].includes(d.status));
@@ -1134,7 +1147,7 @@ async function queueDownloadOnce(opts: QueueOpts): Promise<{ ok: true; downloadI
 		return { ok: true, downloadId: duplicate.id };
 	}
 	const done = matching.find((d) => d.status === 'completed' && completedFileStillExists(d.savePath) && !hasResumeState(d.savePath));
-	if (done && !opts.confirmRepeat) return { ok: false, confirm: done.fileName };
+	if (done && !opts.confirmRepeat) return { ok: false, confirm: done.fileName, downloadId: done.id };
 
 	if (opts.seasonFolders) await mkdir(path.dirname(desiredPath), { recursive: true });
 	const savePath = await reserveSavePath(desiredPath);
@@ -1396,16 +1409,27 @@ export function setupWebSocketServer(server: Server) {
 				}
 
 				if (data.type === 'PREPARE_ANIKOTO_FOLDERS') {
-					const { pageUrl, series, seasons, baseDirectory } = data.payload ?? {};
+					const { pageUrl, series, seasons, baseDirectory, named, open } = data.payload ?? {};
 					let error: string | undefined;
 					if (!anikotoEpisodeUrl(pageUrl) || !isSeasonFolderName(series) ||
-						!Array.isArray(seasons) || !seasons.length || !seasons.every(isSeasonFolderName)) {
+						!Array.isArray(seasons) || !seasons.length || !seasons.every(isSeasonFolderName) ||
+						(open === true && seasons.length !== 1)) {
 						error = 'Invalid Anikoto season folder.';
 					} else {
 						const root = typeof baseDirectory === 'string' && baseDirectory.trim() ? baseDirectory : runtime.baseDirectory;
 						try {
-							await Promise.all([...new Set(seasons)].map((season) =>
-								mkdir(path.resolve(root, 'seasons', series, season), { recursive: true })));
+							const directories = [...new Set(seasons)].map((season) =>
+								path.resolve(root, anikotoFolder(series, season, named === true)));
+							await Promise.all(directories.map((directory) => mkdir(directory, { recursive: true })));
+							if (open === true) {
+								const command = process.platform === 'win32' ? 'explorer.exe'
+									: process.platform === 'darwin' ? 'open' : 'xdg-open';
+								await new Promise<void>((resolve, reject) => {
+									const child = spawn(command, [directories[0]!], { stdio: 'ignore', detached: true });
+									child.once('error', reject);
+									child.once('spawn', () => { child.unref(); resolve(); });
+								}).catch(() => { error = 'Could not open the file explorer.'; });
+							}
 						} catch {
 							error = 'Could not create the Anikoto season folders.';
 						}
@@ -1476,7 +1500,8 @@ export function setupWebSocketServer(server: Server) {
 					const sourcePage = anikotoEpisodeUrl(data.payload.pageUrl);
 					const seasonFolders = data.payload.seasonFolders;
 					if (seasonFolders !== undefined && (!sourcePage || !isSeasonFolderName(seasonFolders?.series) ||
-						!isSeasonFolderName(seasonFolders?.season))) {
+						!isSeasonFolderName(seasonFolders?.season) ||
+						(seasonFolders.legacySeason !== undefined && !isSeasonFolderName(seasonFolders.legacySeason)))) {
 						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: 'Invalid Anikoto season folder.' }));
 						return;
 					}
@@ -1498,7 +1523,7 @@ export function setupWebSocketServer(server: Server) {
 					});
 					if (!result.ok) {
 						ws.send(JSON.stringify('confirm' in result
-							? { type: 'DOWNLOAD_CONFIRM_REQUIRED', requestId: data.requestId, fileName: result.confirm }
+							? { type: 'DOWNLOAD_CONFIRM_REQUIRED', requestId: data.requestId, fileName: result.confirm, downloadId: result.downloadId }
 							: { type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: result.error }));
 					}
 				} else if (data.type === 'LIST_FORMATS') {
