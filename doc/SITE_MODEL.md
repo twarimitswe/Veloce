@@ -53,7 +53,7 @@ another platform's URL.
 
 | Signature | Hosts | List path | Download path |
 |---|---|---|---|
-| `youtube` | `youtube.com`, `youtu.be` | yt-dlp `-J`, cookies (chrome→chromium→firefox) then player clients `android`/`web`/`ios` then none; `--js-runtimes node` always | muxed progressive URL for the range engine; DASH split → yt-dlp+ffmpeg merge |
+| `youtube` | `youtube.com`, `youtu.be` | Active player’s signed muxed formats first, then yt-dlp with browser cookies and public Android/iOS clients. Uses `--js-runtimes node`. | The selected progressive URL goes to the range engine. A rejected CDN link is refreshed using the same itag. Split streams use yt-dlp + FFmpeg. |
 | `instagram` | `instagram.com` | A public embed can supply the current post's MP4. Otherwise use yt-dlp `-J` + cookies for post, reel, story and carousel formats. | The MP4 goes to the range engine. Split streams use yt-dlp + FFmpeg. |
 | `tiktok` | `tiktok.com` | generic yt-dlp race | direct/muxed |
 | `twitter` | `twitter.com`, `x.com` | generic yt-dlp race | direct/muxed |

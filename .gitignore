@@ -46,15 +46,12 @@ vite.config.ts.timestamp-*
 **/Downloads/Veloce/media/
 
 # ── Environment ──────────────────────────────────────────────────────────────
-.env
-.env.*
 !.env.example
 !.env.test
 .tmp/
 
 # ── IDE / Editor ─────────────────────────────────────────────────────────────
 .idea/
-.vscode/
 *.swp
 *.swo
 *~
@@ -83,3 +80,4 @@ backend/bin/yt-dlp.local
 desktop/src-tauri/icons/*
 !desktop/src-tauri/icons/icon.svg
 desktop/src-tauri/binaries/
+config.bat
