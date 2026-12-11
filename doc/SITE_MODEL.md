@@ -34,10 +34,11 @@ share a cache entry if both produce the **same string**.
    The `/shorts/` form is **kept**, not rewritten to `watch?v=`.
 4. **Instagram:** drop the entire query string, drop the trailing slash, and map
    `/reels/` → `/reel/`. `…/p/ABC/?igsh=x` → `https://www.instagram.com/p/ABC`.
-5. **Everything else (generic / direct CDN):** drop the fragment only. Query string
+5. **TikTok and X:** TikTok video permalinks use `www.tiktok.com`. Twitter and X status permalinks use `x.com`. Tracking queries and view-specific suffixes are removed.
+6. **Everything else (generic / direct CDN):** drop the fragment only. Query string
    and trailing slash are **preserved** (`…/v.mp4?token=abc#f` → `…/v.mp4?token=abc`).
-6. A string that does not parse as a URL is returned unchanged.
-7. `normalize(normalize(x)) === normalize(x)` for every input.
+7. A string that does not parse as a URL is returned unchanged.
+8. `normalize(normalize(x)) === normalize(x)` for every input.
 
 Desktop tests cover Shorts, tracking parameters on YouTube and Instagram, and
 preservation of signed queries and trailing slashes on generic URLs.
@@ -53,15 +54,21 @@ another platform's URL.
 | Signature | Hosts | List path | Download path |
 |---|---|---|---|
 | `youtube` | `youtube.com`, `youtu.be` | yt-dlp `-J`, cookies (chrome→chromium→firefox) then player clients `android`/`web`/`ios` then none; `--js-runtimes node` always | muxed progressive URL for the range engine; DASH split → yt-dlp+ffmpeg merge |
-| `instagram` | `instagram.com` | yt-dlp `-J` + cookies, `/p/` and `/reel/` variants, carousel = playlist expand | merge via yt-dlp+ffmpeg (CDN often has no Content-Length); audio-only keeps a direct CDN path |
+| `instagram` | `instagram.com` | A public embed can supply the current post's MP4. Otherwise use yt-dlp `-J` + cookies for post, reel, story and carousel formats. | The MP4 goes to the range engine. Split streams use yt-dlp + FFmpeg. |
 | `tiktok` | `tiktok.com` | generic yt-dlp race | direct/muxed |
 | `twitter` | `twitter.com`, `x.com` | generic yt-dlp race | direct/muxed |
 | `mediafire` | `mediafire.com`, `download*.mediafire.com` | The browser Download button supplies the CDN URL when available. The coordinators can also scrape the page. | Engine discovery checks fresh browser links. The coordinator refreshes other links at start and retries a rejected CDN URL once. |
+| `omnisave` | MovieBox, netfilm, videodownloader.site, aoneroom.com | Download Options badge lists site-provided qualities and captions for the current page | Pre-resolved file |
+| `opendrive` | opendrive.com, od.lk | Browser player | Signed-in browser or range engine |
+| `googledrive` | drive.google.com, drive.usercontent.google.com | Browser download control | Signed-in browser or range engine |
+| `anikoto` | anikototv.bz | Episode badge appears when the player area enters view. Use site-provided qualities when available, then fall back to the player. | Range engine or manifest merge |
 | `direct` | file extension in path on any host | single "Direct" row, no yt-dlp | range engine |
-| `generic` | anything else | yt-dlp chrome→chromium→none | range engine / muxed |
+| `generic` | anything else | Media MIME probe, then yt-dlp | range engine / muxed |
 
 Reference implementations: `backend/src/lib/server/formatSources.ts` `detectMediaSource`
 and `desktop/src-tauri/src/formats.rs` `detect_source`.
+
+Anikoto episode and season reviews list the available episodes while quality discovery runs. **Choose save folder** opens the system folder picker for that download. **Download** creates the required folders under `seasons/<season title>`.
 
 ---
 
@@ -79,8 +86,7 @@ or the URL matches `.m3u8` / `.mpd`, omit `directUrl` so the coordinator re-extr
 
 A signed CDN `progressive` URL from a warm cache can be **expired** by the time the
 job runs. The coordinator re-extracts once from the page URL on an
-expired-CDN-looking failure before surfacing the error (Node: `runDownloadJob`
-`looksLikeStaleCdnFailure`; the desktop side is the follow-up in PIPELINE_AUDIT C3).
+expired-CDN-looking failure before surfacing the error in both coordinators.
 
 ---
 
@@ -108,3 +114,9 @@ checklist is:
 One declarative descriptor per platform — `{ match, normalizeKey, listStrategy,
 downloadStrategy, failReason }` — emitted as data that all three runtimes read,
 so §1–§3 stop being hand-copied. Tracked as B3/B5 in the audit.
+
+## 5. Browser dispatch
+
+`extension/static/media-utils.js` provides browser URL normalization, route matching, naming, and open shadow DOM traversal. The registry initializes one handler for the current route. A route without a dedicated handler uses `sites/catchall.js`.
+
+The catch-all reads the browser-selected source and declared alternatives. It uses bounded, recent fetch and XHR metadata when a single visible browser-only player has an unambiguous source. Encrypted players are excluded. Pre-resolved formats go directly into the picker. Unresolved URLs use the coordinator on badge click.

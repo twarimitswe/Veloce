@@ -41,8 +41,11 @@ Detected in `formatSources.ts` → `detectMediaSource(url)`:
 | `twitter` | `twitter.com`, `x.com` | Generic yt-dlp race | |
 | `mediafire` | `mediafire.com`, `download*.mediafire.com` | Visible Download button → CDN URL, with page scrape as fallback | Validate a freshly selected CDN link during engine discovery, or re-resolve at job start. Refresh once if the CDN rejects it. |
 | `anikoto` | `anikototv.bz`, `www.anikototv.bz` | Browser player and episode download dialog | Direct files go to Rust. HLS uses the MegaPlay origin as the referrer. Progress comes from yt-dlp, and the timeout measures time since the last increase in downloaded bytes. |
+| `omnisave` | MovieBox, netfilm, videodownloader.site, aoneroom.com | Browser API response | Pre-resolved link goes to the range engine |
+| `opendrive` | `opendrive.com`, `od.lk` | Browser player | Use the browser or the captured file URL |
+| `googledrive` | `drive.google.com`, `drive.usercontent.google.com` | Browser download control | Use the signed-in browser when Drive requires it |
 | `direct` | `.mp4`, `.mkv`, etc. on any host | Single “Direct” row | Rust engine range download |
-| `generic` | Everything else | yt-dlp Chrome → Chromium → no cookies | Fallback |
+| `generic` | Everything else | Media MIME probe, then yt-dlp | Range engine or merge |
 
 **Adding a new signature (e.g. `moviebox`, `vimeo`):**
 
@@ -119,7 +122,7 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 
 | Piece | Location |
 |-------|----------|
-| Site registry | `extension/static/sites/registry.js` — `__veloceRegisterSite` / `__veloceCreateSiteHandlers` |
+| Site registry | `extension/static/sites/registry.js` — `__veloceRegisterSite` / `__veloceCreateSiteHandler` |
 | YouTube handler | `extension/static/sites/youtube.js` — feed cards, watch/Shorts, playlists |
 | Instagram handler | `extension/static/sites/instagram.js` — feed, post/reel, Stories |
 | OmniSave / MovieBox | `extension/static/sites/omnisave.js` — download-modal intercept |
@@ -135,12 +138,12 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 2. `/moviedetail/...` — metadata + “Watch Online”; still no CDN until player opens.
 3. Player (`netfilm.world/spa/videoPlayPage/...`) — open **Download Options** modal; site calls `h5-api.aoneroom.com/wefeed-h5api-bff/subject/download`.
 4. Veloce caches `list[]` → video qualities, `captions`/`extCaptions[]` → subtitles.
-5. Click quality or subtitle in modal → Veloce menu with filename `{Title}_{720p|English}.ext`.
+5. Click the Veloce badge in the Download Options dialog to see the available formats and subtitles. Clicking a site quality or subtitle still opens the Veloce menu with filename `{Title}_{720p|English}.ext`.
 
 **Adding a new well-known site:**
 
 1. Create `extension/static/sites/<name>.js` exporting `create<Name>Site(ctx)` via `__veloceRegisterSite`
-2. Add the file to `manifest.json` `content_scripts` **before** `content.js`
+2. Register the route in `media-utils.js` and include the handler before `content.js` in the manifest and hot-reload list
 3. Implement handler methods used by `content.js` (`isHost`, `scan`, `processMediaElement`, etc. — copy from YouTube/Instagram)
 4. Document in the site registry table below
 
@@ -158,7 +161,7 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 | Site / family | Signature | Behavior class | Format source | Notes |
 |---------------|-----------|----------------|---------------|-------|
 | YouTube | `youtube` | A | yt-dlp `-J` | Card-scoped watch URL; **watch page** badge on `#movie_player video`; SPA `v=` changes reset badges + prefetch focus; **no sidebar prefetch** on watch (main player only); radio `list=RD…` stripped to `watch?v=ID` |
-| Instagram | `instagram` | A | yt-dlp + cookies | **Feed:** `main article`. **Post/reel page** (`/p/ID`, `/reel/ID`): badge on main viewer `video` (URL from address bar). **Stories:** `/stories/user/ID`. Photo-only = no badge. **No prefetch** on feed. |
+| Instagram | `instagram` | A | Public embed MP4 or yt-dlp + cookies | **Feed:** `main article`. **Post/reel page:** use the viewer or a matching media preview while it loads. **Stories:** `/stories/user/ID`. Photo-only viewer pages do not get a badge. **No prefetch** on feed. |
 | TikTok | `tiktok` | A | yt-dlp | Dedicated handler `sites/tiktok.js`: card-scoped permalink anchor (not center hit-testing, which TikTok's overlay UI blocks); feed-scroll prefetch like YouTube sidebar |
 | X/Twitter | `twitter` | A | yt-dlp | Dedicated `sites/twitter.js` resolves `blob:`-sourced timeline/permalink video to the tweet's `/status/ID` URL |
 | MediaFire | `mediafire` | C | Visible Download button or HTML scrape | Validate the selected browser link at engine start. Refresh older links and retry a rejected CDN URL once. |
@@ -168,7 +171,7 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 | Declared HTML media | Page signature or `direct` | B | Selected `currentSrc` or the sole declared `<source>` | A known file MIME can identify an extensionless URL. HLS and DASH resolve from the page and use yt-dlp/FFmpeg. Remove the badge when the player signals encrypted media. |
 | OpenDrive | Browser download | B | OpenDrive player iframe | `sites/opendrive.js` badges the active `iframe.tabframe[src*="/player/"]`. The shared review offers the corresponding `/download/{fileId}` route to Veloce or the signed-in browser. |
 | Google Drive | Browser download | B | Drive download controls | `sites/googledrive.js` badges the upper-right corner of the visible video or `youtube.googleapis.com/embed/…` iframe. It uses the Drive Download button when no video is visible and `form#download-form #uc-download-link` on the confirmation page. The review offers the Rust engine, the original signed-in browser action, and Close. Drive may require the browser action. |
-| Anikoto | `anikoto` | D | Episode Download dialog and exposed MegaPlay sources | `sites/anikoto.js` opens the selected title from a catalog badge. On the episode it lists visible download links and the selected player’s accessible sources. |
+| Anikoto | `anikoto` | D | Episode Download dialog and exposed MegaPlay sources | Read episodes from `#w-episodes` in the current tab. Check related seasons from `#watch-order` and `#ani-seasons` in the same tab. Offer Seasons only after loading two episode lists. Batch jobs use the selected quality or the highest known quality below it. |
 
 When you implement a new row, **save the link behavior class and handler here** before merging.
 
@@ -201,7 +204,7 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 | Reels tab | `/reels/` or `/reels/ID` | Playing reel `video` | `/reel/ID` (normalize `reels` → `reel`) |
 | Stories | `/stories/user/ID` | Largest story `video` | `/stories/user/ID` |
 
-**Prefetch:** Reels/post viewer only when reel **starts playing**; keep previous reel in prefetch window (2 slots).
+**Prefetch:** The dedicated viewer can read the current post’s public embed while a verified video preview is visible. Keep the current and previous playing reels in the prefetch window. Skip feed prefetch.
 
 ### TikTok (`extension/static/sites/tiktok.js`)
 
@@ -239,7 +242,7 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 | Home | `.ani.poster > a[href*="/watch/"]` | Visible poster link | Matching show or episode page |
 | Episode | `#player-wrapper #player`, then `#player-wrapper #player iframe[src]` | Player area before playback, then the active iframe | Browser-exposed source from the selected MegaPlay server. Preserve the episode for Source page and send only the MegaPlay origin as the manifest referrer. |
 | Episode download dialog | `#downloadModalBody a[href]` and `#w-servers [download-data]` | Clicked download link or player badge | Site-provided file or browser download page |
-| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist` | Player menu | Review one season or linked seasons and choose a starting episode. Confirmation creates `seasons/<series>/<season>/` before the browser resolves and queues the selected episodes. |
+| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist` | Player menu | Review the episode list while quality discovery runs. The native folder picker applies to this batch. Download creates `seasons/<season title>/` before resolving and queuing episodes. |
 
 ---
 
@@ -381,7 +384,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.18** adds Anikoto batch review, episode range selection, and a dedicated seasons folder. Chromium and Gecko builds offer Veloce or the browser in the download review. Hidden tabs suspend observation.
+- Extension **v1.8.25** handles late YouTube and TikTok players, matching Instagram video previews, and Google Drive file metadata before the toolbar loads. The active site handler owns these badges and reuses the same badge when its anchor changes.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
