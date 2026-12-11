@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
 	anikotoEpisodeUrl,
+	classifyMediaType,
 	detectMediaSource,
 	downloadSourcePage,
 	failReasonForSource,
@@ -38,7 +39,11 @@ describe('detectMediaSource', () => {
 	});
 
 	it('falls back to generic', () => {
-		expect(detectMediaSource('https://cdn.example.com/v.mp4')).toBe('generic');
+		expect(detectMediaSource('https://cdn.example.com/v.mp4')).toBe('direct');
+		expect(detectMediaSource('https://example.com/youtube.com/watch?v=x')).toBe('generic');
+		expect(detectMediaSource('https://drive.google.com/file/d/id/view')).toBe('googledrive');
+		expect(detectMediaSource('https://od.lk/player/id')).toBe('opendrive');
+		expect(detectMediaSource('https://netfilm.world/spa/videoPlayPage/id')).toBe('omnisave');
 	});
 });
 
@@ -87,4 +92,10 @@ describe('isInstagramMediaPageUrl', () => {
 		expect(isInstagramMediaPageUrl('https://www.instagram.com/')).toBe(false);
 		expect(isInstagramMediaPageUrl('https://www.instagram.com/someuser/')).toBe(false);
 	});
+});
+
+it('routes a declared MIME type before inspecting the filename', () => {
+	expect(classifyMediaType('video/mp4; charset=UTF-8')).toEqual({ kind: 'direct', ext: '.mp4' });
+	expect(classifyMediaType('application/vnd.apple.mpegurl')).toEqual({ kind: 'manifest', ext: '.mp4' });
+	expect(classifyMediaType('text/html')).toBeNull();
 });

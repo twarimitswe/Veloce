@@ -772,6 +772,7 @@ pub fn download_merged_to_file(
     manifest: bool,
     referer: Option<&str>,
     stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
+    cancel: &AtomicBool,
 ) -> Result<(), String> {
     if !ffmpeg_available() {
         return Err(
@@ -835,7 +836,7 @@ pub fn download_merged_to_file(
             page_url.to_string(),
         ]);
 
-        match execute_ytdlp_with_progress(&args, 180, None, stream_progress) {
+        match execute_ytdlp_with_progress(&args, 180, Some(cancel), stream_progress) {
             Ok(_) => {
                 if let Ok(meta) = std::fs::metadata(save_path) {
                     if meta.len() > 0 {
@@ -845,6 +846,9 @@ pub fn download_merged_to_file(
                 last_err = "yt-dlp merge produced an empty file".into();
             }
             Err(e) => {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err("cancelled".into());
+                }
                 last_err = e;
             }
         }

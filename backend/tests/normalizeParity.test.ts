@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { runInNewContext, createContext } from 'node:vm';
 import { describe, it, expect } from 'vitest';
 import { normalizeFormatUrl } from '../src/lib/server/extractor';
 
@@ -13,6 +15,12 @@ import { normalizeFormatUrl } from '../src/lib/server/extractor';
  * This file pins the Node/backend reference. Any change here is a deliberate
  * contract change and must be mirrored in the other three implementations.
  */
+const extension = { URL, __veloceMedia: undefined } as unknown as {
+	URL: typeof URL;
+	__veloceMedia: { normalizeFormatUrl: (url: string) => string };
+};
+runInNewContext(readFileSync(new URL('../../extension/static/media-utils.js', import.meta.url), 'utf8'), extension);
+
 const CASES: Array<[input: string, expected: string]> = [
 	// YouTube — canonical watch URL, playlist / index / radio params stripped
 	['https://youtu.be/dQw4w9WgXcQ', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'],
@@ -39,6 +47,10 @@ const CASES: Array<[input: string, expected: string]> = [
 	['https://cdn.example.com/video.mp4?token=abc#frag', 'https://cdn.example.com/video.mp4?token=abc'],
 	['https://example.com/page/', 'https://example.com/page/'],
 
+	['https://www.tiktok.com/@tw/video/123?lang=en', 'https://www.tiktok.com/@tw/video/123'],
+	['https://mobile.twitter.com/tw/status/123/video/1?t=x', 'https://x.com/tw/status/123'],
+	['https://cdn.example.com/youtube.com?v=abc&si=token', 'https://cdn.example.com/youtube.com?v=abc&si=token'],
+
 	// Non-URL input passes through unchanged
 	['not a url', 'not a url']
 ];
@@ -47,6 +59,7 @@ describe('normalizeFormatUrl — cross-layer cache-key contract', () => {
 	for (const [input, expected] of CASES) {
 		it(`${input} → ${expected}`, () => {
 			expect(normalizeFormatUrl(input)).toBe(expected);
+			expect(extension.__veloceMedia.normalizeFormatUrl(input)).toBe(expected);
 		});
 	}
 
@@ -56,4 +69,22 @@ describe('normalizeFormatUrl — cross-layer cache-key contract', () => {
 			expect(normalizeFormatUrl(once)).toBe(once);
 		}
 	});
+});
+
+it('instantiates one route factory and uses the catch-all on unrelated hosts', () => {
+	const context = createContext({ URL });
+	for (const script of ['media-utils.js', 'sites/registry.js']) {
+		runInNewContext(readFileSync(new URL('../../extension/static/' + script, import.meta.url), 'utf8'), context);
+	}
+	const choices: string[] = [];
+	for (const site of ['youtube', 'twitter', 'googledrive', 'catchall']) {
+		context.__veloceRegisterSite(site, () => { choices.push(site); return { id: site }; });
+	}
+	for (const url of [
+		'https://www.youtube.com/watch?v=test',
+		'https://x.com/user/status/123',
+		'https://drive.google.com/file/d/movie/view',
+		'https://example.com/watch?source=youtube.com'
+	]) context.__veloceCreateSiteHandler({}, new URL(url));
+	expect(choices).toEqual(['youtube', 'twitter', 'googledrive', 'catchall']);
 });

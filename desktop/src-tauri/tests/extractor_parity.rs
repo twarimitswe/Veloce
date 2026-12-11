@@ -1,7 +1,7 @@
 mod common;
 
 use veloce_desktop_lib::formats::{
-    detect_source, instagram_url_variants, is_direct_file_url, is_extractor_domain,
+    classify_media_type, detect_source, instagram_url_variants, is_direct_file_url, is_extractor_domain,
     is_instagram_media_page_url, is_manifest_format_url, normalize_url, MediaFormat, MediaSource,
 };
 use veloce_desktop_lib::ytdlp;
@@ -138,4 +138,17 @@ async fn download_list_formats_direct_and_github_paths() {
     .await
     .expect("github");
     assert!(gh[0].url.contains("raw.githubusercontent.com"));
+}
+
+#[test]
+fn browser_dispatch_and_manifest_mime_match_node() {
+    assert_eq!(detect_source("https://example.com/youtube.com/watch?v=x"), MediaSource::Generic);
+    assert_eq!(detect_source("https://drive.google.com/file/d/id/view"), MediaSource::GoogleDrive);
+    assert_eq!(detect_source("https://od.lk/player/id"), MediaSource::OpenDrive);
+    assert_eq!(detect_source("https://netfilm.world/spa/videoPlayPage/id"), MediaSource::OmniSave);
+    assert_eq!(normalize_url("https://mobile.twitter.com/tw/status/123/video/1?t=x"), "https://x.com/tw/status/123");
+    assert_eq!(normalize_url("https://www.tiktok.com/@tw/video/123?lang=en"), "https://www.tiktok.com/@tw/video/123");
+    assert_eq!(classify_media_type("video/mp4; charset=UTF-8"), Some(("direct", ".mp4")));
+    assert_eq!(classify_media_type("application/vnd.apple.mpegurl"), Some(("manifest", ".mp4")));
+    assert_eq!(classify_media_type("text/html"), None);
 }

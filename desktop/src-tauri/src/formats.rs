@@ -14,6 +14,9 @@ pub enum MediaSource {
     Twitter,
     MediaFire,
     Anikoto,
+    GoogleDrive,
+    OpenDrive,
+    OmniSave,
     GitHub,
     Direct,
     Generic,
@@ -196,23 +199,32 @@ impl FormatCache {
 }
 
 /// Detect the media source from a URL.
+fn host_is(host: &str, domain: &str) -> bool {
+    host == domain || host.strip_suffix(domain).is_some_and(|prefix| prefix.ends_with('.'))
+}
+
 pub fn detect_source(url: &str) -> MediaSource {
-    if url::Url::parse(url).ok().is_some_and(|url| {
-        matches!(url.host_str(), Some("anikototv.bz" | "www.anikototv.bz"))
-    }) {
-        return MediaSource::Anikoto;
-    }
-    let lower = url.to_lowercase();
-    if lower.contains("youtube.com") || lower.contains("youtu.be") {
+    let Ok(parsed) = url::Url::parse(url) else { return MediaSource::Generic; };
+    if !matches!(parsed.scheme(), "http" | "https") { return MediaSource::Generic; }
+    let host = parsed.host_str().unwrap_or_default();
+    if host_is(host, "youtube.com") || host == "youtu.be" {
         MediaSource::YouTube
-    } else if lower.contains("instagram.com") {
+    } else if host_is(host, "instagram.com") {
         MediaSource::Instagram
-    } else if lower.contains("tiktok.com") {
+    } else if host_is(host, "tiktok.com") {
         MediaSource::TikTok
-    } else if lower.contains("twitter.com") || lower.contains("x.com") {
+    } else if host_is(host, "twitter.com") || host_is(host, "x.com") {
         MediaSource::Twitter
-    } else if lower.contains("mediafire.com") {
+    } else if host_is(host, "mediafire.com") {
         MediaSource::MediaFire
+    } else if matches!(host, "anikototv.bz" | "www.anikototv.bz") {
+        MediaSource::Anikoto
+    } else if matches!(host, "drive.google.com" | "drive.usercontent.google.com") {
+        MediaSource::GoogleDrive
+    } else if host_is(host, "opendrive.com") || host == "od.lk" {
+        MediaSource::OpenDrive
+    } else if is_intercept_catalog_url(url) {
+        MediaSource::OmniSave
     } else if is_github_url(url) {
         MediaSource::GitHub
     } else if is_direct_file_url(url) {
@@ -222,11 +234,58 @@ pub fn detect_source(url: &str) -> MediaSource {
     }
 }
 
+pub fn classify_media_type(header: &str) -> Option<(&'static str, &'static str)> {
+    let mime = header.split(';').next()?.trim().to_ascii_lowercase();
+    let ext = match mime.as_str() {
+        "application/vnd.apple.mpegurl" | "application/x-mpegurl" | "application/dash+xml" => return Some(("manifest", ".mp4")),
+        "video/mp4" => ".mp4",
+        "video/webm" | "audio/webm" => ".webm",
+        "video/ogg" => ".ogv",
+        "video/quicktime" => ".mov",
+        "video/x-matroska" => ".mkv",
+        "audio/mp4" => ".m4a",
+        "audio/mpeg" => ".mp3",
+        "audio/ogg" => ".ogg",
+        "audio/opus" => ".opus",
+        "audio/wav" => ".wav",
+        "audio/flac" => ".flac",
+        _ => return None,
+    };
+    Some(("direct", ext))
+}
+
+pub async fn probe_media_type(url: &str, referer: Option<&str>) -> Option<(&'static str, &'static str)> {
+    if !crate::util::is_safe_download_url(url) { return None; }
+    let parsed = url::Url::parse(url).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() { return None; }
+    let host = parsed.host_str()?.trim_matches(['[', ']']);
+    let port = parsed.port_or_known_default()?;
+    let mut addresses = tokio::time::timeout(
+        Duration::from_millis(500), tokio::net::lookup_host((host, port))
+    ).await.ok()?.ok()?;
+    let block_private = crate::config::Config::from_env().block_private_hosts;
+    let address = addresses.find(|address| !block_private || match address.ip() {
+        std::net::IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            !ip.is_private() && !ip.is_loopback() && !ip.is_link_local() &&
+                !matches!((a, b), (0 | 224..=255, _) | (100, 64..=127) | (198, 18 | 19))
+        }
+        std::net::IpAddr::V6(ip) => ip.segments()[0] & 0xe000 == 0x2000,
+    })?;
+    let client = reqwest::Client::builder().no_proxy().resolve(host, address)
+        .redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_millis(1000)).build().ok()?;
+    let request = client.head(url);
+    let request = if let Some(referer) = referer { request.header(reqwest::header::REFERER, referer) } else { request };
+    let response = request.send().await.ok()?;
+    if !response.status().is_success() { return None; }
+    classify_media_type(response.headers().get(reqwest::header::CONTENT_TYPE)?.to_str().ok()?)
+}
+
 /// Check if a URL is a direct file download link.
 pub fn is_direct_file_url(url: &str) -> bool {
     let direct_exts = [
         ".mp4", ".mkv", ".webm", ".avi", ".mov", ".m4v", ".mp3",
-        ".wav", ".flac", ".ogg", ".m4a", ".zip", ".rar", ".7z",
+        ".wav", ".flac", ".ogg", ".ogv", ".opus", ".bz2", ".m4a", ".zip", ".rar", ".7z",
         ".tar", ".gz", ".pdf", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".xml",
         ".svg", ".iso", ".txt", ".csv", ".json", ".md", ".yaml", ".yml",
         ".html", ".css", ".js", ".ts",
@@ -356,7 +415,7 @@ pub fn is_instagram_media_page_url(url: &str) -> bool {
         return false;
     };
     let host = parsed.host_str().unwrap_or("").to_lowercase();
-    if !host.contains("instagram.com") {
+    if !host_is(&host, "instagram.com") {
         return false;
     }
     RE.is_match(parsed.path())
@@ -368,10 +427,8 @@ pub fn is_intercept_catalog_url(url: &str) -> bool {
         return false;
     };
     let host = parsed.host_str().unwrap_or("").to_lowercase();
-    host.contains("videodownloader.site")
-        || host.contains("moviebox.")
-        || host.contains("netfilm.")
-        || host.contains("aoneroom.com")
+    static MIRROR: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\.)(?:moviebox|netfilm)\.[a-z]+$").unwrap());
+    host_is(&host, "videodownloader.site") || host_is(&host, "aoneroom.com") || MIRROR.is_match(&host)
 }
 
 /// Redirect/API/graphql trap URLs — backend parity.
@@ -415,6 +472,11 @@ pub fn fail_reason_for_source(source: MediaSource, last_err: Option<&str>) -> St
     let err = last_err.unwrap_or("").to_lowercase();
 
     match source {
+        MediaSource::GoogleDrive => "Open the file in Google Drive and use its Download button while signed in.".into(),
+        MediaSource::OpenDrive => "Open the OpenDrive player and retry from its Veloce badge.".into(),
+        MediaSource::OmniSave => "Open Download Options in the video player and select a download link.".into(),
+        MediaSource::MediaFire => "Open the MediaFire file page and retry when its Download button is available.".into(),
+
         MediaSource::Instagram => {
             if err.contains("empty media") {
                 return "Instagram blocked yt-dlp for this post. Stay logged in to Instagram in Chrome (not only Chromium), reload the post, then click the Veloce badge again. Image-only posts have no video.".into();
@@ -476,7 +538,7 @@ pub fn normalize_url(url: &str) -> String {
         if let Some(id) = parsed.path_segments().and_then(|mut parts| parts.find(|s| !s.is_empty())) {
             return format!("https://www.youtube.com/watch?v={id}");
         }
-    } else if host.contains("youtube.com") {
+    } else if host_is(host, "youtube.com") {
         if let Some(shorts) = parsed.path().strip_prefix("/shorts/") {
             if let Some(id) = shorts.split('/').find(|s| !s.is_empty()) {
                 return format!("https://www.youtube.com/shorts/{id}");
@@ -489,7 +551,7 @@ pub fn normalize_url(url: &str) -> String {
                 }
             }
         }
-    } else if host.contains("instagram.com") {
+    } else if host_is(host, "instagram.com") {
         const REELS_PREFIX: &str = "/reels/";
         let path = parsed.path();
         let path = if path.get(..REELS_PREFIX.len()).is_some_and(|head| head.eq_ignore_ascii_case(REELS_PREFIX)) {
@@ -499,6 +561,17 @@ pub fn normalize_url(url: &str) -> String {
         };
         parsed.set_path(path.trim_end_matches('/'));
         parsed.set_query(None);
+    }
+    else if host_is(host, "tiktok.com") {
+        static VIDEO: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(/@[^/]+/video/[0-9]+)(?:/|$)").unwrap());
+        if let Some(path) = VIDEO.captures(parsed.path()).and_then(|m| m.get(1)) {
+            return format!("https://www.tiktok.com{}", path.as_str());
+        }
+    } else if host_is(host, "x.com") || host_is(host, "twitter.com") {
+        static STATUS: Lazy<Regex> = Lazy::new(|| Regex::new(r"^(/[A-Za-z0-9_]{1,15}/status/[0-9]+)(?:/|$)").unwrap());
+        if let Some(path) = STATUS.captures(parsed.path()).and_then(|m| m.get(1)) {
+            return format!("https://x.com{}", path.as_str());
+        }
     }
     parsed.into()
 }
@@ -530,6 +603,13 @@ pub fn is_mediafire_cdn_for_page(page: &str, direct: &str) -> bool {
         Some(parts.next()?.to_string())
     };
     key(page).is_some_and(|page_key| key(&canonical).as_deref() == Some(page_key.as_str()))
+}
+
+pub fn is_expired_cdn_error(message: &str) -> bool {
+    static EXPIRED: Lazy<Regex> = Lazy::new(|| {
+        Regex::new(r"(?i)(?:http|status|response:)\s+(?:403|410)\b|forbidden|cdn token expired").unwrap()
+    });
+    EXPIRED.is_match(message)
 }
 
 pub fn is_stale_mediafire_error(message: &str) -> bool {

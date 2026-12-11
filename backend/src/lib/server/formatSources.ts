@@ -6,6 +6,9 @@ export type MediaSource =
 	| 'twitter'
 	| 'mediafire'
 	| 'anikoto'
+	| 'opendrive'
+	| 'googledrive'
+	| 'omnisave'
 	| 'direct'
 	| 'generic';
 
@@ -38,17 +41,39 @@ export function downloadSourcePage(url: string, referer?: string | null, sourceP
 	return sourcePage || (isManifestFormatUrl(url) && megaPlayOrigin(referer) ? 'https://anikototv.bz/home' : url);
 }
 
+export const hostIs = (host: string, domain: string): boolean => host === domain || host.endsWith('.' + domain);
+const FILE_PATH = /\.(?:mp4|mkv|webm|avi|mov|m4v|ogv|mp3|wav|flac|ogg|opus|m4a|zip|rar|7z|tar|gz|bz2|pdf|png|jpe?g|gif|webp|svg|iso|xml|txt|csv|json|md|yaml|yml|html|css|js|ts)$/i;
+
 export function detectMediaSource(url: string): MediaSource {
-	try {
-		const h = new URL(url).hostname.toLowerCase();
-		if (h.includes('youtube.com') || h === 'youtu.be') return 'youtube';
-		if (h.includes('instagram.com')) return 'instagram';
-		if (h.includes('tiktok.com')) return 'tiktok';
-		if (h.includes('twitter.com') || h === 'x.com') return 'twitter';
-		if (h.includes('mediafire.com')) return 'mediafire';
-		if (h === 'anikototv.bz' || h === 'www.anikototv.bz') return 'anikoto';
-	} catch { /* ignore */ }
-	return 'generic';
+	const parsed = URL.parse(url);
+	if (!parsed || !/^https?:$/.test(parsed.protocol)) return 'generic';
+	const host = parsed.hostname;
+	if (hostIs(host, 'youtube.com') || host === 'youtu.be') return 'youtube';
+	if (hostIs(host, 'instagram.com')) return 'instagram';
+	if (hostIs(host, 'tiktok.com')) return 'tiktok';
+	if (hostIs(host, 'twitter.com') || hostIs(host, 'x.com')) return 'twitter';
+	if (hostIs(host, 'mediafire.com')) return 'mediafire';
+	if (host === 'anikototv.bz' || host === 'www.anikototv.bz') return 'anikoto';
+	if (host === 'drive.google.com' || host === 'drive.usercontent.google.com') return 'googledrive';
+	if (hostIs(host, 'opendrive.com') || host === 'od.lk') return 'opendrive';
+	if (/(?:^|\.)(?:moviebox|netfilm)\.[a-z]+$/.test(host) ||
+		hostIs(host, 'videodownloader.site') || hostIs(host, 'aoneroom.com')) return 'omnisave';
+	return FILE_PATH.test(parsed.pathname) && !(hostIs(host, 'github.com') && parsed.pathname.includes('/blob/')) ? 'direct' : 'generic';
+}
+
+const MEDIA_TYPES = new Map(Object.entries({
+	'video/mp4': '.mp4', 'video/webm': '.webm', 'video/ogg': '.ogv', 'video/quicktime': '.mov',
+	'video/x-matroska': '.mkv', 'audio/mp4': '.m4a', 'audio/webm': '.webm', 'audio/mpeg': '.mp3',
+	'audio/ogg': '.ogg', 'audio/opus': '.opus', 'audio/wav': '.wav', 'audio/flac': '.flac'
+}));
+
+export function classifyMediaType(header: string): { kind: 'direct' | 'manifest'; ext: string } | null {
+	const type = header.split(';')[0].trim().toLowerCase();
+	if (['application/vnd.apple.mpegurl', 'application/x-mpegurl', 'application/dash+xml'].includes(type)) {
+		return { kind: 'manifest', ext: '.mp4' };
+	}
+	const ext = MEDIA_TYPES.get(type);
+	return ext ? { kind: 'direct', ext } : null;
 }
 
 export function isManifestFormatUrl(url: string): boolean {
@@ -76,7 +101,7 @@ export function isManifestFormatUrl(url: string): boolean {
 export function isInstagramMediaPageUrl(url: string): boolean {
 	try {
 		const u = new URL(url);
-		if (!u.hostname.toLowerCase().includes('instagram.com')) return false;
+		if (!hostIs(u.hostname, 'instagram.com')) return false;
 		return /\/(p|reel|reels|tv|stories)\//i.test(u.pathname);
 	} catch {
 		return false;
@@ -99,6 +124,10 @@ export function isDnsFailure(error: string): boolean {
 /** User-facing error — always matched to the URL's platform, never a generic cross-site message. */
 export function failReasonForSource(source: MediaSource, lastErr?: string): string {
 	const err = (lastErr || '').toLowerCase();
+	if (source === 'googledrive') return 'Open the file in Google Drive and use its Download button while signed in.';
+	if (source === 'opendrive') return 'Open the OpenDrive player and retry from its Veloce badge.';
+	if (source === 'omnisave') return 'Open Download Options in the video player and select a download link.';
+	if (source === 'mediafire') return 'Open the MediaFire file page and retry when its Download button is available.';
 	if (source === 'anikoto') {
 		return 'Open the Anikoto episode, select a server, and click the in-player Veloce badge.';
 	}

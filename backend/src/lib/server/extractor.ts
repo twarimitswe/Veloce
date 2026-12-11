@@ -4,8 +4,15 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
+import { lookup } from 'node:dns/promises';
+import { request as httpRequest } from 'node:http';
+import { request as httpsRequest } from 'node:https';
+import { BlockList } from 'node:net';
+import { config } from './config';
 import {
 	detectMediaSource,
+	hostIs,
+	classifyMediaType,
 	failCacheTtlMs,
 	failReasonForSource,
 	inferFormatKind,
@@ -15,7 +22,7 @@ import {
 	type MediaSource
 } from './formatSources';
 import { githubBlobToRaw, isGithubRawUrl, resolveGithubDownloadUrl } from './github';
-import { decodeRemoteFileName, sanitizeFileName, sanitizeDownloadMediaUrl } from './util';
+import { decodeRemoteFileName, sanitizeFileName, sanitizeDownloadMediaUrl, isSafeDownloadUrl } from './util';
 
 const requireFromHere = createRequire(import.meta.url);
 const EXTRACTOR_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -270,7 +277,7 @@ export function normalizeFormatUrl(url: string): string {
 			const id = u.pathname.split('/').filter(Boolean)[0];
 			if (id) return `https://www.youtube.com/watch?v=${id}`;
 		}
-		if (host.includes('youtube.com')) {
+		if (hostIs(host, 'youtube.com')) {
 			if (u.pathname.startsWith('/shorts/')) {
 				const id = u.pathname.split('/').filter(Boolean)[1];
 				if (id) return `https://www.youtube.com/shorts/${id}`;
@@ -280,10 +287,18 @@ export function normalizeFormatUrl(url: string): string {
 				if (v) return `https://www.youtube.com/watch?v=${v}`;
 			}
 		}
-		if (/instagram\.com/i.test(u.hostname)) {
+		if (hostIs(host, 'instagram.com')) {
 			u.search = '';
 			// Match extension: /reels/ID and /reel/ID share one cache key.
 			u.pathname = u.pathname.replace(/\/reels\//i, '/reel/').replace(/\/+$/, '');
+		}
+		if (hostIs(host, 'tiktok.com')) {
+			const video = /^(\/@[^/]+\/video\/\d+)(?:\/|$)/.exec(u.pathname)?.[1];
+			if (video) return 'https://www.tiktok.com' + video;
+		}
+		if (hostIs(host, 'twitter.com') || hostIs(host, 'x.com')) {
+			const status = /^(\/\w{1,15}\/status\/\d+)(?:\/|$)/.exec(u.pathname)?.[1];
+			if (status) return 'https://x.com' + status;
 		}
 		return u.href;
 	} catch {
@@ -442,21 +457,27 @@ async function listFormatsUncached(
 		return formats;
 	}
 
-	if (source !== 'anikoto' && !isExtractorDomain(url)) {
+	if (source === 'generic' && isManifestFormatUrl(url)) {
+		const formats: MediaFormat[] = [{ id: 'stream', label: 'Stream', url, ext: '.mp4', source, kind: 'manifest' }];
+		setCached(cacheKey, formats);
+		return formats;
+	}
+
+	if (source === 'generic') {
 		if (isTrapDownloadUrl(url)) {
 			failCache.set(cacheKey, {
-				reason: 'Redirect/API link — use the Veloce intercept format picker on the page instead of this URL directly.',
+				reason: 'Redirect/API link. Use the Veloce badge on the media page.',
+				source,
 				ts: Date.now()
 			});
 			return [];
 		}
-		try {
-			const u = new URL(url);
-			const formats = [directFileFormat(url, path.basename(u.pathname) || 'download', 'direct')];
+		const media = await probeMediaType(url);
+		if (media) {
+			const format = directFileFormat(url, fileNameFromRemoteUrl(url), 'direct');
+			const formats = [{ ...format, ...media }];
 			setCached(cacheKey, formats);
 			return formats;
-		} catch {
-			return [];
 		}
 	}
 
@@ -499,6 +520,9 @@ async function listFormatsBySource(
 	opts?: { force?: boolean }
 ): Promise<FormatListResult> {
 	switch (source) {
+		case 'opendrive':
+		case 'googledrive':
+		case 'omnisave':
 		case 'anikoto':
 			return { formats: [], lastErr: failReasonForSource(source) };
 		case 'instagram':
@@ -1117,7 +1141,7 @@ export function isDirectFileUrl(url: string): boolean {
 		if (!/^https?:$/i.test(u.protocol)) return false;
 		if (isMediafireCdnHost(u.hostname)) return true;
 		if (u.hostname.toLowerCase().endsWith('github.com') && /\/blob\//i.test(u.pathname)) return false;
-		return /\.(mp4|mkv|webm|avi|mov|m4v|mp3|wav|flac|ogg|m4a|zip|rar|7z|tar|gz|bz2|pdf|png|jpe?g|gif|webp|svg|iso|xml|txt|csv|json|md|yaml|yml|html|css|js|ts)(\?|#|$)/i.test(u.pathname);
+		return /\.(mp4|mkv|webm|avi|mov|m4v|ogv|mp3|wav|flac|ogg|opus|m4a|zip|rar|7z|tar|gz|bz2|pdf|png|jpe?g|gif|webp|svg|iso|xml|txt|csv|json|md|yaml|yml|html|css|js|ts)(\?|#|$)/i.test(u.pathname);
 	} catch {
 		return false;
 	}
@@ -1131,6 +1155,40 @@ function mediafireFilePageFromCdn(url: string): string | null {
 		const fileName = parts[parts.length - 1];
 		const qkey = parts[parts.length - 2];
 		return `https://www.mediafire.com/file/${qkey}/${fileName}`;
+	} catch {
+		return null;
+	}
+}
+
+const nonPublicMediaAddresses = new BlockList();
+for (const [address, prefix] of [
+	['0.0.0.0', 8], ['10.0.0.0', 8], ['100.64.0.0', 10], ['127.0.0.0', 8], ['169.254.0.0', 16],
+	['172.16.0.0', 12], ['192.168.0.0', 16], ['198.18.0.0', 15], ['224.0.0.0', 3]
+] as const) nonPublicMediaAddresses.addSubnet(address, prefix);
+
+export async function probeMediaType(url: string, referer?: string) {
+	const parsed = URL.parse(url);
+	if (!parsed || !isSafeDownloadUrl(url).ok || parsed.username || parsed.password) return null;
+	const signal = AbortSignal.timeout(1500);
+	try {
+		const resolved = await lookup(parsed.hostname.replace(/^\[|\]$/g, ''), { all: true });
+		const target = resolved.find(({ address, family }) => !config.blockPrivateHosts ||
+			(family === 4 ? !nonPublicMediaAddresses.check(address) : /^[23]/i.test(address)));
+		if (!target || signal.aborted) return null;
+		return await new Promise<ReturnType<typeof classifyMediaType>>((resolve) => {
+			const request = parsed.protocol === 'https:' ? httpsRequest : httpRequest;
+			const head = request(parsed, {
+				method: 'HEAD', signal, family: target.family,
+				lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
+				headers: referer ? { referer } : undefined
+			}, (response) => {
+				response.resume();
+				const status = response.statusCode || 0;
+				resolve(status >= 200 && status < 300 ? classifyMediaType(response.headers['content-type'] ?? '') : null);
+			});
+			head.once('error', () => resolve(null));
+			head.end();
+		});
 	} catch {
 		return null;
 	}
@@ -1463,7 +1521,7 @@ export async function extractMediaWithFormat(
 	format: string,
 	options?: { signal?: AbortSignal; publicYoutubeFirst?: boolean }
 ): Promise<{ url: string; ext: string } | null> {
-	const pageUrl = normalizeYoutubeWatchUrl(url);
+	const pageUrl = normalizeFormatUrl(url);
 	const signal = options?.signal;
 	const strategies = cookieArgStrategies();
 	if (options?.publicYoutubeFirst && detectMediaSource(pageUrl) === 'youtube') strategies.unshift(strategies.pop()!);
@@ -1710,15 +1768,6 @@ export async function downloadMergedWithYtDlp(
 	return startMergedYtDlpDownload(pageUrl, savePath, opts).promise;
 }
 
-function normalizeYoutubeWatchUrl(entryUrl: string): string {
-	try {
-		const u = new URL(entryUrl);
-		const v = u.searchParams.get('v');
-		if (v) return `https://www.youtube.com/watch?v=${v}`;
-	} catch { /* ignore */ }
-	return entryUrl;
-}
-
 /**
  * Return playlist title + entries (YouTube playlist/mix, Instagram carousel, etc.).
  */
@@ -1800,7 +1849,7 @@ function runYtDlpPlaylistJson(url: string, cookieArgs: string[]): Promise<Resolv
 					if (!entryUrl || !/^https?:/i.test(entryUrl)) continue;
 					const idx = typeof e.playlist_index === 'number' ? e.playlist_index : i + 1;
 					entries.push({
-						url: normalizeYoutubeWatchUrl(entryUrl),
+						url: normalizeFormatUrl(entryUrl),
 						title: (e.title as string) || undefined,
 						index: idx
 					});
