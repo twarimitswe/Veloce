@@ -134,5 +134,41 @@
 		};
 	}
 
-	globalThis.__veloceMedia = { hostIs, siteId, normalizeFormatUrl, sanitizeName, urlLeaf, fileExtension, mediaFormat, queryOpenRoots, watchNavigation, hasAddedElement };
+	// This function runs in the tab's MAIN world via scripting.executeScript.
+	// Read already exposed links and keep the signed URL intact.
+	function readYouTubePlayerFormats(expectedId) {
+		const currentId = location.pathname === '/watch' ? new URLSearchParams(location.search).get('v') :
+			/^\/shorts\/([\w-]+)\/?$/.exec(location.pathname)?.[1];
+		if (!currentId || currentId !== expectedId) return [];
+		const player = location.pathname === '/watch' ? document.querySelector('#movie_player') :
+			document.querySelector('ytd-reel-video-renderer[is-active] .html5-video-player');
+		if (player?.querySelector('video')?.mediaKeys) return [];
+		let current;
+		try { current = player?.getPlayerResponse?.(); } catch { /* Use the initial page response. */ }
+		const matchesVideo = (response) => response?.videoDetails?.videoId === currentId;
+		const response = matchesVideo(current) ? current : globalThis.ytInitialPlayerResponse;
+		if (!matchesVideo(response) || response.playabilityStatus?.status !== 'OK') return [];
+		const now = Date.now() / 1000;
+		const formats = new Map();
+		for (const entry of Array.isArray(response.streamingData?.formats) ? response.streamingData.formats : []) {
+			if (entry?.drmFamilies?.length || entry?.drmTrackType || !entry?.audioQuality ||
+				!Number.isSafeInteger(entry.itag) || !Number.isSafeInteger(entry.height) || entry.height <= 0) continue;
+			const type = /^video\/(mp4|webm)(?:;|$)/i.exec(entry.mimeType || '');
+			const url = typeof entry.url === 'string' && URL.parse(entry.url);
+			if (!type || !url || url.protocol !== 'https:' || url.username || url.password ||
+				!/(?:^|\.)googlevideo\.com$/i.test(url.hostname) || url.pathname !== '/videoplayback') continue;
+			const expiry = Number(url.searchParams.get('expire'));
+			if (expiry && expiry <= now + 60) continue;
+			const ext = type[1].toLowerCase();
+			const size = Number(entry.contentLength);
+			formats.set(entry.itag, {
+				id: String(entry.itag), label: `${entry.height}p ${ext.toUpperCase()}`, url: url.href, ext: '.' + ext,
+				height: entry.height, source: 'youtube', kind: 'progressive', av: 'both',
+				filesize: Number.isSafeInteger(size) && size > 0 ? size : undefined
+			});
+		}
+		return [...formats.values()].sort((a, b) => b.height - a.height);
+	}
+
+	globalThis.__veloceMedia = { hostIs, siteId, normalizeFormatUrl, sanitizeName, urlLeaf, fileExtension, mediaFormat, queryOpenRoots, watchNavigation, hasAddedElement, readYouTubePlayerFormats };
 })();
