@@ -420,14 +420,21 @@ function forgetDownload(id) {
 function handleWsMessage(data) {
 	const batchResult = batchRequests.get(data.requestId);
 	if (batchResult) {
+		if (data.type === 'DIRECTORY_PICKER_RESULT') {
+			batchResult({ path: data.path, error: data.error });
+			return;
+		}
 		if (data.type === 'ANIKOTO_FOLDERS_READY') {
 			batchResult({ error: data.error });
 			return;
 		}
-		if (data.type === 'DOWNLOAD_ACK') batchResult(data.alreadyActive ? 'existing' : 'queued');
-		if (data.type === 'DOWNLOAD_ERROR') batchResult('unavailable');
+		if (data.type === 'DOWNLOAD_ACK') batchResult({ id: data.downloadId });
+		if (data.type === 'DOWNLOAD_ERROR') {
+			batchResult('unavailable');
+			if (!data.downloadId) return;
+		}
 		if (data.type === 'DOWNLOAD_CONFIRM_REQUIRED') {
-			batchResult('existing');
+			batchResult(data.downloadId ? { id: data.downloadId } : 'existing');
 			return;
 		}
 	}
@@ -1040,13 +1047,6 @@ async function requestFormatsFromCoordinator(url, sendResponse, prefetch = false
 	}, timeoutMs);
 }
 
-async function listFormats(url, sendResponse, sender, force = false) {
-	const key = normalizeFormatUrl(url);
-	traceFormats('listFormats start', {
-		url: key,
-		force,
-		tabId: sender?.tab?.id,
-		failCached: isFormatFailed(key)
 const publicInstagramRequests = new Map();
 
 function resolvePublicInstagramFormat(key) {
@@ -1101,6 +1101,13 @@ async function publicInstagramFormat(key) {
 	}
 }
 
+async function listFormats(url, sendResponse, sender, force = false) {
+	const key = normalizeFormatUrl(url);
+	traceFormats('listFormats start', {
+		url: key,
+		force,
+		tabId: sender?.tab?.id,
+		failCached: isFormatFailed(key)
 	});
 	if (force) clearFormatFail(key);
 
@@ -1116,13 +1123,6 @@ async function publicInstagramFormat(key) {
 		return;
 	}
 
-	// User click — jump the queue; never block on a prefetch-only fail.
-	if (!force) {
-		traceFormats('enqueue prefetch (non-force path)', { url: key });
-		enqueuePrefetch(key, true);
-		await waitForInflightFormats(key);
-		cached = getFormatCache(key);
-		if (cached?.length) {
 	const page = URL.parse(key);
 	if (force && page && globalThis.__veloceMedia.siteId(page) === 'instagram') {
 		const format = await resolvePublicInstagramFormat(key);
@@ -1132,6 +1132,13 @@ async function publicInstagramFormat(key) {
 		}
 	}
 
+	// User click — jump the queue; never block on a prefetch-only fail.
+	if (!force) {
+		traceFormats('enqueue prefetch (non-force path)', { url: key });
+		enqueuePrefetch(key, true);
+		await waitForInflightFormats(key);
+		cached = getFormatCache(key);
+		if (cached?.length) {
 			traceFormats('prefetch cache HIT after wait', { url: key, count: cached.length });
 			sendResponse({ type: 'FORMATS_LIST', formats: cached, cached: true });
 			return;
@@ -1354,7 +1361,7 @@ async function sendDownloadControl(action, downloadId) {
 	return await ensureConnected(3000) && await wsSendAsync(command);
 }
 
-async function readAnikotoPlayerSources(tabId, frameUrl) {
+async function readAnikotoPlayerSources(tabId, frameUrl, episodeFrameId) {
 	const embed = URL.parse(frameUrl || '');
 	if (embed?.protocol !== 'https:' || embed.hostname !== 'megaplay.buzz' || !embed.pathname.startsWith('/stream/')) return {};
 	const probe = () => chrome.scripting.executeScript({
@@ -1372,13 +1379,18 @@ async function readAnikotoPlayerSources(tabId, frameUrl) {
 			} catch { /* Some player builds still expose a native video source. */ }
 			const sources = new Map();
 			function add(raw, label, type) {
-				const url = URL.parse(raw || '', location.href);
+				if (typeof raw !== 'string' || !raw) return;
+				const url = URL.parse(raw, location.href);
 				if (!url || url.protocol !== 'https:' || url.username || url.password ||
 					!(/\.(?:mp4|webm|mkv|m3u8|mpd)$/i.test(url.pathname) || ['mp4', 'video/mp4'].includes(type))) return;
 				if (!sources.has(url.href)) sources.set(url.href, { url: url.href, label, type });
 			}
 			for (const source of (Array.isArray(item?.sources) ? item.sources.slice(0, 25) : [])) {
 				add(source.file, typeof source.label === 'string' ? source.label.slice(0, 80) : '', source.type);
+			}
+			add(item?.file, typeof item?.label === 'string' ? item.label.slice(0, 80) : 'Video', item?.type);
+			for (const source of video?.querySelectorAll('source[src]') || []) {
+				add(source.src, source.getAttribute('label') || 'Video', source.type);
 			}
 			add(video?.currentSrc || video?.getAttribute('src'), 'Video');
 			if (!sources.size && video?.currentSrc?.startsWith('blob:')) {
@@ -1412,16 +1424,17 @@ async function readAnikotoPlayerSources(tabId, frameUrl) {
 					}
 				} catch { /* Use the exposed master when the browser cannot read its variant list. */ }
 			}));
-			return { sources: [...sources.values()] };
+			return { sources: [...sources.values()], settled: document.readyState === 'complete' && !video && !document.querySelector('#megaplay-player') };
 		}
 	}).then((results) => results.find((result) => result.result)?.result ?? {});
 	const first = await probe().catch(() => ({}));
-	if (first.encrypted || first.sources?.length) return first;
+	if (first.encrypted || first.sources?.length || first.settled) return first;
 	await chrome.scripting.executeScript({
 		target: { tabId },
-		args: [embed.href],
-		func: (url) => {
-			const frame = [...document.querySelectorAll('#player-wrapper #player iframe[src]')].find((item) => item.src === url);
+		args: [embed.href, episodeFrameId ?? null],
+		func: (url, id) => {
+			const root = id ? document.getElementById(id)?.contentDocument : document;
+			const frame = [...(root?.querySelectorAll('#player-wrapper #player iframe[src]') ?? [])].find((item) => item.src === url);
 			if (!frame) return;
 			return new Promise((resolve) => {
 				const loaded = () => {
@@ -1441,13 +1454,16 @@ const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 	api: chrome,
 	ensureConnected,
 	getBaseDirectory: () => selectedDirectory || settings?.baseDirectory,
+	getDownloads: () => downloads,
+	controlDownload: sendDownloadControl,
+	publishGroups: (groups) => broadcastToExtension({ type: 'VELOCE_ANIKOTO_GROUPS', groups }),
 	readPlayer: readAnikotoPlayerSources,
 	notify,
 	prepareFolders: (payload) => sendAnikotoBatchRequest('PREPARE_ANIKOTO_FOLDERS', payload),
 	queueEpisode: (payload) => sendAnikotoBatchRequest('NEW_DOWNLOAD', payload)
 });
 
-function sendAnikotoBatchRequest(type, payload) {
+function sendAnikotoBatchRequest(type, payload, timeoutMs = 8000) {
 	return new Promise((resolve) => {
 		const requestId = crypto.randomUUID();
 		const finish = (result) => {
@@ -1455,7 +1471,7 @@ function sendAnikotoBatchRequest(type, payload) {
 			clearTimeout(timeout);
 			resolve(result);
 		};
-		const timeout = setTimeout(() => finish('offline'), 8000);
+		const timeout = setTimeout(() => finish('offline'), timeoutMs);
 		batchRequests.set(requestId, finish);
 		void wsSendAsync({ type, requestId, payload }).then((sent) => {
 			if (!sent) finish('offline');
@@ -1466,22 +1482,6 @@ function sendAnikotoBatchRequest(type, payload) {
 // ── Messages from popup & content scripts ─────────────────────────────────────
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 	switch (msg.type) {
-		case 'VELOCE_ANIKOTO_BATCH': {
-			if (_sender.frameId !== 0 || _sender.tab?.id == null) return false;
-			const page = URL.parse(_sender.url || '');
-			if (!page || !/^(?:www\.)?anikototv\.bz$/.test(page.hostname) || !page.pathname.startsWith('/watch/')) return false;
-			const quality = settings?.playlistFormats?.videoQuality;
-			let action;
-			if (msg.action === 'preview') {
-				action = anikotoBatch.preview(_sender.tab.id, page.href, msg.allSeasons === true, quality === 'best' ? 2160 : Number(quality) || 720);
-			} else if (msg.action === 'confirm') {
-				action = anikotoBatch.confirm(_sender.tab.id, page.href, msg.planId, msg.startHere === true);
-			} else if (msg.action === 'stop') {
-				action = anikotoBatch.stop();
-			} else {
-				return false;
-			}
-			void action.then((result) => sendResponse(result || { ok: true }), () => sendResponse({ error: 'Could not prepare the Anikoto batch.' }));
 		case 'VELOCE_PREFETCH_IG_EMBED': {
 			const source = URL.parse(_sender.url || '');
 			const key = normalizeFormatUrl(msg.url);
@@ -1492,6 +1492,35 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			}
 			return false;
 		}
+		case 'VELOCE_ANIKOTO_BATCH': {
+			if (_sender.frameId !== 0 || _sender.tab?.id == null) return false;
+			const page = URL.parse(_sender.url || '');
+			if (!page || !/^(?:www\.)?anikototv\.bz$/.test(page.hostname) || !page.pathname.startsWith('/watch/')) return false;
+			const quality = settings?.playlistFormats?.videoQuality;
+			let action;
+			if (msg.action === 'catalog') {
+				action = anikotoBatch.seasonCount(_sender.tab.id, page.href);
+			} else if (msg.action === 'singleFolder') {
+				sendResponse(anikotoBatch.singleFolder(msg.title, page.href));
+				return false;
+			} else if (msg.action === 'chooseFolder') {
+				action = (async () => {
+					if (!await ensureConnected()) return { error: 'Connect Veloce to browse folders.' };
+					const result = await sendAnikotoBatchRequest('REQUEST_DIRECTORY_PICKER', { temporary: true }, 120_000);
+					return result === 'offline' ? { error: 'The folder picker did not respond.' } : result;
+				})();
+			} else if (msg.action === 'openFolder') {
+				action = anikotoBatch.openFolder(page.href, msg.baseDirectory, msg.series, msg.season);
+			} else if (msg.action === 'preview') {
+				action = anikotoBatch.preview(_sender.tab.id, page.href, msg.allSeasons === true, quality === 'best' ? 2160 : Number(quality) || 720);
+			} else if (msg.action === 'confirm') {
+				action = anikotoBatch.confirm(_sender.tab.id, page.href, msg.planId, msg.startHere === true, msg.quality, msg.baseDirectory);
+			} else if (msg.action === 'stop') {
+				action = anikotoBatch.stop();
+			} else {
+				return false;
+			}
+			void action.then((result) => sendResponse(result || { ok: true }), () => sendResponse({ error: 'Could not prepare the Anikoto batch.' }));
 			return true;
 		}
 		case 'VELOCE_ANIKOTO_PLAYER_SOURCES': {
@@ -1510,7 +1539,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		case 'VELOCE_CONNECT':
 			(async () => {
 				if (await ensureConnected()) await wsSendAsync({ type: 'GET_DOWNLOAD_SNAPSHOT' });
-				sendResponse({ connected, downloads, selectedDirectory, settings });
+				sendResponse({ connected, downloads, selectedDirectory, settings, groups: await anikotoBatch.groups() });
 			})();
 			return true;
 
@@ -1633,7 +1662,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			return false;
 
 		case 'VELOCE_CONTROL':
-			void sendDownloadControl(msg.action, msg.downloadId).then((ok) => sendResponse({ ok }));
+			void (msg.downloadId?.startsWith('anikoto-')
+				? anikotoBatch.controlGroup(msg.downloadId, msg.action)
+				: sendDownloadControl(msg.action, msg.downloadId)).then((ok) => sendResponse({ ok }), () => sendResponse({ ok: false }));
 			return true;
 
 		case 'VELOCE_PLAYLIST_TRACKS':
@@ -1655,6 +1686,9 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 		case 'VELOCE_OPEN_PLAYLIST_TRACK':
 			(async () => {
+				if (msg.downloadId?.startsWith('anikoto-')) {
+					return sendResponse({ ok: await anikotoBatch.controlGroup(msg.downloadId, 'OPEN_FILE', msg.index) });
+				}
 				if (await ensureConnected()) await wsSendAsync({
 					type: 'OPEN_PLAYLIST_TRACK', downloadId: msg.downloadId, index: msg.index
 				});
