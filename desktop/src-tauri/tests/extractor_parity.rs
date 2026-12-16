@@ -66,6 +66,7 @@ fn backend_parity_youtube_picker() {
             filesize: Some(200_000_000),
             source: None,
             kind: Some("progressive".into()),
+            file_name: None,
         },
         MediaFormat {
             id: "18".into(),
@@ -75,6 +76,7 @@ fn backend_parity_youtube_picker() {
             filesize: Some(11_000_000),
             source: None,
             kind: Some("progressive".into()),
+            file_name: None,
         },
         MediaFormat {
             id: "140".into(),
@@ -84,6 +86,7 @@ fn backend_parity_youtube_picker() {
             filesize: None,
             source: None,
             kind: Some("progressive".into()),
+            file_name: None,
         },
     ];
     let out = ytdlp::finalize_youtube_picker(raw);
