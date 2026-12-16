@@ -152,7 +152,7 @@
 			const status = child?.status ?? (episode.outcome === 'existing' ? 'completed'
 				: episode.outcome === 'unavailable' || group.finished ? 'error' : 'queued');
 			return { index, title: episode.title, sourceUrl: episode.sourceUrl, status,
-				error: status === 'error' ? readableFailure(child?.error, true) : undefined };
+				error: status === 'error' ? readableFailure(child?.error || episode.error, true) : undefined };
 		});
 		const saved = episodeTracks.filter((track) => track.status === 'completed').length;
 		const count = episodeTracks.length;

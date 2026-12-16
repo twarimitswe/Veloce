@@ -421,10 +421,11 @@
 			if (running) return;
 			running = true;
 			try {
-				const [{ [storageKey]: batch }, session] = await Promise.all([
-					api.storage.local.get(storageKey), api.storage.session.get(storageKey)
+				const [{ current: batch, history }, session] = await Promise.all([
+					storedGroups(), api.storage.session.get(storageKey)
 				]);
 				if (!batch || batch.finished) return;
+				keepExistingEpisodeJobs(batch, history);
 				tabId = session[storageKey];
 				if (tabId != null && !(await api.tabs.get(tabId).catch(() => null))) tabId = undefined;
 				// Finish discovery for batches already approved in an older extension.
@@ -490,6 +491,31 @@
 			return { current: stored[storageKey], history: stored[historyKey] || [] };
 		}
 
+		function batchKey(episodes) {
+			return JSON.stringify(episodes.map(({ url, baseDirectory, directory }) => [url, baseDirectory ?? directory]));
+		}
+
+		function keepExistingEpisodeJobs(batch, history) {
+			const jobs = getDownloads();
+			const key = batchKey(batch.episodes);
+			const ranks = { completed: 3, downloading: 2, queued: 2, paused: 1 };
+			const rank = (id) => ranks[jobs[id]?.status] || 0;
+			for (const previous of history) {
+				if (!previous?.id || previous.id === batch.id || batchKey(previous.episodes) !== key) continue;
+				for (const [index, episode] of batch.episodes.entries()) {
+					const id = previous.episodes[index].jobId;
+					if (rank(id) <= rank(episode.jobId)) continue;
+					episode.jobId = id;
+					episode.outcome = undefined;
+					episode.error = undefined;
+				}
+			}
+		}
+
+		function needsEpisodeRetry(episode, jobs) {
+			return episode.outcome === 'unavailable' || jobs[episode.jobId]?.status === 'error';
+		}
+
 		function identifyLegacy(batch) {
 			if (!batch || batch.id || !batch.episodes?.length) return;
 			batch.id = 'anikoto-legacy';
@@ -517,20 +543,32 @@
 			identifyLegacy(current);
 			const batches = [current, ...history].filter((batch) => batch?.id);
 			const modes = batches.length ? await api.storage.local.get(batches.map(({ id }) => modeKey(id))) : {};
-			return batches.map((batch) => ({
-				id: batch.id, title: batch.title, sourceUrl: batch.page, queuedAt: batch.queuedAt, mode: modes[modeKey(batch.id)] || 'running',
-				finished: batch.finished === true, hidden: batch.hidden === true,
-				episodes: batch.episodes.map((episode) => ({
-					title: trackTitle(episode), sourceUrl: episode.url, jobId: episode.jobId, outcome: episode.outcome
-				}))
-			}));
+			const matches = new Map();
+			for (const batch of batches) {
+				const key = batchKey(batch.episodes);
+				if (!matches.has(key)) matches.set(key, []);
+				matches.get(key).push(batch);
+			}
+			return batches.map((batch) => {
+				const group = matches.get(batchKey(batch.episodes));
+				const hidden = batch.hidden === true || group[0] !== batch;
+				if (!hidden && group.length > 1) keepExistingEpisodeJobs(batch, group);
+				return {
+					id: batch.id, title: batch.title, sourceUrl: batch.page, queuedAt: batch.queuedAt, mode: modes[modeKey(batch.id)] || 'running',
+					finished: batch.finished === true, hidden,
+					episodes: batch.episodes.map((episode) => ({
+						title: trackTitle(episode), sourceUrl: episode.url, jobId: episode.jobId, outcome: episode.outcome, error: episode.error
+					}))
+				};
+			});
 		}
 
-		async function controlGroup(id, action, index) {
+		async function controlGroup(id, action, index, retryOptions) {
 			const { current, history } = await storedGroups();
 			identifyLegacy(current);
 			const batch = current?.id === id ? current : history.find((group) => group.id === id);
 			if (!batch) return false;
+			keepExistingEpisodeJobs(batch, [current, ...history]);
 			const jobs = getDownloads();
 			const episode = batch.episodes[index];
 			if (action === 'OPEN_FILE' || action === 'REVEAL_FILE') {
@@ -547,9 +585,16 @@
 			const nextMode = { PAUSE_DOWNLOAD: 'paused', RESUME_DOWNLOAD: 'running', CANCEL_DOWNLOAD: 'stopped' }[action];
 			if (!await ensureConnected()) return false;
 			if (action === 'RESUME_DOWNLOAD') {
-				const unfinished = batch.episodes.some((item) => item.outcome === 'unavailable' || jobs[item.jobId]?.status === 'error');
+				const unfinished = batch.episodes.some((item) => needsEpisodeRetry(item, jobs));
 				if (unfinished) {
 					if (batch !== current && current && !current.finished) return false;
+					if (retryOptions) {
+						batch.sourceTab = retryOptions.tabId;
+						batch.debug = retryOptions.debug;
+						for (const episode of batch.episodes) {
+							if (needsEpisodeRetry(episode, jobs)) episode.quality = retryOptions.quality;
+						}
+					}
 					batch.index = 0;
 					batch.finished = false;
 					batch.unavailable = [];
@@ -653,7 +698,6 @@
 				try {
 					const { current: previous, history } = await storedGroups();
 					identifyLegacy(previous);
-					if (previous && !previous.finished) return { error: 'An Anikoto batch is already being prepared.' };
 					if (!await ensureConnected()) return { error: 'Connect Veloce before queuing episodes.' };
 					const key = reviewKey(tabId);
 					const plan = (await api.storage.session.get(key))[key];
@@ -675,11 +719,19 @@
 							seasonFolders: { series: plan.series, season: title, named: true, legacySeason }
 						})));
 					if (!episodes.length) return { error: 'No episodes are available in this selection.' };
-					const existing = [previous, ...history].find((batch) => batch?.id && !batch.hidden &&
-						batch.episodes.length === episodes.length && episodes.every((episode, index) =>
-							episode.url === batch.episodes[index].url && episode.baseDirectory === batch.episodes[index].baseDirectory &&
-							episode.quality === batch.episodes[index].quality));
-					if (existing && await mode(existing.id) !== 'stopped') return { ok: true, already: true, count: episodes.length };
+					const selection = batchKey(episodes);
+					if (previous && !previous.finished && batchKey(previous.episodes) !== selection) {
+						return { error: 'An Anikoto batch is already being prepared.' };
+					}
+					const existing = [previous, ...history].find((batch) => batch?.id && !batch.hidden && batchKey(batch.episodes) === selection);
+					if (existing && await mode(existing.id) !== 'stopped') {
+						const jobs = getDownloads();
+						const retrying = existing.finished && existing.episodes.some((episode) => needsEpisodeRetry(episode, jobs));
+						if (retrying && !await controlGroup(existing.id, 'RESUME_DOWNLOAD', undefined, { tabId, debug, quality })) {
+							return { error: 'Could not retry the unavailable episodes.' };
+						}
+						return { ok: true, already: !retrying, retrying, count: episodes.length };
+					}
 					const prepared = await prepareFolders({
 						pageUrl: plan.page, baseDirectory: base, series: plan.series, named: true,
 						seasons: [...new Set(episodes.map((episode) => episode.seasonFolders.season))]

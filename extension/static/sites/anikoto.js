@@ -231,7 +231,8 @@
 				if (!dialog.isOpen()) return;
 				if (result?.ok) {
 					dialog.close();
-					showVeloceToast(result.already ? 'This batch is already in the Veloce queue.' :
+					showVeloceToast(result.retrying ? 'Retrying unavailable episodes…' :
+						result.already ? 'This batch is already in the Veloce queue.' :
 						`Preparing ${result.count} ${result.count === 1 ? 'episode' : 'episodes'} for the Veloce queue…`);
 				} else {
 					save.button.disabled = false;

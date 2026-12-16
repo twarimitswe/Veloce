@@ -65,7 +65,7 @@ export interface EpisodeGroup {
 	mode: 'running' | 'paused' | 'stopped';
 	finished: boolean;
 	hidden?: boolean;
-	episodes: { title: string; sourceUrl: string; jobId?: string; outcome?: 'existing' | 'unavailable' }[];
+	episodes: { title: string; sourceUrl: string; jobId?: string; outcome?: 'existing' | 'unavailable'; error?: string }[];
 }
 
 export const downloads = new SvelteMap<string, DownloadItem>();
