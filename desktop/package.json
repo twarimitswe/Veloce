@@ -4,11 +4,11 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "pnpm icons && tauri dev --config src-tauri/tauri.dev.conf.json",
-    "dev:frontend": "vite dev --host 127.0.0.1 --port 1420 --strictPort",
+    "dev": "node init && pnpm icons && tauri dev --config src-tauri/tauri.dev.conf.json",
+    "dev:frontend": "node init && vite dev --host 127.0.0.1 --port 1420 --strictPort",
     "icons": "tauri icon src-tauri/icons/icon.svg",
-    "start": "pnpm build && cd src-tauri && cargo run",
-    "build": "pnpm icons && vite build",
+    "start": "node init && pnpm build && cd src-tauri && cargo run",
+    "build": "node init && pnpm icons && vite build",
     "preview": "vite preview",
     "tauri": "tauri"
   },
