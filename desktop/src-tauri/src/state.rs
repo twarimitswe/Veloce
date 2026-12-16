@@ -114,6 +114,7 @@ pub struct PlaylistRemovedEvent {
 pub struct AppState {
     pub db: Database,
     pub save_path_lock: Mutex<()>,
+    settings_lock: Mutex<()>,
     pub scheduler: Scheduler,
     pub format_cache: FormatCache,
     pub best_url_cache: FormatCache,
@@ -123,6 +124,41 @@ pub struct AppState {
     pub ws_clients: Arc<WsClients>,
     app_handle: Mutex<Option<AppHandle>>,
     pub runtime_handle: tokio::runtime::Handle,
+}
+
+fn merge_settings(
+    mut settings: serde_json::Map<String, serde_json::Value>,
+    patch: &serde_json::Value,
+) -> serde_json::Map<String, serde_json::Value> {
+    let keys = [
+        ("base_dir", "baseDirectory"),
+        ("default_threads", "defaultThreads"),
+        ("max_concurrent", "maxConcurrentDownloads"),
+        ("max_rate_bytes", "maxRateBytes"),
+        ("engine_quiet", "engineQuiet"),
+    ];
+    if let Some(patch) = patch.as_object() {
+        settings.extend(patch.clone());
+        for (snake, camel) in keys {
+            if let Some(value) = patch.get(snake).or_else(|| patch.get(camel)) {
+                settings.insert(snake.into(), value.clone());
+            }
+        }
+    }
+    for (snake, camel) in keys {
+        let Some(mut value) = settings.get(snake).or_else(|| settings.get(camel)).cloned() else {
+            continue;
+        };
+        if snake == "base_dir" {
+            if let Some(path) = value.as_str() {
+                let safe = crate::config::ensure_media_download_dir(path.into());
+                value = serde_json::Value::String(safe.to_string_lossy().into_owned());
+            }
+        }
+        settings.insert(snake.into(), value.clone());
+        settings.insert(camel.into(), value);
+    }
+    settings
 }
 
 impl AppState {
@@ -135,6 +171,7 @@ impl AppState {
         Self {
             db,
             save_path_lock: Mutex::new(()),
+            settings_lock: Mutex::new(()),
             scheduler,
             format_cache: FormatCache::new(600),
             best_url_cache: FormatCache::new(600),
@@ -186,77 +223,15 @@ impl AppState {
 
     /// Merge a settings patch into both `desktop` and `extension` device rows
     /// (keeps playlistFormats / rate / quiet keys intact) and update the scheduler cap.
-    pub fn apply_settings_patch(&self, patch: &serde_json::Value) {
-        for device in ["desktop", "extension"] {
-            let _ = self.db.upsert_device(device);
-            let mut merged = self
-                .db
-                .get_device_settings(device)
-                .ok()
-                .flatten()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .unwrap_or_else(|| serde_json::json!({}));
-
-            if let (Some(dst), Some(src)) = (merged.as_object_mut(), patch.as_object()) {
-                for (k, v) in src {
-                    dst.insert(k.clone(), v.clone());
-                }
-            }
-
-            // Keep snake_case + camelCase aliases in sync for folder / threads.
-            if let Some(obj) = merged.as_object_mut() {
-                if let Some(d) = obj
-                    .get("base_dir")
-                    .or_else(|| obj.get("baseDirectory"))
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-                {
-                    let safe = crate::config::ensure_media_download_dir(std::path::PathBuf::from(d));
-                    let s = safe.to_string_lossy().to_string();
-                    obj.insert("base_dir".into(), serde_json::json!(s));
-                    obj.insert("baseDirectory".into(), serde_json::json!(s));
-                }
-                if let Some(t) = obj
-                    .get("default_threads")
-                    .or_else(|| obj.get("defaultThreads"))
-                    .cloned()
-                {
-                    obj.insert("default_threads".into(), t.clone());
-                    obj.insert("defaultThreads".into(), t);
-                }
-                if let Some(c) = obj
-                    .get("max_concurrent")
-                    .or_else(|| obj.get("maxConcurrentDownloads"))
-                    .cloned()
-                {
-                    obj.insert("max_concurrent".into(), c.clone());
-                    obj.insert("maxConcurrentDownloads".into(), c);
-                }
-                if let Some(r) = obj
-                    .get("max_rate_bytes")
-                    .or_else(|| obj.get("maxRateBytes"))
-                    .cloned()
-                {
-                    obj.insert("max_rate_bytes".into(), r.clone());
-                    obj.insert("maxRateBytes".into(), r);
-                }
-                if let Some(q) = obj
-                    .get("engine_quiet")
-                    .or_else(|| obj.get("engineQuiet"))
-                    .cloned()
-                {
-                    obj.insert("engine_quiet".into(), q.clone());
-                    obj.insert("engineQuiet".into(), q);
-                }
-            }
-
-            let _ = self
-                .db
-                .update_device_settings(device, &merged.to_string());
-        }
-
+    pub fn apply_settings_patch(&self, patch: &serde_json::Value) -> Result<(), rusqlite::Error> {
+        let _guard = self.settings_lock.lock().unwrap();
+        self.db.merge_device_settings(|previous| {
+            let saved = previous.and_then(|value| serde_json::from_str(&value).ok()).unwrap_or_default();
+            serde_json::Value::Object(merge_settings(saved, patch)).to_string()
+        })?;
         let (_, max_c, _) = self.get_runtime_settings();
         self.scheduler.set_max_concurrent(max_c);
+        Ok(())
     }
 
     /// Full settings object for the Tauri Settings UI (merged aliases + defaults).
@@ -486,5 +461,34 @@ impl AppState {
     pub async fn all_statuses(&self) -> Vec<DownloadStatus> {
         let progress = self.progress.lock().await;
         progress.values().cloned().collect()
+    }
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::merge_settings;
+    use serde_json::json;
+
+    #[test]
+    fn patches_replace_saved_alias_values_and_preserve_other_settings() {
+        let saved = json!({
+            "default_threads": 8, "defaultThreads": 8,
+            "max_concurrent": 4, "maxConcurrentDownloads": 4,
+            "max_rate_bytes": 1, "engine_quiet": true,
+            "playlistFormats": {"mediaType":"audio"}
+        });
+        let patch = json!({
+            "defaultThreads": 12, "max_concurrent": 2, "maxRateBytes": 0, "engineQuiet": false
+        });
+        let merged = merge_settings(saved.as_object().unwrap().clone(), &patch);
+        for (key, expected) in [
+            ("default_threads", json!(12)), ("defaultThreads", json!(12)),
+            ("max_concurrent", json!(2)), ("maxConcurrentDownloads", json!(2)),
+            ("max_rate_bytes", json!(0)), ("maxRateBytes", json!(0)),
+            ("engine_quiet", json!(false)), ("engineQuiet", json!(false)),
+            ("playlistFormats", json!({"mediaType":"audio"})),
+        ] {
+            assert_eq!(merged.get(key), Some(&expected));
+        }
     }
 }

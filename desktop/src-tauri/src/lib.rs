@@ -204,8 +204,7 @@ async fn get_settings(state: State<'_, Arc<AppState>>) -> Result<serde_json::Val
 async fn update_settings(settings: String, state: State<'_, Arc<AppState>>) -> Result<(), String> {
     let patch: serde_json::Value =
         serde_json::from_str(&settings).map_err(|e| format!("Parse error: {}", e))?;
-    state.apply_settings_patch(&patch);
-    Ok(())
+    state.apply_settings_patch(&patch).map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -216,7 +215,7 @@ async fn select_directory(state: State<'_, Arc<AppState>>) -> Result<String, Str
     state.apply_settings_patch(&serde_json::json!({
         "base_dir": &path,
         "baseDirectory": &path,
-    }));
+    })).map_err(|error| error.to_string())?;
     // Notify extension clients so popup Save-to stays in sync.
     state.ws_clients.broadcast(
         &serde_json::json!({

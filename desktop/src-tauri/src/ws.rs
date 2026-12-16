@@ -958,7 +958,12 @@ async fn handle_message(
             // Persist on both devices so Tauri UI + extension popup stay in sync.
             if let Some(payload) = data["payload"].as_object() {
                 let patch = serde_json::Value::Object(payload.clone());
-                state.app.apply_settings_patch(&patch);
+                if let Err(error) = state.app.apply_settings_patch(&patch) {
+                    let _ = tx.send(serde_json::json!({
+                        "type": "FILE_ACTION_ERROR", "error": format!("Could not save settings: {error}")
+                    }).to_string());
+                    return;
+                }
                 let merged = state.app.get_ui_settings();
                 state.app.ws_clients.broadcast(
                     &serde_json::json!({
@@ -997,14 +1002,18 @@ async fn handle_message(
                 } else {
                     match result {
                         Ok(Some(path)) => {
-                            app.apply_settings_patch(&serde_json::json!({
+                            let message = match app.apply_settings_patch(&serde_json::json!({
                                 "baseDirectory": &path,
                                 "base_dir": &path,
-                            }));
-                            let _ = tx.send(serde_json::json!({
-                                "type": "DIRECTORY_SELECTED",
-                                "payload": { "path": path },
-                            }).to_string());
+                            })) {
+                                Ok(()) => serde_json::json!({
+                                    "type": "DIRECTORY_SELECTED", "payload": { "path": path }
+                                }),
+                                Err(error) => serde_json::json!({
+                                    "type": "FILE_ACTION_ERROR", "error": format!("Could not save directory: {error}")
+                                }),
+                            };
+                            let _ = tx.send(message.to_string());
                         }
                         Ok(None) => {}
                         Err(()) => {

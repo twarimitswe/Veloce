@@ -1,7 +1,7 @@
 <script lang="ts">
-  import { onMount, onDestroy } from "svelte";
+  import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
-  import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+  import { listen, type EventCallback, type UnlistenFn } from "@tauri-apps/api/event";
   // Note: open/reveal go through Rust commands (cross-platform, handles spaces).
   import "./app.css";
 
@@ -107,6 +107,8 @@
   let plVideoQuality = "720";
   let plAudioFallback = "video";
   let settingsLoaded = false;
+  let savingSettings = false;
+  let settingsError = "";
   let pickerBusy = false;
   let pickerError = "";
 
@@ -129,13 +131,14 @@
       }
       settingsLoaded = true;
     } catch (e) {
-      console.error("Failed to load settings", e);
-      settingsLoaded = true;
+      settingsError = `Could not load settings: ${String(e)}`;
     }
   }
 
   async function saveSettings() {
-    if (!settingsLoaded) return;
+    if (!settingsLoaded || savingSettings) return;
+    savingSettings = true;
+    settingsError = "";
     try {
       await invoke("update_settings", {
         settings: JSON.stringify({
@@ -157,13 +160,10 @@
         }),
       });
     } catch (e) {
-      console.error("Failed to save settings", e);
+      settingsError = `Could not save settings: ${String(e)}`;
+    } finally {
+      savingSettings = false;
     }
-  }
-
-  // Auto-save settings when they change
-  $: if (settingsLoaded) {
-    void saveSettings();
   }
 
   async function browseDirectory() {
@@ -184,15 +184,22 @@
 
   // ── Event listeners ───────────────────────────────────────────────────
 
-  let unlistenProgress: UnlistenFn | undefined;
-  let unlistenStatus: UnlistenFn | undefined;
-  let unlistenPlaylistUpdate: UnlistenFn | undefined;
-  let unlistenPlaylistQueued: UnlistenFn | undefined;
-  let unlistenPlaylistFinished: UnlistenFn | undefined;
-  let unlistenPlaylistRemoved: UnlistenFn | undefined;
+  onMount(() => {
+    let disposed = false;
+    const unlisteners: UnlistenFn[] = [];
+    const subscriptions: Promise<void>[] = [];
 
-  onMount(async () => {
-    unlistenProgress = await listen<ProgressEvent>("download-progress", (event) => {
+    function subscribe<T>(name: string, callback: EventCallback<T>) {
+      const registration = listen<T>(name, (event) => {
+        if (!disposed) callback(event);
+      }).then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      }).catch((e) => console.error(`Failed to listen for ${name}`, e));
+      subscriptions.push(registration);
+    }
+
+    subscribe<ProgressEvent>("download-progress", (event) => {
       const p = event.payload;
       const prev = downloads.find((d) => d.id === p.id);
       // Never let late progress ticks reopen a finished/paused job or wipe paths.
@@ -214,7 +221,7 @@
       });
     });
 
-    unlistenStatus = await listen<StatusEvent>("download-status", (event) => {
+    subscribe<StatusEvent>("download-status", (event) => {
       const s = event.payload;
       const prev = downloads.find((d) => d.id === s.id);
       const clearError = ["queued", "downloading", "paused", "completed"].includes(s.status);
@@ -245,7 +252,7 @@
       }
     });
 
-    listen<any>("download-added", (event) => {
+    subscribe<DownloadStatus>("download-added", (event) => {
       const d = event.payload;
       const prev = downloads.find((x) => x.id === d.id);
       upsertDownload({
@@ -263,9 +270,7 @@
       });
     });
 
-    // ── Playlist event listeners ─────────────────────────────────────────
-
-    unlistenPlaylistQueued = await listen<PlaylistQueuedEvent>("playlist-queued", (event) => {
+    subscribe<PlaylistQueuedEvent>("playlist-queued", (event) => {
       const p = event.payload;
       const playlist: PlaylistStatus = {
         playlistId: p.playlistId,
@@ -282,12 +287,12 @@
       playlists = [...playlists, playlist];
     });
 
-    unlistenPlaylistUpdate = await listen<PlaylistStatus>("playlist-update", (event) => {
+    subscribe<PlaylistStatus>("playlist-update", (event) => {
       const p = event.payload;
       updatePlaylist(p);
     });
 
-    unlistenPlaylistFinished = await listen<PlaylistFinishedEvent>("playlist-finished", (event) => {
+    subscribe<PlaylistFinishedEvent>("playlist-finished", (event) => {
       const p = event.payload;
       updatePlaylist({
         playlistId: p.playlistId,
@@ -305,6 +310,7 @@
       if (p.saveDir) {
         invoke<any>("list_playlist_files", { path: p.saveDir })
           .then((stats) => {
+            if (disposed) return;
             playlistFileStats[p.playlistId] = stats;
             playlistFileStats = playlistFileStats; // trigger reactivity
           })
@@ -312,37 +318,28 @@
       }
     });
 
-    unlistenPlaylistRemoved = await listen<PlaylistRemovedEvent>("playlist-removed", (event) => {
+    subscribe<PlaylistRemovedEvent>("playlist-removed", (event) => {
       const p = event.payload;
       playlists = playlists.filter((pl) => pl.playlistId !== p.playlistId);
     });
 
-    // Load initial state
-    try {
-      const statuses = await invoke<DownloadStatus[]>("get_statuses");
-      downloads = statuses;
-    } catch (e) {
-      console.error("Failed to load statuses", e);
-    }
+    void Promise.all(subscriptions).then(async () => {
+      if (disposed) return;
+      await Promise.all([
+        invoke<DownloadStatus[]>("get_statuses")
+          .then((statuses) => { if (!disposed) downloads = statuses; })
+          .catch((e) => console.error("Failed to load statuses", e)),
+        invoke<PlaylistStatus[]>("list_playlists")
+          .then((rows) => { if (!disposed && Array.isArray(rows)) playlists = rows; })
+          .catch((e) => console.error("Failed to load playlists", e)),
+        loadSettings(),
+      ]);
+    });
 
-    try {
-      const pls = await invoke<PlaylistStatus[]>("list_playlists");
-      if (Array.isArray(pls)) playlists = pls;
-    } catch (e) {
-      console.error("Failed to load playlists", e);
-    }
-
-    await loadSettings();
-
-  });
-
-  onDestroy(() => {
-    unlistenProgress?.();
-    unlistenStatus?.();
-    unlistenPlaylistUpdate?.();
-    unlistenPlaylistQueued?.();
-    unlistenPlaylistFinished?.();
-    unlistenPlaylistRemoved?.();
+    return () => {
+      disposed = true;
+      for (const unlisten of unlisteners) unlisten();
+    };
   });
 
   // ── Actions ────────────────────────────────────────────────────────────
@@ -369,11 +366,11 @@
 
   async function startDownload(url: string, directUrl: string | null, fileName: string, kind?: string) {
     try {
-      const id = await invoke<string>("start_download", {
+      await invoke<string>("start_download", {
         url,
-        directUrl,
+        directUrl: kind === "manifest" ? null : directUrl,
         fileName: fileName || "download",
-        referer: null as string | null,
+        referer: kind === "progressive" && directUrl ? url : null,
       });
       showFormatMenu = false;
       newUrl = "";
@@ -987,7 +984,11 @@
           </div>
         </div>
       </div>
-      <p class="settings-note">Settings sync to the extension popup. New downloads use the folder immediately; concurrency applies to the next queued jobs.</p>
+      <button class="btn-browse" type="button" disabled={!settingsLoaded || savingSettings} onclick={saveSettings}>
+        {savingSettings ? "Saving…" : "Save settings"}
+      </button>
+      {#if settingsError}<p class="picker-error" role="alert">{settingsError}</p>{/if}
+      <p class="settings-note">Saved settings sync to the extension popup. Concurrency applies to the next queued jobs.</p>
     </section>
   {/if}
 </div>
