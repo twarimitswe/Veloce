@@ -58,7 +58,7 @@ another platform's URL.
 | `tiktok` | `tiktok.com` | generic yt-dlp race | direct/muxed |
 | `twitter` | `twitter.com`, `x.com` | generic yt-dlp race | direct/muxed |
 | `mediafire` | `mediafire.com`, `download*.mediafire.com` | The browser Download button supplies the CDN URL when available. The coordinators can also scrape the page. | Engine discovery checks fresh browser links. The coordinator refreshes other links at start and retries a rejected CDN URL once. |
-| `omnisave` | MovieBox, netfilm, videodownloader.site, aoneroom.com | Download Options badge lists site-provided qualities and captions for the current page | Pre-resolved file |
+| `omnisave` | MovieBox, MovieBoxHD, netfilm, videodownloader.site, aoneroom.com | Download Options lists site-provided qualities and captions. MovieBoxHD `/play/` pages also detect actual player media. | Pre-resolved file or manifest |
 | `opendrive` | opendrive.com, od.lk | Browser player | Signed-in browser or range engine |
 | `googledrive` | drive.google.com, drive.usercontent.google.com | Browser download control | Signed-in browser or range engine |
 | `anikoto` | anikototv.bz | Episode badge appears when the player area enters view. Use site-provided qualities when available, then fall back to the player. | Range engine or manifest merge |

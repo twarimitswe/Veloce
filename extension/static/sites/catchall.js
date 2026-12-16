@@ -1,8 +1,9 @@
 (function () {
 	const { mediaFormat, normalizeFormatUrl, queryOpenRoots, watchNavigation, hostIs } = globalThis.__veloceMedia;
-	const candidates = 'video, audio, iframe[src], a[href]';
+	const playersSelector = 'video, audio, iframe[src]';
 
-	globalThis.__veloceRegisterSite('catchall', (ctx) => {
+	function createMediaDetector(ctx, includeLinks = true) {
+		const candidates = includeLinks ? playersSelector + ', a[href]' : playersSelector;
 		const resources = new Map();
 		const players = new Set();
 		const anchors = new WeakMap();
@@ -21,7 +22,7 @@
 		}
 
 		function processMediaElement(element) {
-			if (element.matches('a[href]')) return ctx.processDirectLink(element);
+			if (element.matches('a[href]')) return includeLinks ? ctx.processDirectLink(element) : null;
 			const frame = element.matches('iframe[src]');
 			const media = frame ? element.contentDocument?.querySelector('video, audio') : element;
 			const player = media?.matches('video, audio');
@@ -109,5 +110,7 @@
 				});
 			}
 		};
-	});
+	}
+	globalThis.__veloceCreateMediaDetector = createMediaDetector;
+	globalThis.__veloceRegisterSite('catchall', createMediaDetector);
 })();

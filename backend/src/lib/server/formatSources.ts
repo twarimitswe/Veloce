@@ -57,7 +57,7 @@ export function detectMediaSource(url: string): MediaSource {
 	if (host === 'drive.google.com' || host === 'drive.usercontent.google.com') return 'googledrive';
 	if (hostIs(host, 'opendrive.com') || host === 'od.lk') return 'opendrive';
 	if (/(?:^|\.)(?:moviebox|netfilm)\.[a-z]+$/.test(host) ||
-		hostIs(host, 'videodownloader.site') || hostIs(host, 'aoneroom.com')) return 'omnisave';
+		hostIs(host, 'movieboxhd.net') || hostIs(host, 'videodownloader.site') || hostIs(host, 'aoneroom.com')) return 'omnisave';
 	return FILE_PATH.test(parsed.pathname) && !(hostIs(host, 'github.com') && parsed.pathname.includes('/blob/')) ? 'direct' : 'generic';
 }
 

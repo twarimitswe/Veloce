@@ -55,6 +55,11 @@ describe('detectMediaSource', () => {
 });
 
 describe('failReasonForSource', () => {
+	it('dispatches MovieBoxHD player pages only on the matching host', () => {
+		expect(detectMediaSource('https://movieboxhd.net/play/example?id=1')).toBe('omnisave');
+		expect(detectMediaSource('https://movieboxhd.net.example.com/play/example')).toBe('generic');
+	});
+
 	it('recognizes Anikoto by hostname and gives episode-specific guidance', () => {
 		expect(detectMediaSource('https://anikototv.bz/watch/example/ep-23')).toBe('anikoto');
 		expect(detectMediaSource('https://example.com/anikototv.bz/watch/example')).toBe('generic');
