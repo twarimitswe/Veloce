@@ -1003,7 +1003,8 @@ export function isInstagramSilentDashUrl(url: string): boolean {
 		if (!efg) return false;
 		const pad = '='.repeat((4 - (efg.length % 4)) % 4);
 		const raw = Buffer.from(efg.replace(/-/g, '+').replace(/_/g, '/') + pad, 'base64').toString('utf8');
-		return /dash_/i.test(raw);
+		const tag = JSON.parse(raw)?.vencode_tag;
+		return typeof tag === 'string' && !/^xpv_progressive(?:[._]|$)/i.test(tag) && /dash_/i.test(tag);
 	} catch {
 		return false;
 	}

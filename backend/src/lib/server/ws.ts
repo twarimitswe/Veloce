@@ -476,11 +476,8 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			);
 			directUrl = undefined;
 		}
-		// Instagram CDN often has no Content-Length — core_engine discovery fails.
-		// Silent DASH / video CDN → merge. Audio-only (.m4a) keeps a direct CDN path.
-		const igCdn =
-			!!directUrl &&
-			/(?:fbcdn\.net|cdninstagram\.com|(?:^|\.)instagram\.)/i.test(directUrl);
+		// Use selected CDN files directly, as the desktop coordinator does.
+		// Page-only requests and known silent DASH tracks still need a merge.
 		const igAudioOnly =
 			!!directUrl &&
 			(/\.(?:m4a|aac|mp3|opus|ogg)(?:\?|$)/i.test(directUrl) ||
@@ -488,7 +485,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 		const forceIgMerge =
 			pageSource === 'instagram' &&
 			!igAudioOnly &&
-			(!directUrl || igCdn || isInstagramSilentDashUrl(directUrl));
+			(!directUrl || isInstagramSilentDashUrl(directUrl));
 
 		const detectedType = !directUrl && pageSource === 'generic' && !isManifestFormatUrl(spec.pageUrl)
 			? await probeMediaType(spec.pageUrl, spec.referer) : null;

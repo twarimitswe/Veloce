@@ -161,6 +161,13 @@ describe('finalizeFormatsForPicker', () => {
 		expect(out.every((f) => !/\bvideo only\b/i.test(f.label))).toBe(true);
 	});
 
+	it('keeps progressive Instagram embeds when the encoding tag also contains dash', () => {
+		const efg = Buffer.from(JSON.stringify({
+			vencode_tag: 'xpv_progressive.INSTAGRAM.CLIPS.C3.718.dash_baseline_1_v1'
+		})).toString('base64url');
+		expect(isInstagramSilentDashUrl(`https://instagram.example.fna.fbcdn.net/video.mp4?efg=${efg}`)).toBe(false);
+	});
+
 	it('rejects Instagram CDN URLs whose efg marks silent DASH', () => {
 		const dashEfg =
 			'eyJ2ZW5jb2RlX3RhZyI6ImlnLXhwdmRzLmNsaXBzLmlnd3d3LUMzLmRhc2hfcjJldmV2cDktcjFnZW4ydnA5X3E5MCIsInZpZGVvX2lkIjpudWxsfQ';
