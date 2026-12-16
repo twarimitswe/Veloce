@@ -91,7 +91,7 @@
 			return { link, update };
 		}
 
-		async function reviewSingle(source, formats, back) {
+		async function reviewSingle(source, formats, back, preferred) {
 			const dialog = reviewState('Download single', back, 'Loading available qualities…');
 			const title = document.querySelector('h1')?.textContent.trim();
 			const [rows, destination] = await Promise.all([
@@ -103,11 +103,13 @@
 				dialog.status.textContent = document.querySelector(serverSelector)
 					? 'No downloadable qualities found. Select another Anikoto server and try again.'
 					: 'Anikoto hasn’t loaded a video server yet. Wait for the player, then try again.';
-				button(dialog, 'Retry qualities', () => void reviewSingle(source, formats, back));
+				button(dialog, 'Retry qualities', () => void reviewSingle(source, formats, back, preferred));
 				return;
 			}
 			const select = document.createElement('select');
 			select.replaceChildren(...rows.map((row, index) => new Option(row.label, String(index))));
+			const preferredIndex = rows.findIndex((row) => row.url === preferred?.url);
+			if (preferredIndex !== -1) select.selectedIndex = preferredIndex;
 			field(dialog, 'Quality', select);
 			if (!destination?.folders) {
 				dialog.status.textContent = 'Could not load the season folder.';
@@ -180,9 +182,9 @@
 			void available.then((rows) => {
 				if (!dialog.isOpen() || quality.disabled) return;
 				const heights = [...new Set(rows.filter((row) => !row.browserDownload).map((row) => heightOf(row.label)).filter(Boolean))]
-					.sort((a, b) => b - a);
+					.sort((a, b) => a - b);
 				for (const height of heights) quality.add(new Option(`${height}p`, String(height)));
-				quality.value = String(heights.find((height) => height <= plan.quality) || 0);
+				quality.value = String(heights.findLast((height) => height <= plan.quality) || 0);
 			});
 			const save = directoryField(dialog, plan.base, renderList);
 			const earlierCount = plan.seasons.reduce((count, season) => count + season.episodes.filter((entry) => entry.earlier).length, 0);
@@ -272,14 +274,14 @@
 
 		function downloadChoices(source, preferred) {
 			let pendingFormats;
-			const formats = () => pendingFormats ||= readFormats(source, preferred).catch(() => []).then((rows) => {
-				if (!rows.length) pendingFormats = undefined;
-				return rows;
-			});
+			const formats = () => pendingFormats ||= readFormats(source, preferred).catch(() => {
+				trace('Quality discovery failed');
+				return [];
+			}).finally(() => { pendingFormats = undefined; });
 			const seasons = send('VELOCE_ANIKOTO_BATCH', { action: 'catalog' });
 			function open() {
 				const dialog = openBatchDialog('Anikoto download');
-				button(dialog, 'Download single', () => void reviewSingle(source, formats, open));
+				button(dialog, 'Download single', () => void reviewSingle(source, formats, open, preferred));
 				button(dialog, 'Download episodes', () => void reviewBatch(false, formats, open));
 				void seasons.then((result) => {
 					if (dialog.isOpen() && result?.count > 1) {
@@ -290,7 +292,7 @@
 			open();
 		}
 
-		function format(href, label, type, referer, nativeLink) {
+		function format(href, label, type, referer, nativeLink, height) {
 			const url = URL.parse(href, location.href);
 			if (!url || url.protocol !== 'https:' || url.username || url.password) return null;
 			const manifest = manifestType.test(url.pathname);
@@ -298,7 +300,7 @@
 			const title = document.querySelector('h1')?.textContent.trim() ||
 				document.title.replace(/\s+-\s+Anikoto\s*$/i, '').trim();
 			return {
-				id: url.href, label: label || 'Video', url: url.href, source: 'anikoto',
+				id: url.href, label: label || 'Video', height: height || heightOf(label), url: url.href, source: 'anikoto',
 				kind: manifest ? 'manifest' : 'direct', ext: manifest ? '.mp4' : ext,
 				fileName: title + (label ? ' - ' + label : '') + (manifest ? '.mp4' : ext),
 				browserDownload: Boolean(nativeLink && !ext && !manifest),
@@ -327,11 +329,10 @@
 		}
 
 		function preparePlayer() {
-			const wrapper = document.querySelector('#w-media');
-			const servers = [...(wrapper?.querySelectorAll(serverSelector) || [])].filter((item) => item.getClientRects().length);
-			const server = servers.find((item) => item.matches('.active')) || servers[0];
-			if (!server) return Promise.resolve(null);
+			const wrapper = document.querySelector('#w-media') || document.querySelector('#player-wrapper');
+			if (!wrapper) return Promise.resolve(null);
 			return new Promise((resolve) => {
+				let selected = false;
 				const finish = (player) => {
 					observer.disconnect();
 					clearTimeout(timeout);
@@ -339,22 +340,38 @@
 				};
 				const inspect = () => {
 					const player = wrapper.querySelector(playerSelector);
-					if (player) finish(player);
+					if (player) {
+						finish(player);
+					} else if (!selected) {
+						const servers = [...document.querySelectorAll(serverSelector)].filter((item) => item.getClientRects().length);
+						const server = servers.find((item) => item.matches('.active')) || servers[0];
+						if (server) {
+							selected = true;
+							trace('Activating player server', { count: servers.length });
+							server.click();
+						}
+					}
 				};
 				const observer = new MutationObserver(inspect);
 				const timeout = setTimeout(() => finish(null), 4500);
-				observer.observe(wrapper, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
-				server.click();
+				observer.observe(wrapper.closest('#w-media') || document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'data-link-id'] });
 				inspect();
 			});
 		}
 
 		async function readFormats(source, preferred) {
 			if (!captureActive() || location.href.split('#')[0] !== source) return [];
-			const listed = preferred ? [preferred, ...siteFormats()] : siteFormats();
-			const seen = new Set();
-			const unique = (rows) => rows.filter((row) => !seen.has(row.url) && seen.add(row.url));
-			if (listed.some((row) => row.ext && !/\.(?:srt|vtt|ass|zip)$/i.test(row.ext))) return unique(listed);
+			const listed = siteFormats();
+			if (preferred) listed.unshift(preferred);
+			const ordered = (rows) => {
+				const byUrl = new Map();
+				for (const row of rows) {
+					const previous = byUrl.get(row.url);
+					if (!previous || (!previous.height && row.height)) byUrl.set(row.url, row);
+				}
+				return [...byUrl.values()].sort((a, b) => (a.height || Infinity) - (b.height || Infinity));
+			};
+			trace('Quality discovery started', { siteLinks: listed.length });
 
 			let player = document.querySelector(playerSelector);
 			if (!player) {
@@ -365,12 +382,13 @@
 			const rows = [...listed, ...siteFormats()];
 			const frameUrl = player?.tagName === 'IFRAME' ? player.src : null;
 			if (frameUrl) {
-				const info = await send('VELOCE_ANIKOTO_PLAYER_SOURCES', { frameUrl });
+				trace('Inspecting player frame', { host: new URL(frameUrl).hostname });
+				const info = await send('VELOCE_ANIKOTO_PLAYER_SOURCES', { frameUrl, debug: debug() });
 				if (location.href.split('#')[0] !== source) return [];
-				if (!player.isConnected || player.src !== frameUrl) return unique(rows);
+				if (!player.isConnected || player.src !== frameUrl) return ordered(rows);
 				if (!info?.encrypted) {
 					for (const entry of info?.sources ?? []) {
-						const row = format(entry.url, entry.label, entry.type, frameUrl);
+						const row = format(entry.url, entry.label, entry.type, frameUrl, undefined, entry.height);
 						if (row?.ext) rows.push(row);
 					}
 				}
@@ -379,7 +397,9 @@
 				const row = href && format(href, 'Video', '', source);
 				if (row?.ext) rows.push(row);
 			}
-			return unique(rows);
+			const formats = ordered(rows);
+			trace('Qualities discovered', { qualities: formats.map(({ label, kind }) => ({ label, kind })), playerFound: Boolean(player) });
+			return formats;
 		}
 
 		const viewportObserver = isHost() ? new IntersectionObserver((entries) => {

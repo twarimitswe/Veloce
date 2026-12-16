@@ -87,6 +87,72 @@ async function open(t, surface, init) {
 	return page;
 }
 
+test('Anikoto combines site and player qualities and keeps a rejected download open', async (t) => {
+	const page = await browser.newPage();
+	t.after(() => page.close());
+	await page.route('https://anikototv.bz/watch/fixture/ep-1', (route) => route.fulfill({
+		contentType: 'text/html',
+		body: '<h1>Fixture</h1><div id="player-wrapper"><div id="player"><iframe src="https://megaplay.buzz/stream/fixture"></iframe></div></div>' +
+			'<div id="w-servers"><a class="mapper-dl-chip mapper-dl-grp-toggle" href="#">Kiwi Sub</a>' +
+			'<a class="mapper-dl-chip" href="https://cdn.example.test/file.mp4">720p</a>' +
+			'<a class="mapper-dl-chip" href="https://provider.example.test/link" target="_blank">480p</a></div>'
+	}));
+	await page.route('https://megaplay.buzz/**', (route) => route.fulfill({ body: '' }));
+	await page.goto('https://anikototv.bz/watch/fixture/ep-1');
+	await page.evaluate(() => {
+		window.requests = [];
+		window.__veloceRegisterSite = (_id, create) => {
+			const site = create({
+				captureActive: () => true,
+				openBatchDialog: () => {
+					document.querySelector('section')?.remove();
+					const menu = document.createElement('section');
+					const footer = menu.appendChild(document.createElement('footer'));
+					document.body.appendChild(menu);
+					return { menu, footer, isOpen: () => menu.isConnected, close: () => menu.remove() };
+				},
+				sendMessage: (message, done) => {
+					if (message.action === 'singleFolder') return done({ folders: { series: 'Fixture', season: 'Fixture' } });
+					if (message.type === 'VELOCE_ANIKOTO_PLAYER_SOURCES') return done({ sources: [
+						{ url: 'https://cdn.example.test/master.m3u8?signature=fixture#veloce-height=1080', label: '1080p' },
+						{ url: 'https://cdn.example.test/master.m3u8?signature=fixture#veloce-height=360', label: '360p' }
+					] });
+					if (message.action === 'download') {
+						window.requests.push(message.payload);
+						window.respond = done;
+						return;
+					}
+					done({});
+				}
+			});
+			document.addEventListener('click', site.handleDocumentClick, true);
+		};
+	});
+	await page.addScriptTag({ path: join(repo, 'extension/static/sites/anikoto.js') });
+	await page.getByText('Kiwi Sub', { exact: true }).click();
+	assert.equal(await page.getByRole('button', { name: 'Download single' }).count(), 0);
+	await page.getByText('720p', { exact: true }).click();
+	await page.getByRole('button', { name: 'Download single' }).click();
+	const picker = page.getByLabel('Quality');
+	assert.deepEqual(await picker.locator('option').allTextContents(), ['360p', '480p', '720p', '1080p']);
+	assert.equal(await picker.inputValue(), '2');
+	await picker.selectOption({ label: '480p' });
+	assert.equal(await page.getByRole('button', { name: 'Continue in browser' }).count(), 1);
+	await picker.selectOption({ label: '1080p' });
+	const download = page.getByRole('button', { name: 'Download', exact: true });
+	await download.click();
+	assert.equal(await download.isDisabled(), true);
+	await page.evaluate(() => window.respond({ error: 'Could not create the season folder.' }));
+	assert.equal(await page.getByRole('status').textContent(), 'Could not create the season folder.');
+	await download.click();
+	const payload = await page.evaluate(() => window.requests.at(-1));
+	assert.equal(payload.url, 'https://cdn.example.test/master.m3u8?signature=fixture#veloce-height=1080');
+	assert.equal(payload.directUrl, undefined);
+	assert.equal(payload.referer, 'https://megaplay.buzz/stream/fixture');
+	await page.evaluate(() => window.respond({ ok: true }));
+	assert.equal(await download.count(), 0);
+});
+
 test('dashboard replaces stale rows, preserves unaffected DOM, and disposes reconnects', async (t) => {
 	const page = await open(t, 'dashboard', () => {
 		const schedule = window.setTimeout.bind(window);
