@@ -18,7 +18,11 @@
 		let playerRequest;
 
 		const send = (type, details = {}) => new Promise((resolve) => sendMessage({ type, ...details }, resolve));
-		const heightOf = (label) => Number(/\b(\d{3,4})p\b/i.exec(label)?.[1]) || 0;
+		const heightOf = (label) => Number(/\b(\d{2,4})p\b/i.exec(label)?.[1] || (/^\d{2,4}$/.test(label) ? label : 0));
+		const debug = () => localStorage.getItem('veloceAnikotoDebug') === 'true';
+		function trace(step, detail) {
+			if (debug()) console.info('[Veloce Anikoto]', new Date().toISOString(), step, detail);
+		}
 
 		function reviewState(heading, back, message) {
 			const dialog = openBatchDialog(heading, back);
@@ -93,6 +97,7 @@
 			const [rows, destination] = await Promise.all([
 				formats(), send('VELOCE_ANIKOTO_BATCH', { action: 'singleFolder', title })
 			]);
+			trace('Single review ready', { rows: rows.length, hasDefaultFolder: Boolean(destination?.base) });
 			if (!dialog.isOpen()) return;
 			if (!rows.length) {
 				dialog.status.textContent = document.querySelector(serverSelector)
@@ -114,6 +119,7 @@
 			dialog.menu.insertBefore(folder.link, dialog.footer);
 			const submit = button(dialog, 'Download', async () => {
 				const row = rows[Number(select.value)];
+				trace('Download clicked', { quality: row.label, kind: row.kind, browser: row.browserDownload });
 				if (row.browserDownload) {
 					row.continueInBrowser();
 					dialog.close();
@@ -122,7 +128,8 @@
 				submit.disabled = true;
 				select.disabled = true;
 				save.button.disabled = true;
-				const response = await send('VELOCE_NEW_DOWNLOAD', { payload: {
+				dialog.status.textContent = 'Waiting for Veloce to queue the download…';
+				const response = await send('VELOCE_ANIKOTO_BATCH', { action: 'download', debug: debug(), payload: {
 					url: row.streamUrl || source,
 					directUrl: row.kind === 'manifest' ? undefined : row.url,
 					pageUrl: source,
@@ -133,6 +140,7 @@
 					seasonFolders: folders,
 					queuedAt: Date.now()
 				} });
+				trace('Coordinator reply', { accepted: response?.ok === true, job: response?.id, failed: Boolean(response?.error) });
 				if (!dialog.isOpen()) return;
 				if (response?.ok) dialog.close();
 				else {
@@ -147,9 +155,11 @@
 				save.button.hidden = row.browserDownload;
 				folder.link.hidden = row.browserDownload;
 				folder.update();
-				dialog.status.textContent = row.browserDownload ? 'The browser chooses the save location.' : row.fileName;
+				dialog.status.textContent = row.browserDownload ? `${row.label} opens the provider’s download page in your browser.` :
+					save.pending ? 'Waiting for the folder picker…' :
+					save.value ? row.fileName : `${row.fileName} · Using the Veloce default folder`;
 				submit.textContent = row.browserDownload ? 'Continue in browser' : 'Download';
-				submit.disabled = !row.browserDownload && (!save.value || save.pending);
+				submit.disabled = !row.browserDownload && save.pending;
 			}
 			select.addEventListener('change', update);
 			update();
@@ -207,13 +217,15 @@
 			list.setAttribute('aria-label', 'Episodes to download');
 			dialog.menu.insertBefore(list, dialog.footer);
 			const submit = button(dialog, 'Download', async () => {
+				trace('Batch download clicked', { quality: Number(quality.value), allSeasons, startHere });
 				const inputs = dialog.menu.querySelectorAll('input, select');
 				submit.disabled = true;
 				save.button.disabled = true;
 				for (const element of inputs) element.disabled = true;
 				const result = await send('VELOCE_ANIKOTO_BATCH', {
-					action: 'confirm', planId: plan.id, startHere, quality: Number(quality.value), baseDirectory: save.value
+					action: 'confirm', planId: plan.id, startHere, quality: Number(quality.value), baseDirectory: save.value || undefined, debug: debug()
 				});
+				trace('Batch coordinator reply', { accepted: result?.ok === true, count: result?.count });
 				if (!dialog.isOpen()) return;
 				if (result?.ok) {
 					dialog.close();
@@ -250,9 +262,10 @@
 					}
 					list.append(title, link, entries);
 				}
-				submit.disabled = count === 0 || !save.value || save.pending;
+				submit.disabled = count === 0 || save.pending;
 				const missing = plan.missingSeasons ? ` · ${plan.missingSeasons} season lists unavailable` : '';
-				dialog.status.textContent = `${count} ${count === 1 ? 'episode' : 'episodes'}${missing}`;
+				const destination = save.value ? '' : ' · Using the Veloce default folder';
+				dialog.status.textContent = `${count} ${count === 1 ? 'episode' : 'episodes'}${missing}${destination}`;
 			}
 			renderList();
 		}

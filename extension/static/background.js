@@ -294,13 +294,19 @@ function broadcastToExtension(msg) {
 const COMPLETION_NOTIFICATION_PREFIX = 'veloce-done-';
 const REPEAT_NOTIFICATION_PREFIX = 'veloce-repeat-';
 const downloadRequests = new BoundedMap(40);
+const anikotoTraceJobs = new BoundedMap(40);
 const driveRequestUrls = new BoundedMap(200);
 const driveReviewJobs = new BoundedMap(40);
 const snapshotWaiters = new Set();
 
-function reportDownloadRequest(requestId, message, isError = false) {
+function traceAnikoto(step, detail) {
+	console.info('[Veloce Anikoto]', new Date().toISOString(), step, detail);
+}
+
+function reportDownloadRequest(requestId, message, isError = false, id) {
 	const request = downloadRequests.get(requestId);
 	downloadRequests.delete(requestId);
+	request?.reply?.(isError ? { error: message } : { ok: true, id });
 	if (request?.tabId != null) {
 		chrome.tabs.sendMessage(request.tabId, { type: 'VELOCE_DOWNLOAD_FEEDBACK', message, isError })
 			.catch(() => {});
@@ -323,6 +329,8 @@ async function askToRepeatDownload(data) {
 	const request = downloadRequests.get(data.requestId);
 	downloadRequests.delete(data.requestId);
 	if (!request) return;
+	const { reply, ...stored } = request;
+	reply?.({ ok: true, confirmationRequired: true });
 	if (request.tabId != null) {
 		chrome.tabs.sendMessage(request.tabId, {
 			type: 'VELOCE_DOWNLOAD_FEEDBACK',
@@ -330,7 +338,7 @@ async function askToRepeatDownload(data) {
 		}).catch(() => {});
 	}
 	const notificationId = REPEAT_NOTIFICATION_PREFIX + data.requestId;
-	await chrome.storage.session.set({ veloce_repeat_download: { notificationId, fileName: data.fileName, ...request } });
+	await chrome.storage.session.set({ veloce_repeat_download: { notificationId, fileName: data.fileName, ...stored } });
 	broadcastToExtension({ type: 'VELOCE_REPEAT_DOWNLOAD', notificationId, fileName: data.fileName });
 	if (chrome.notifications?.onButtonClicked) {
 		await chrome.notifications.create(notificationId, {
@@ -418,6 +426,14 @@ function forgetDownload(id) {
 }
 
 function handleWsMessage(data) {
+	const traced = anikotoTraceJobs.get(data.downloadId);
+	if (traced && data.type === 'PROGRESS' && !traced.started && data.downloaded > 0) {
+		traced.started = true;
+		traceAnikoto('First bytes', { id: data.downloadId, bytes: data.downloaded });
+	} else if (traced && ['DOWNLOAD_COMPLETED', 'DOWNLOAD_ERROR', 'DOWNLOAD_PAUSED', 'DOWNLOAD_CANCELLED', 'DOWNLOAD_REMOVED'].includes(data.type)) {
+		traceAnikoto('Job status', { id: data.downloadId, status: data.type });
+		anikotoTraceJobs.delete(data.downloadId);
+	}
 	const batchResult = batchRequests.get(data.requestId);
 	if (batchResult) {
 		if (data.type === 'DIRECTORY_PICKER_RESULT') {
@@ -493,6 +509,10 @@ function handleWsMessage(data) {
 			const driveSource = driveDownloadSource(data.sourceUrl);
 			if (driveSource) driveRequestUrls.set(data.downloadId, data.sourceUrl);
 			const status = data.status ?? 'queued';
+			if (review?.debug) {
+				traceAnikoto('Coordinator accepted', { id: data.downloadId, status, alreadyActive: data.alreadyActive === true });
+				if (data.downloadId && status !== 'completed') anikotoTraceJobs.set(data.downloadId, { started: false });
+			}
 			const activity = data.activity ?? (status === 'queued' ? (
 				prev?.status === 'paused' ? 'resuming' : prev?.status === 'error' ? 'retrying' : prev?.activity
 			) : undefined);
@@ -514,7 +534,7 @@ function handleWsMessage(data) {
 				: activity === 'resuming' ? `Resuming ${name}…`
 				: activity === 'retrying' ? `Retrying ${name}…`
 				: status === 'completed' ? `Already downloaded: ${name}` : `Queued ${name}`;
-			if (data.requestId) reportDownloadRequest(data.requestId, message);
+			if (data.requestId) reportDownloadRequest(data.requestId, message, false, data.downloadId);
 			break;
 		}
 		case 'DOWNLOAD_ACTIVITY':
@@ -959,7 +979,7 @@ function refreshDownloadHistory() {
 	});
 }
 
-async function startDownload(payload, tabId) {
+async function startDownload(payload, tabId, { reply, debug = false } = {}) {
 	payload = { ...payload, queuedAt: payload?.queuedAt ?? Date.now() };
 	interceptLog('step 6: queue download requested', {
 		fileName: payload?.fileName,
@@ -991,7 +1011,8 @@ async function startDownload(payload, tabId) {
 	}
 
 	const requestId = crypto.randomUUID();
-	if (!enriched.playlist) downloadRequests.set(requestId, { payload: enriched, tabId, reviewId: driveId ? reviewId : undefined });
+	if (!enriched.playlist) downloadRequests.set(requestId, { payload: enriched, tabId, reviewId: driveId ? reviewId : undefined, reply, debug });
+	if (debug) traceAnikoto('Sending to coordinator', { requestId, source: new URL(browserUrl).hostname });
 	const message = { type: 'NEW_DOWNLOAD', requestId, payload: enriched };
 	let sent = await wsSendAsync(message);
 	if (!sent) {
@@ -1453,7 +1474,7 @@ async function readAnikotoPlayerSources(tabId, frameUrl, episodeFrameId) {
 const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 	api: chrome,
 	ensureConnected,
-	getBaseDirectory: () => selectedDirectory || settings?.baseDirectory,
+	getBaseDirectory: () => selectedDirectory || settings?.baseDirectory || settings?.base_dir,
 	getDownloads: () => downloads,
 	controlDownload: sendDownloadControl,
 	publishGroups: (groups) => broadcastToExtension({ type: 'VELOCE_ANIKOTO_GROUPS', groups }),
@@ -1503,6 +1524,21 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 			} else if (msg.action === 'singleFolder') {
 				sendResponse(anikotoBatch.singleFolder(msg.title, page.href));
 				return false;
+			} else if (msg.action === 'download') {
+				const payload = { ...msg.payload, pageUrl: page.href, playlist: false };
+				action = new Promise((resolve) => {
+					const reply = (result) => {
+						clearTimeout(timeout);
+						if (msg.debug === true && result.error) traceAnikoto('Queue failed', { timedOut: result.timedOut === true });
+						resolve(result);
+					};
+					const timeout = setTimeout(() => reply({
+						error: 'Veloce did not confirm the download. Check the queue before retrying.', timedOut: true
+					}), 20_000);
+					void startDownload(payload, _sender.tab.id, { reply, debug: msg.debug === true }).then((sent) => {
+						if (!sent) reply({ error: 'Could not reach the Veloce coordinator.' });
+					}, () => reply({ error: 'Could not submit the download to Veloce.' }));
+				});
 			} else if (msg.action === 'chooseFolder') {
 				action = (async () => {
 					if (!await ensureConnected()) return { error: 'Connect Veloce to browse folders.' };
