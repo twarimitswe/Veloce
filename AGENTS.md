@@ -240,9 +240,11 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 | Page | DOM anchor | Badge target | Resolved URL |
 |------|------------|--------------|--------------|
 | Home | `.ani.poster > a[href*="/watch/"]` | Visible poster link | Matching show or episode page |
-| Episode | `#player-wrapper #player`, then `#player-wrapper #player iframe[src]` | Player area before playback, then the active iframe | Browser-exposed source from the selected MegaPlay server. Preserve the episode for Source page and send only the MegaPlay origin as the manifest referrer. |
-| Episode download dialog | `#downloadModalBody a[href]` and `#w-servers [download-data]` | Clicked download link or player badge | Site-provided file or browser download page |
-| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist` | Player menu | Review the episode list while quality discovery runs. The native folder picker applies to this batch. Download creates `seasons/<season title>/` before resolving and queuing episodes. |
+| Episode | `#player-wrapper #player`, then `#player-wrapper #player iframe[src]` | Player area before playback, then the active iframe | Combine available download links with the selected MegaPlay server's qualities, ordered low to high. Split-audio HLS keeps the master and stores the chosen height in a local fragment. Both coordinators remove the fragment before fetching the stream. Preserve the episode for Source page and use the MegaPlay origin as the manifest referrer. |
+| Episode download options | `#w-servers a.mapper-dl-chip[href]:not(.mapper-dl-grp-toggle)`, `#downloadModalBody a[href]`, and legacy `#w-servers [download-data]` | Clicked quality link or player badge | Site-provided file or browser download page. The live Kiwi Sub group showed 360p, 720p, and 1080p as links to `pahe.nekostream.site`. The group toggle stays under Anikoto's control. |
+| Episode batch | `#w-episodes a[href]`, `#watch-order .flexserieslist`, `#w-servers li[data-link-id]` | Player menu | Review the episode list while qualities load. Save under `seasons/<season title>/`. Reuse one background tab and try alternate server controls there when the first server supplies no usable quality. Store an episode's failure reason in the batch. |
+
+To trace Anikoto, run `localStorage.setItem('veloceAnikotoDebug', 'true')` in the episode's DevTools console, then repeat the download. Filter the tab and extension service-worker consoles for `Veloce Anikoto`. The UTC timestamps cover player discovery, manifest responses, queue acknowledgments, first bytes, and terminal status. Set the value to `'false'` to turn tracing off.
 
 ---
 
@@ -384,7 +386,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.28** retries TikTok badges when observed cards scroll into view or change their links. MovieBoxHD recognizes player media and ignores catalog posters. Both coordinators use the selected Instagram MP4 directly and merge known silent tracks.
+- Extension **v1.8.32** reuses an Anikoto batch when only its quality changes, carries active and completed jobs forward from matching batch records, and distinguishes MegaPlay frame and player startup failures. Both coordinators support choosing a resolution from an Anikoto HLS master with separate audio.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
