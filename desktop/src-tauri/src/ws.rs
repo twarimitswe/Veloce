@@ -570,7 +570,13 @@ async fn handle_message(
                 return;
             }
 
-            let url = if is_playlist {
+            let source_page = payload["pageUrl"]
+                .as_str()
+                .and_then(crate::formats::anikoto_episode_url);
+            let selected_stream = source_page.is_some()
+                && crate::formats::mega_play_origin(referer.as_deref()).is_some()
+                && crate::formats::anikoto_hls_selection(raw_url).is_some();
+            let url = if is_playlist || selected_stream {
                 raw_url.to_string()
             } else {
                 let canonical = match (direct_url.as_deref(), referer.as_deref()) {
@@ -677,7 +683,6 @@ async fn handle_message(
             let mut saved_path = None;
             let requested_name = util::sanitize_filename(file_name);
             let mediafire = crate::formats::detect_source(&url) == crate::formats::MediaSource::MediaFire;
-            let source_page = payload["pageUrl"].as_str().and_then(crate::formats::anikoto_episode_url);
             let mut base_directory = payload["baseDirectory"]
                 .as_str()
                 .filter(|value| !value.trim().is_empty())

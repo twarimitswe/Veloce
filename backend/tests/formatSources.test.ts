@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import {
 	anikotoEpisodeUrl,
+	anikotoHlsSelection,
 	classifyMediaType,
 	detectMediaSource,
 	downloadSourcePage,
@@ -29,6 +30,9 @@ it('keeps the Anikoto episode separate from the CDN and uses the embed origin fo
 	expect(downloadSourcePage(playlist, embed, episode)).toBe(episode);
 	expect(downloadSourcePage(playlist, embed)).toBe('https://anikototv.bz/home');
 	expect(downloadSourcePage(playlist, 'https://example.test/watch')).toBe(playlist);
+	expect(anikotoHlsSelection(playlist + '#veloce-height=360')).toEqual({ url: playlist, height: 360 });
+	expect(anikotoHlsSelection(playlist + '#veloce-height=360%2B720')).toBeUndefined();
+	expect(anikotoHlsSelection(playlist.replace('.m3u8', '.mp4') + '#veloce-height=360')).toBeUndefined();
 });
 
 it('accepts season labels and rejects traversal or reserved folder names', () => {

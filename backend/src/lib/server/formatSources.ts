@@ -37,6 +37,14 @@ export function megaPlayOrigin(referer?: string | null): string | undefined {
 	}
 }
 
+// Persist the quality with the queued manifest URL. The fragment stays local to Veloce.
+export function anikotoHlsSelection(value: string): { url: string; height: number } | undefined {
+	const url = URL.parse(value);
+	const height = /^#veloce-height=([1-9]\d{1,3})$/.exec(url?.hash ?? '')?.[1];
+	if (!height || url?.protocol !== 'https:' || !/\.m3u8$/i.test(url.pathname)) return;
+	return { url: value.slice(0, value.lastIndexOf('#')), height: Number(height) };
+}
+
 export function downloadSourcePage(url: string, referer?: string | null, sourcePage?: string | null): string {
 	return sourcePage || (isManifestFormatUrl(url) && megaPlayOrigin(referer) ? 'https://anikototv.bz/home' : url);
 }

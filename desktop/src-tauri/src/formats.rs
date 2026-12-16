@@ -57,6 +57,22 @@ pub fn mega_play_origin(referer: Option<&str>) -> Option<String> {
         .then(|| format!("{}/", url.origin().ascii_serialization()))
 }
 
+/// Returns the master URL and requested height saved in Anikoto's local fragment.
+pub fn anikoto_hls_selection(value: &str) -> Option<(&str, u16)> {
+    let (master, fragment) = value.split_once('#')?;
+    let height = fragment.strip_prefix("veloce-height=")?;
+    let url = url::Url::parse(master).ok()?;
+    if url.scheme() != "https"
+        || !url.path().to_ascii_lowercase().ends_with(".m3u8")
+        || !(2..=4).contains(&height.len())
+        || height.starts_with('0')
+        || !height.bytes().all(|digit| digit.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((master, height.parse().ok()?))
+}
+
 pub fn download_source_page<'a>(url: &'a str, referer: Option<&str>, source_page: Option<&'a str>) -> &'a str {
     source_page.unwrap_or_else(|| {
         if is_manifest_format_url(url) && mega_play_origin(referer).is_some() {
@@ -885,6 +901,19 @@ mod tests {
         assert_eq!(mega_play_origin(Some(embed)).as_deref(), Some("https://megaplay.buzz/"));
         assert_eq!(download_source_page(manifest, Some(embed), Some(page)), page);
         assert_eq!(download_source_page(manifest, Some(embed), None), "https://anikototv.bz/home");
+    }
+
+    #[test]
+    fn preserves_the_signed_master_when_selecting_an_anikoto_height() {
+        let master = "https://cdn.example.test/video.m3u8?signature=fixture";
+        assert_eq!(
+            anikoto_hls_selection(&format!("{master}#veloce-height=360")),
+            Some((master, 360))
+        );
+        assert!(anikoto_hls_selection(&format!("{master}#veloce-height=360%2B720")).is_none());
+        assert!(
+            anikoto_hls_selection("https://cdn.example.test/video.mp4#veloce-height=360").is_none()
+        );
     }
 
     #[test]

@@ -793,6 +793,13 @@ pub fn download_merged_to_file(
         &[],
     ] };
 
+    let selection = stream_progress
+        .and_then(|_| crate::formats::anikoto_hls_selection(page_url));
+    let (page_url, format) = match selection {
+        Some((url, height)) => (url, format!("b[height={height}]/bv[height={height}]+ba")),
+        None if manifest => (page_url, "bv*+ba/best[vcodec!=none][acodec!=none]/best".into()),
+        None => (page_url, "bv*+ba/best[vcodec!=none][acodec!=none]".into()),
+    };
     let mut last_err = String::new();
     for cookies in cookie_strategies {
         let mut args: Vec<String> = ytdlp_shared_args()
@@ -810,14 +817,9 @@ pub fn download_merged_to_file(
         } else {
             args.push("--no-progress".into());
         }
-        let format = if manifest {
-            "bv*+ba/best[vcodec!=none][acodec!=none]/best"
-        } else {
-            "bv*+ba/best[vcodec!=none][acodec!=none]"
-        };
         args.extend([
             "-f".into(),
-            format.into(),
+            format.clone(),
             "--merge-output-format".into(),
             "mp4".into(),
             // Match backend: keep PTS + end on shorter stream (IG DASH ~ms skew).

@@ -25,7 +25,7 @@ console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
 import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, normalizeFormatUrl, probeMediaType, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
-import { anikotoEpisodeUrl, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin, youtubeProgressiveItag } from './formatSources';
+import { anikotoEpisodeUrl, anikotoHlsSelection, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin, youtubeProgressiveItag } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
 	parsePlaylistFormatSettings,
@@ -606,11 +606,13 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				}
 				await setStatus(id, 'downloading');
 				const embedOrigin = providedManifest ? megaPlayOrigin(spec.referer) : undefined;
+				const selection = embedOrigin ? anikotoHlsSelection(spec.pageUrl) : undefined;
 				console.log(`[Veloce] Merge download via yt-dlp (${embedOrigin ? 'anikoto' : source}) for ${id}`);
 				let lastProgressWrite = 0;
-				const { proc, promise } = startMergedYtDlpDownload(spec.pageUrl, savePath, {
+				const { proc, promise } = startMergedYtDlpDownload(selection?.url ?? spec.pageUrl, savePath, {
 					manifest: source !== 'youtube',
 					publicStream: Boolean(embedOrigin),
+					height: selection?.height,
 					referer: providedManifest ? embedOrigin || spec.referer : undefined,
 					onProgress: (progress) => {
 						if (running.get(id)?.intent !== 'normal') return;
@@ -1467,7 +1469,9 @@ export function setupWebSocketServer(server: Server) {
 
 					const referer = data.payload.referer || data.payload.pageUrl;
 					const requestedUrl = data.payload.url;
-					const rawUrl = data.payload.playlist
+					const sourcePage = anikotoEpisodeUrl(data.payload.pageUrl);
+					const selectedStream = sourcePage && megaPlayOrigin(referer) && anikotoHlsSelection(requestedUrl);
+					const rawUrl = data.payload.playlist || selectedStream
 						? requestedUrl
 						: normalizeFormatUrl(data.payload.directUrl && referer && requestedUrl === data.payload.directUrl ? referer : requestedUrl);
 
@@ -1507,7 +1511,6 @@ export function setupWebSocketServer(server: Server) {
 						return;
 					}
 
-					const sourcePage = anikotoEpisodeUrl(data.payload.pageUrl);
 					const seasonFolders = data.payload.seasonFolders;
 					if (seasonFolders !== undefined && (!sourcePage || !isSeasonFolderName(seasonFolders?.series) ||
 						!isSeasonFolderName(seasonFolders?.season) ||
