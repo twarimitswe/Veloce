@@ -1,5 +1,6 @@
 <script lang="ts">
-	import { onMount, onDestroy } from 'svelte';
+	import { onMount } from 'svelte';
+	import { SvelteMap } from 'svelte/reactivity';
 
 	type Status = 'queued' | 'downloading' | 'paused' | 'completed' | 'error';
 	interface Item {
@@ -11,13 +12,12 @@
 		speedBps: number;
 		etaSecs: number;
 		error?: string;
-		order: number;
 	}
 
 	let connected = $state(false);
 	let baseDir = $state('');
-	let items = $state<Record<string, Item>>({});
-	let orderSeq = 0;
+	const items = new SvelteMap<string, Item>();
+	let ids = $state.raw<string[]>([]);
 
 	// New-download form
 	let url = $state('');
@@ -34,16 +34,19 @@
 	let plAudioFallback = $state<'video' | 'skip'>('video');
 
 	let ws: WebSocket | null = null;
-	let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-	const list = $derived(Object.values(items).sort((a, b) => a.order - b.order));
-
 	function upsert(id: string, patch: Partial<Item>) {
-		const prev = items[id] ?? {
-			id, fileName: 'Unknown', status: 'queued' as Status,
-			downloaded: 0, total: 0, speedBps: 0, etaSecs: 0, order: orderSeq++
-		};
-		items = { ...items, [id]: { ...prev, ...patch, order: prev.order } };
+		const previous = items.get(id);
+		items.set(id, {
+			...(previous ?? {
+				id, fileName: 'Unknown', status: 'queued', downloaded: 0, total: 0, speedBps: 0, etaSecs: 0
+			}),
+			...patch
+		});
+		if (!previous) ids = [...ids, id];
+	}
+
+	function remove(id: string) {
+		if (items.delete(id)) ids = ids.filter((existing) => existing !== id);
 	}
 
 	function send(obj: unknown) {
@@ -69,14 +72,21 @@
 					}
 				}
 				break;
-			case 'DOWNLOAD_SNAPSHOT':
-				for (const d of data.downloads ?? []) {
-					upsert(d.downloadId, {
-						fileName: d.fileName, status: d.status,
-						downloaded: d.downloaded ?? 0, total: d.total ?? 0
+			case 'DOWNLOAD_SNAPSHOT': {
+				if (!Array.isArray(data.downloads)) break;
+				const snapshotIds = new Set<string>();
+				for (const d of data.downloads) {
+					snapshotIds.add(d.downloadId);
+					items.set(d.downloadId, {
+						id: d.downloadId, fileName: d.fileName, status: d.status,
+						downloaded: d.downloaded ?? 0, total: d.total ?? 0,
+						speedBps: 0, etaSecs: 0, error: d.error ?? undefined
 					});
 				}
+				for (const id of ids) if (!snapshotIds.has(id)) items.delete(id);
+				ids = [...snapshotIds];
 				break;
+			}
 			case 'DOWNLOAD_ACK':
 				upsert(data.downloadId, { fileName: data.fileName, status: data.status ?? 'queued' });
 				break;
@@ -95,12 +105,9 @@
 			case 'DOWNLOAD_ERROR':
 				upsert(data.downloadId, { status: 'error', error: data.error, speedBps: 0, etaSecs: 0 });
 				break;
-			case 'DOWNLOAD_REMOVED': {
-				const next = { ...items };
-				delete next[data.downloadId];
-				items = next;
+			case 'DOWNLOAD_REMOVED':
+				remove(data.downloadId);
 				break;
-			}
 			case 'PLAYLIST_QUEUED':
 				if (data.playlistId) {
 					upsert(data.playlistId, {
@@ -122,31 +129,10 @@
 					});
 				}
 				break;
-			case 'PLAYLIST_REMOVED': {
-				const next = { ...items };
-				delete next[data.playlistId];
-				items = next;
+			case 'PLAYLIST_REMOVED':
+				remove(data.playlistId);
 				break;
-			}
 		}
-	}
-
-	function connect() {
-		try {
-			ws = new WebSocket(`ws://${location.host}/ws`);
-		} catch {
-			scheduleReconnect();
-			return;
-		}
-		ws.onopen = () => { connected = true; };
-		ws.onmessage = (e) => { try { handle(JSON.parse(e.data)); } catch { /* ignore */ } };
-		ws.onclose = () => { connected = false; ws = null; scheduleReconnect(); };
-		ws.onerror = () => ws?.close();
-	}
-
-	function scheduleReconnect() {
-		if (reconnectTimer) clearTimeout(reconnectTimer);
-		reconnectTimer = setTimeout(connect, 2000);
 	}
 
 	function startDownload() {
@@ -187,14 +173,49 @@
 		return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
 	}
 
-	onMount(connect);
-	onDestroy(() => { if (reconnectTimer) clearTimeout(reconnectTimer); ws?.close(); });
+	onMount(() => {
+		let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+
+		function scheduleReconnect() {
+			reconnectTimer = setTimeout(connect, 2000);
+		}
+
+		function connect() {
+			const protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+			let socket: WebSocket;
+			try {
+				socket = new WebSocket(`${protocol}//${location.host}/ws`);
+			} catch {
+				scheduleReconnect();
+				return;
+			}
+			ws = socket;
+			socket.onopen = () => { connected = true; };
+			socket.onmessage = (event) => { try { handle(JSON.parse(event.data)); } catch { /* ignore */ } };
+			socket.onclose = () => {
+				ws = null;
+				connected = false;
+				scheduleReconnect();
+			};
+			socket.onerror = () => socket.close();
+		}
+
+		connect();
+		return () => {
+			clearTimeout(reconnectTimer);
+			if (ws) {
+				ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+				ws.close();
+				ws = null;
+			}
+		};
+	});
 </script>
 
 <div class="page">
 	<header>
 		<h1>⚡ Veloce Dashboard</h1>
-		<span class="status" class:online={connected}>{connected ? 'Coordinator online' : 'Coordinator offline'}</span>
+		<span class={['status', { online: connected }]}>{connected ? 'Coordinator online' : 'Coordinator offline'}</span>
 	</header>
 
 	<section class="card">
@@ -242,11 +263,12 @@
 	</section>
 
 	<section class="card">
-		<h2>Queue ({list.length})</h2>
-		{#if list.length === 0}
+		<h2>Queue ({ids.length})</h2>
+		{#if ids.length === 0}
 			<p class="hint">No downloads yet.</p>
 		{/if}
-		{#each list as d (d.id)}
+		{#each ids as id (id)}
+			{@const d = items.get(id)!}
 			<div class="row">
 				<div class="row-top">
 					<span class="name" title={d.fileName}>{d.fileName}</span>

@@ -38,7 +38,7 @@ const runningPlaylists = new Map<string, RunningPlaylist>();
 const playlistQueue: string[] = [];
 let playlistWorkerActive = false;
 
-type BroadcastFn = (obj: unknown) => void;
+type BroadcastFn = (obj: unknown, progressKey?: string) => void;
 
 function playlistDir(baseDir: string, folderName: string): string | null {
 	const root = path.resolve(baseDir);
@@ -75,7 +75,7 @@ function broadcastPlaylist(
 		saveDir: row.saveDir,
 		error: (extra.error as string | undefined) ?? row.error ?? undefined,
 		isPlaylist: true
-	});
+	}, extra.speedBps !== undefined ? `playlist:${row.id}` : undefined);
 }
 
 async function patchJob(id: string, patch: Partial<typeof playlistJobs.$inferInsert>) {
@@ -236,8 +236,9 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 	const formats = formatAttemptsForTrack(settings);
 	const nextMedia = new Map<number, ReturnType<typeof resolveTrackMedia>>();
 	let lastTrackFinished: number | undefined;
-	const repaired = repairPlaylistPosition(entries, row.saveDir, row.currentIndex, parseFailedIndices(row.failedIndices));
-	const resumed = prepareResumePosition(entries, row.saveDir, repaired.index, repaired.completed, repaired.failedIndices);
+	const savedFiles = playlistFilesByStem(row.saveDir);
+	const repaired = repairPlaylistPosition(entries, row.saveDir, row.currentIndex, parseFailedIndices(row.failedIndices), savedFiles);
+	const resumed = prepareResumePosition(entries, row.saveDir, repaired.index, repaired.completed, repaired.failedIndices, savedFiles);
 	let { index, completed, failedIndices } = resumed;
 	let failed = failedIndices.length;
 	if (repaired.index < row.currentIndex) {
@@ -293,7 +294,6 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 			continue;
 		}
 
-		const savedFiles = playlistFilesByStem(row.saveDir);
 		if (savedFiles.get(stem)?.some(isTrackCompleteOnDisk)) {
 			completed++;
 			index++;
@@ -361,17 +361,15 @@ async function runPlaylistJob(playlistId: string): Promise<void> {
 			{ ...run.runtime, defaultThreads: row.threads },
 			(downloaded, total, speedBps, etaSecs) => {
 				if (runningPlaylists.get(playlistId)?.intent !== 'normal') return;
-				void patchJob(playlistId, { downloadedBytes: downloaded, totalBytes: total });
-				db.select().from(playlistJobs).where(eq(playlistJobs.id, playlistId)).then((r2) => {
-					if (r2[0]) {
-						broadcastPlaylist(ctx.broadcast, r2[0], {
-							downloadedBytes: downloaded,
-							totalBytes: total,
-							speedBps,
-							etaSecs,
-							currentTrackTitle: trackTitle
-						});
-					}
+				void patchJob(playlistId, { downloadedBytes: downloaded, totalBytes: total }).catch((error) => {
+					console.error(`[Veloce] Could not save progress for playlist ${playlistId}:`, error);
+				});
+				broadcastPlaylist(ctx.broadcast, row, {
+					downloadedBytes: downloaded,
+					totalBytes: total,
+					speedBps,
+					etaSecs,
+					currentTrackTitle: trackTitle
 				});
 			}
 		);

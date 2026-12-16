@@ -7,7 +7,7 @@ use crate::adaptive::{AdaptiveController, FailureKind, ServerBackoff};
 use crate::args::EngineArgs;
 use crate::discover::{build_http_client, discover, discover_resume_quick, supports_ranges, DiscoveryBusy, DriveDownloadRejected};
 use crate::download::{
-    download_piece, failure_kind_from_error, format_bytes, is_range_ignored_error, PieceMetrics,
+    download_piece, failure_kind_from_error, format_bytes, is_range_ignored_error, PieceSummary,
     IDLE_TIMEOUT, MAX_PIECE_RETRIES,
 };
 use crate::file_io::{available_space, SharedOutput};
@@ -203,8 +203,8 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
             && validators_match(s, &discovery.etag, &discovery.last_modified)
     });
 
-    eprintln!("");
-    eprintln!("━━━ [3/5] Preparing download ──────────────────── +{}.{:02}s",
+    crate::elog!("");
+    crate::elog!("━━━ [3/5] Preparing download ──────────────────── +{}.{:02}s",
         t_discover.as_secs(), t_discover.subsec_millis() / 10
     );
 
@@ -237,16 +237,16 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         }
         output = SharedOutput::open_existing(path)?;
         let done = completed_init.iter().filter(|c| **c).count();
-        eprintln!("   🔄 Resume state found: {}/{} pieces already complete ({:.1}%)",
+        crate::elog!("   🔄 Resume state found: {}/{} pieces already complete ({:.1}%)",
             done, completed_init.len(),
             (done as f64 / completed_init.len() as f64) * 100.0
         );
-        eprintln!("   📐 Piece size: {} bytes ({:.1} MB)", piece_size, piece_size as f64 / 1_048_576.0);
+        crate::elog!("   📐 Piece size: {} bytes ({:.1} MB)", piece_size, piece_size as f64 / 1_048_576.0);
     } else {
-        eprintln!("   🆕 Fresh download — no resume state found");
+        crate::elog!("   🆕 Fresh download — no resume state found");
         let _ = std::fs::remove_file(state_path);
 
-        eprintln!(
+        crate::elog!(
             "   📐 Range requests: {}",
             if ranges_ok {
                 if thread_ceiling <= 1 {
@@ -274,7 +274,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         crate::safety::validate_discovery_size(total_size, piece_size).map_err(|e| e)?;
 
         if let Some(avail) = available_space(path) {
-            eprintln!("   💾 Free space: {} MB", avail as f64 / 1_048_576.0);
+            crate::elog!("   💾 Free space: {} MB", avail as f64 / 1_048_576.0);
             if avail < total_size.saturating_add(SAFETY_MARGIN) {
                 println!(
                     "{}",
@@ -300,13 +300,13 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         }
         output = SharedOutput::create_or_open(path, true)?;
         let t_alloc = Instant::now();
-        eprintln!(
+        crate::elog!(
             "   💾 Reserving file size {} ({:.1} MB)…",
             total_size,
             total_size as f64 / 1_048_576.0
         );
         output.preallocate(total_size)?;
-        eprintln!(
+        crate::elog!(
             "   💾 Size reserved in {:.2}s (sparse) — ready to download",
             t_alloc.elapsed().as_secs_f64()
         );
@@ -314,7 +314,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
     let pieces: Arc<Vec<(u64, u64)>> = Arc::new(piece_ranges(total_size, piece_size));
     let num_pieces = pieces.len();
-    eprintln!("   🧩 Pieces:     {} total ({} bytes each)", num_pieces, piece_size);
+    crate::elog!("   🧩 Pieces:     {} total ({} bytes each)", num_pieces, piece_size);
 
     let effective_ceiling = std::cmp::min(thread_ceiling.max(1), pieces.len().max(1));
     // Defense in depth: MediaFire / signed CDNs must not run mid-download AIMD
@@ -347,7 +347,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
             start_time,
         )
         .await;
-        eprintln!("   📊 Auto-tune selected {tuned} connections (ceiling {effective_ceiling}).");
+        crate::elog!("   📊 Auto-tune selected {tuned} connections (ceiling {effective_ceiling}).");
         crate::atune_log!(
             start_time.elapsed(),
             "PROBE_DONE probed_ceiling={} selected={} (below_ceiling={})",
@@ -367,7 +367,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
         effective_ceiling
     };
 
-    let piece_metrics: Arc<SegQueue<PieceMetrics>> = Arc::new(SegQueue::new());
+    let piece_metrics = (!args.quiet).then(|| Arc::new(std::sync::Mutex::new(PieceSummary::default())));
     let adaptive = Arc::new(AdaptiveController::new(effective_ceiling));
     adaptive.set_limit(initial_connections);
     let queue: Arc<SegQueue<usize>> = Arc::new(SegQueue::new());
@@ -418,7 +418,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     }
     let partial_bytes: u64 = prefixes.iter().sum();
     if partial_bytes > 0 {
-        eprintln!("   🔄 Restored {} from partial ranges", format_bytes(partial_bytes));
+        crate::elog!("   🔄 Restored {} from partial ranges", format_bytes(partial_bytes));
     }
     let piece_written: Arc<Vec<AtomicU64>> = Arc::new(prefixes.iter().copied().map(AtomicU64::new).collect());
     let flushed: Arc<Vec<AtomicU64>> = Arc::new(prefixes.into_iter().map(AtomicU64::new).collect());
@@ -444,15 +444,15 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
 
     let t_prep = start_time.elapsed();
 
-    eprintln!("");
-    eprintln!("━━━ [4/5] Downloading ──────────────────────────── +{}.{:02}s",
+    crate::elog!("");
+    crate::elog!("━━━ [4/5] Downloading ──────────────────────────── +{}.{:02}s",
         t_prep.as_secs(), t_prep.subsec_millis() / 10
     );
     if !ranges_ok && thread_ceiling > 1 {
-        eprintln!("   ⚠️  Single connection — no parallel download (server does not support range requests)");
+        crate::elog!("   ⚠️  Single connection — no parallel download (server does not support range requests)");
     }
-    eprintln!("   🚀 Starting {} worker(s) for {} piece(s)", effective_ceiling, num_pieces);
-    eprintln!("   📊 Progress: ████████████████████████████████████ 0%");
+    crate::elog!("   🚀 Starting {} worker(s) for {} piece(s)", effective_ceiling, num_pieces);
+    crate::elog!("   📊 Progress: ████████████████████████████████████ 0%");
 
     let mp = Arc::new(if args.quiet {
         MultiProgress::with_draw_target(ProgressDrawTarget::hidden())
@@ -489,7 +489,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     let mut handles = vec![];
 
     for w in 0..effective_ceiling {
-        let piece_metrics = Arc::clone(&piece_metrics);
+        let piece_metrics = piece_metrics.clone();
         let client = Arc::clone(&client);
         let url = args.url.clone();
         let output = Arc::clone(&output);
@@ -617,7 +617,7 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
                     &server_backoff,
                     &slow_reconnect,
                     read_buf,
-                    Some(&piece_metrics),
+                    piece_metrics.as_deref(),
                     attempt_n,
                     #[cfg(target_os = "linux")]
                     uring.as_mut(),
@@ -1223,173 +1223,131 @@ pub async fn run_download(args: EngineArgs) -> Result<(), Box<dyn std::error::Er
     let busy = busy_count.load(Ordering::Relaxed);
     let fails = failed_count.load(Ordering::Relaxed);
 
-    // Collect and sort piece metrics for the summary table
-    let mut sorted_metrics: Vec<PieceMetrics> = Vec::with_capacity(num_pieces);
-    while let Some(m) = piece_metrics.pop() {
-        sorted_metrics.push(m);
-    }
-    sorted_metrics.sort_by_key(|m| m.piece_idx);
-
     let host = url::Url::parse(&args.url)
         .ok()
         .and_then(|u| u.host_str().map(|h| h.to_string()))
         .unwrap_or_else(|| "unknown".into());
 
-    eprintln!("");
-    eprintln!("━━━ [5/5] Complete ─────────────────────────────── +{:.1}s", elapsed);
+    if let Some(metrics) = piece_metrics {
+        let mut summary = metrics.lock().unwrap();
+        eprintln!();
+        eprintln!("━━━ [5/5] Complete ─────────────────────────────── +{:.1}s", elapsed);
 
-    // Diagnostic block — the useful signals for CDN / resume / throttle analysis.
-    eprintln!("   ┌──── Session diagnostics ──────────────────────────────────────────────────────────┐");
-    eprintln!(
-        "   │ Host: {:<62} │",
-        truncate_str(&host, 62)
-    );
-    eprintln!(
-        "   │ Workers: {}  |  piece: {} MB  |  auto-tune: {:<5}  |  ranges: {:<5} │",
-        effective_ceiling,
-        piece_size / (1024 * 1024),
-        if auto_tune { "on" } else { "off" },
-        if ranges_ok { "yes" } else { "no" }
-    );
-    eprintln!(
-        "   │ Resume baseline: {} ({:.1}%)  |  session transfer: {}  │",
-        format_bytes(baseline_bytes),
-        if total_size > 0 {
-            baseline_bytes as f64 / total_size as f64 * 100.0
-        } else {
-            0.0
-        },
-        format_bytes(session_bytes)
-    );
-    eprintln!(
-        "   │ Speed: session {:.2} MB/s  |  peak {:.2} MB/s  |  wall {:.2} MB/s (full file/time) │",
-        session_mbps, peak_mbps, wall_mbps
-    );
-    eprintln!(
-        "   │ Health: retries={}  stalls={}  busy(429/503)={}  permanent_fail={}  │",
-        retries, stalls, busy, fails
-    );
+        // Diagnostic block — the useful signals for CDN / resume / throttle analysis.
+        eprintln!("   ┌──── Session diagnostics ──────────────────────────────────────────────────────────┐");
+        eprintln!(
+            "   │ Host: {:<62} │",
+            truncate_str(&host, 62)
+        );
+        eprintln!(
+            "   │ Workers: {}  |  piece: {} MB  |  auto-tune: {:<5}  |  ranges: {:<5} │",
+            effective_ceiling,
+            piece_size / (1024 * 1024),
+            if auto_tune { "on" } else { "off" },
+            if ranges_ok { "yes" } else { "no" }
+        );
+        eprintln!(
+            "   │ Resume baseline: {} ({:.1}%)  |  session transfer: {}  │",
+            format_bytes(baseline_bytes),
+            if total_size > 0 {
+                baseline_bytes as f64 / total_size as f64 * 100.0
+            } else {
+                0.0
+            },
+            format_bytes(session_bytes)
+        );
+        eprintln!(
+            "   │ Speed: session {:.2} MB/s  |  peak {:.2} MB/s  |  wall {:.2} MB/s (full file/time) │",
+            session_mbps, peak_mbps, wall_mbps
+        );
+        eprintln!(
+            "   │ Health: retries={}  stalls={}  busy(429/503)={}  permanent_fail={}  │",
+            retries, stalls, busy, fails
+        );
 
-    if !sorted_metrics.is_empty() {
-        let mut ttfbs: Vec<f64> = sorted_metrics.iter().map(|m| m.ttfb_secs).collect();
-        let mut xfers: Vec<f64> = sorted_metrics.iter().map(|m| m.transfer_secs).collect();
-        ttfbs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        xfers.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-        let p = |v: &[f64], q: f64| -> f64 {
-            if v.is_empty() {
-                return 0.0;
+        if summary.count > 0 {
+            let count = summary.count as f64;
+            eprintln!(
+                "   │ Mean TTFB: {:.2}s  |  mean transfer: {:.1}s  │",
+                summary.ttfb_secs / count, summary.transfer_secs / count
+            );
+            eprintln!(
+                "   │ Pieces this session: {}  |  slow (TTFB≥10s or Xfer≥60s): {}  │",
+                summary.count, summary.slow
+            );
+            eprintln!(
+                "   │ Piece-resume hits: {}  |  finished after retry: {}  │",
+                summary.resumed, summary.retried
+            );
+        }
+        eprintln!(
+            "   │ Stages: init {:.2}s + discover {:.2}s + prep {:.2}s + download {:.1}s  │",
+            t_init.as_secs_f64(),
+            (t_discover - t_init).as_secs_f64(),
+            (t_prep - t_discover).as_secs_f64(),
+            download_secs
+        );
+        eprintln!("   └──────────────────────────────────────────────────────────────────────────────────┘");
+
+        let show_all = summary.count <= 24;
+        summary.rows.sort_unstable_by_key(|piece| piece.piece_idx);
+        if !summary.rows.is_empty() {
+            eprintln!("   ┌──── Chunk detail {}──────────────────────────────────────────────────────────────────┐",
+                if show_all { "" } else { "(slowest 12) " }
+            );
+            eprintln!("   │ {:>5} │ {:>18} │ {:>9} │ {:>8} │ {:>6} │ {:>6} │ {:>7} │ {:>3} │",
+                "Chunk", "Range", "New bytes", "Resume+", "TTFB", "Xfer", "MB/s", "Try");
+            eprintln!("   ├{:─>7}┼{:─>20}┼{:─>11}┼{:─>10}┼{:─>8}┼{:─>8}┼{:─>9}┼{:─>5}┤",
+                "─", "─", "─", "─", "─", "─", "─", "─");
+
+            for m in &summary.rows {
+                let range = format!(
+                    "{:.1}–{:.1} MB",
+                    m.start_byte as f64 / 1_048_576.0,
+                    m.end_byte as f64 / 1_048_576.0
+                );
+                eprintln!(
+                    "   │ {:>5} │ {:>18} │ {:>9} │ {:>8} │ {:>5.2}s │ {:>5.1}s │ {:>5.2} │ {:>3} │",
+                    m.piece_idx,
+                    range,
+                    format_bytes(m.bytes_downloaded),
+                    if m.resumed_from > 0 {
+                        format_bytes(m.resumed_from)
+                    } else {
+                        "—".into()
+                    },
+                    m.ttfb_secs,
+                    m.transfer_secs,
+                    m.speed_mbps(),
+                    m.attempt
+                );
             }
-            let i = ((v.len() as f64 - 1.0) * q).round() as usize;
-            v[i.min(v.len() - 1)]
-        };
-        let slow = sorted_metrics
-            .iter()
-            .filter(|m| m.transfer_secs >= 60.0 || m.ttfb_secs >= 10.0)
-            .count();
-        let resumed_pieces = sorted_metrics.iter().filter(|m| m.resumed_from > 0).count();
-        let multi_attempt = sorted_metrics.iter().filter(|m| m.attempt > 1).count();
-        eprintln!(
-            "   │ TTFB p50/p95: {:.2}s / {:.2}s  |  Xfer p50/p95: {:.1}s / {:.1}s  │",
-            p(&ttfbs, 0.50),
-            p(&ttfbs, 0.95),
-            p(&xfers, 0.50),
-            p(&xfers, 0.95)
-        );
-        eprintln!(
-            "   │ Pieces this session: {}  |  slow (TTFB≥10s or Xfer≥60s): {}  │",
-            sorted_metrics.len(),
-            slow
-        );
-        eprintln!(
-            "   │ Piece-resume hits: {}  |  finished after retry: {}  │",
-            resumed_pieces, multi_attempt
-        );
-    }
-    eprintln!(
-        "   │ Stages: init {:.2}s + discover {:.2}s + prep {:.2}s + download {:.1}s  │",
-        t_init.as_secs_f64(),
-        (t_discover - t_init).as_secs_f64(),
-        (t_prep - t_discover).as_secs_f64(),
-        download_secs
-    );
-    eprintln!("   └──────────────────────────────────────────────────────────────────────────────────┘");
 
-    // Chunk table: full when small; otherwise only the slowest outliers.
-    let show_all = sorted_metrics.len() <= 24;
-    let table_rows: Vec<&PieceMetrics> = if show_all {
-        sorted_metrics.iter().collect()
-    } else {
-        let mut slowest: Vec<&PieceMetrics> = sorted_metrics.iter().collect();
-        slowest.sort_by(|a, b| {
-            b.transfer_secs
-                .partial_cmp(&a.transfer_secs)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-        slowest.truncate(12);
-        slowest.sort_by_key(|m| m.piece_idx);
-        slowest
-    };
-
-    if !table_rows.is_empty() {
-        eprintln!("   ┌──── Chunk detail {}──────────────────────────────────────────────────────────────────┐",
-            if show_all { "" } else { "(slowest 12) " }
-        );
-        eprintln!("   │ {:>5} │ {:>18} │ {:>9} │ {:>8} │ {:>6} │ {:>6} │ {:>7} │ {:>3} │",
-            "Chunk", "Range", "New bytes", "Resume+", "TTFB", "Xfer", "MB/s", "Try");
-        eprintln!("   ├{:─>7}┼{:─>20}┼{:─>11}┼{:─>10}┼{:─>8}┼{:─>8}┼{:─>9}┼{:─>5}┤",
-            "─", "─", "─", "─", "─", "─", "─", "─");
-
-        let mut total_dl_bytes: u64 = 0;
-        for m in &sorted_metrics {
-            total_dl_bytes += m.bytes_downloaded;
-        }
-        for m in &table_rows {
-            let range = format!(
-                "{:.1}–{:.1} MB",
-                m.start_byte as f64 / 1_048_576.0,
-                m.end_byte as f64 / 1_048_576.0
-            );
+            eprintln!("   ├{:─>7}┼{:─>20}┼{:─>11}┼{:─>10}┼{:─>8}┼{:─>8}┼{:─>9}┼{:─>5}┤",
+                "─", "─", "─", "─", "─", "─", "─", "─");
             eprintln!(
-                "   │ {:>5} │ {:>18} │ {:>9} │ {:>8} │ {:>5.2}s │ {:>5.1}s │ {:>5.2} │ {:>3} │",
-                m.piece_idx,
-                range,
-                format_bytes(m.bytes_downloaded),
-                if m.resumed_from > 0 {
-                    format_bytes(m.resumed_from)
-                } else {
-                    "—".into()
-                },
-                m.ttfb_secs,
-                m.transfer_secs,
-                m.speed_mbps(),
-                m.attempt
+                "   │ {:>5} │ {:>18} │ {:>9} │ {:>8} │ {:>6} │ {:>5.1}s │ {:>5.2} │ {:>3} │",
+                "Σ",
+                "session pieces",
+                format_bytes(summary.bytes),
+                "—",
+                "—",
+                download_secs,
+                session_mbps,
+                "—"
             );
+            if !show_all {
+                eprintln!(
+                    "   │ … {} other pieces omitted                              │",
+                    summary.count - summary.rows.len()
+                );
+            }
+            eprintln!("   └──────────────────────────────────────────────────────────────────────────────────────┘");
         }
 
-        eprintln!("   ├{:─>7}┼{:─>20}┼{:─>11}┼{:─>10}┼{:─>8}┼{:─>8}┼{:─>9}┼{:─>5}┤",
-            "─", "─", "─", "─", "─", "─", "─", "─");
-        eprintln!(
-            "   │ {:>5} │ {:>18} │ {:>9} │ {:>8} │ {:>6} │ {:>5.1}s │ {:>5.2} │ {:>3} │",
-            "Σ",
-            format!("session pieces"),
-            format_bytes(total_dl_bytes),
-            "—",
-            "—",
-            download_secs,
-            session_mbps,
-            "—"
-        );
-        if !show_all {
-            eprintln!(
-                "   │ … {} other pieces omitted (see diagnostics for p50/p95)                              │",
-                sorted_metrics.len().saturating_sub(table_rows.len())
-            );
-        }
-        eprintln!("   └──────────────────────────────────────────────────────────────────────────────────────┘");
+        eprintln!("   📦 File: {} / {}  |  session {}", format_bytes(final_dl), format_bytes(total_size), format_bytes(session_bytes));
+        eprintln!("   ⚡ Session {:.2} MB/s (peak {:.2}) — use this, not wall {:.2} on resumes", session_mbps, peak_mbps, wall_mbps);
     }
-
-    eprintln!("   📦 File: {} / {}  |  session {}", format_bytes(final_dl), format_bytes(total_size), format_bytes(session_bytes));
-    eprintln!("   ⚡ Session {:.2} MB/s (peak {:.2}) — use this, not wall {:.2} on resumes", session_mbps, peak_mbps, wall_mbps);
 
     println!(
         "{}",

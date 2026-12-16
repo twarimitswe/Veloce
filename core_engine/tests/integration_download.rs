@@ -137,6 +137,24 @@ async fn integration_download_with_ranges() {
     }).await.unwrap();
     assert_eq!(fs::read(plain).unwrap(), BODY);
 
+    for quiet in [true, false] {
+        let target = dir.path().join(format!("cli-{quiet}.bin"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_core_engine"));
+        command
+            .env("VELOCE_ALLOW_LOCAL_URLS", "1")
+            .args(["--id", "logging", "--url", &format!("http://{addr}/file.bin"), "--save-path"])
+            .arg(&target)
+            .args(["--threads", "1", "--no-auto-tune"]);
+        if quiet {
+            command.arg("--quiet");
+        }
+        let result = command.output().await.unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(fs::read(target).unwrap(), BODY);
+        assert_eq!(String::from_utf8_lossy(&result.stderr).contains("Session diagnostics"), !quiet);
+        assert!(String::from_utf8_lossy(&result.stdout).contains("\"type\":\"done\""));
+    }
+
     let _ = shutdown_tx.send(());
     server.abort();
 }

@@ -4,6 +4,7 @@
 		wsClient,
 		selectedDirectory,
 		downloads,
+		downloadIndex,
 		episodeGroups,
 		downloadActionError,
 		repeatDownload,
@@ -20,6 +21,8 @@
 
 	let downloadUrl = $state('');
 	let fileName = $state('');
+	let submittingDownload = $state(false);
+	let submissionError = $state('');
 	let baseDirectory = $state('');
 	let threadCount = $state(8);
 	let asPlaylist = $state(false);
@@ -74,10 +77,18 @@
 		});
 	}
 
-	// Keep the request timestamp across progress updates and reconnects.
-	let downloadList = $derived(
-		visibleDownloads($downloads, $episodeGroups)
-	);
+	const groupsById = $derived(new Map($episodeGroups.map((group) => [group.id, group])));
+	const downloadList = $derived.by(() => {
+		const groupedIds = new Set(
+			$episodeGroups.flatMap((group) => group.episodes.map((episode) => episode.jobId))
+		);
+		return [
+			...$episodeGroups.flatMap((group) => group.hidden ? [] : [{
+				id: group.id, fileName: group.title, queuedAt: group.queuedAt
+			}]),
+			...[...downloadIndex.values()].filter((item) => !groupedIds.has(item.id))
+		].sort((a, b) => (b.queuedAt ?? 0) - (a.queuedAt ?? 0));
+	});
 	let downloadSearch = $state('');
 	let downloadSearchTerms = $derived(searchTerms(downloadSearch));
 	let matchingDownloads = $derived(
@@ -87,15 +98,14 @@
 	let playlistTracks = $state<PlaylistTrack[] | null>(null);
 	let trackSearch = $state('');
 	let trackSearchTerms = $derived(searchTerms(trackSearch));
-	let openedTracks = $derived(
-		(openPlaylist ? downloadList.find((item) => item.id === openPlaylist)?.episodeTracks : undefined) ?? playlistTracks
-	);
+	const openGroup = $derived(openPlaylist ? groupsById.get(openPlaylist) : undefined);
+	let openedTracks = $derived(openGroup ? episodeGroupItem(openGroup).episodeTracks : playlistTracks);
 	let matchingTracks = $derived(
 		trackSearchTerms.length ? openedTracks?.filter((track) => matchesSearch(track.title, trackSearchTerms)) ?? [] : openedTracks ?? []
 	);
 	let tracksUnavailable = $state(false);
 	let openedPlaylistRevision = $derived.by(() => {
-		const job = openPlaylist ? $downloads[openPlaylist] : undefined;
+		const job = openPlaylist ? downloads.get(openPlaylist) : undefined;
 		return job ? `${job.id}/${job.playlistCurrent ?? 0}/${job.status}` : '';
 	});
 
@@ -132,36 +142,30 @@
 	const inputClass =
 		'w-full bg-[#000d1f] border border-white/30 px-3 py-2 text-sm text-white placeholder:text-white/35 focus:outline-none focus:border-white';
 
-	function visibleDownloads(items: Record<string, DownloadItem>, groups: EpisodeGroup[]): DownloadItem[] {
-		const groupedIds = new Set<string>();
-		const parents = groups.map((group): DownloadItem => {
-			let downloaded = 0, total = 0, speedBps = 0;
-			const episodeTracks = group.episodes.map((episode, index): PlaylistTrack => {
-				const child = episode.jobId ? items[episode.jobId] : undefined;
-				if (episode.jobId) groupedIds.add(episode.jobId);
-				downloaded += child?.downloaded ?? 0;
-				total += child?.total ?? 0;
-				speedBps += child?.speedBps ?? 0;
-				const status = child?.status ?? (episode.outcome === 'existing' ? 'completed'
-					: episode.outcome === 'unavailable' || group.finished ? 'error' : 'queued');
-				return { index, title: episode.title, sourceUrl: episode.sourceUrl, status,
-					error: status === 'error' ? readableFailure(child?.error, true) : undefined };
-			});
-			const saved = episodeTracks.filter((track) => track.status === 'completed').length;
-			const count = episodeTracks.length;
-			const active = episodeTracks.some((track) => track.status === 'downloading' || track.status === 'queued');
-			const status = saved === count ? 'completed' : group.mode === 'paused' ? 'paused'
-				: group.mode === 'stopped' ? 'error' : active || !group.finished ? 'downloading' : 'error';
-			return {
-				id: group.id, fileName: group.title, sourceUrl: group.sourceUrl, queuedAt: group.queuedAt, updatedAt: group.queuedAt,
-				isPlaylist: true, episodeTracks, episodeMode: group.mode, playlistCurrent: saved, playlistTotal: count,
-				status, downloaded, total, speedBps, etaSecs: 0,
-				error: group.mode === 'stopped' ? 'The batch was cancelled. Completed episodes are still available.'
-					: status === 'error' ? 'Some episodes need another attempt. Retry the batch to refresh their links.' : undefined
-			};
+	function episodeGroupItem(group: EpisodeGroup): DownloadItem & { episodeTracks: PlaylistTrack[] } {
+		let downloaded = 0, total = 0, speedBps = 0;
+		const episodeTracks = group.episodes.map((episode, index): PlaylistTrack => {
+			const child = episode.jobId ? downloads.get(episode.jobId) : undefined;
+			downloaded += child?.downloaded ?? 0;
+			total += child?.total ?? 0;
+			speedBps += child?.speedBps ?? 0;
+			const status = child?.status ?? (episode.outcome === 'existing' ? 'completed'
+				: episode.outcome === 'unavailable' || group.finished ? 'error' : 'queued');
+			return { index, title: episode.title, sourceUrl: episode.sourceUrl, status,
+				error: status === 'error' ? readableFailure(child?.error, true) : undefined };
 		});
-		return [...parents.filter((_, index) => !groups[index].hidden), ...Object.values(items).filter((item) => !groupedIds.has(item.id))]
-			.sort((a, b) => (b.queuedAt ?? 0) - (a.queuedAt ?? 0));
+		const saved = episodeTracks.filter((track) => track.status === 'completed').length;
+		const count = episodeTracks.length;
+		const active = episodeTracks.some((track) => track.status === 'downloading' || track.status === 'queued');
+		const status = saved === count ? 'completed' : group.mode === 'paused' ? 'paused'
+			: group.mode === 'stopped' ? 'error' : active || !group.finished ? 'downloading' : 'error';
+		return {
+			id: group.id, fileName: group.title, sourceUrl: group.sourceUrl, queuedAt: group.queuedAt, updatedAt: group.queuedAt,
+			isPlaylist: true, episodeTracks, episodeMode: group.mode, playlistCurrent: saved, playlistTotal: count,
+			status, downloaded, total, speedBps, etaSecs: 0,
+			error: group.mode === 'stopped' ? 'The batch was cancelled. Completed episodes are still available.'
+				: status === 'error' ? 'Some episodes need another attempt. Retry the batch to refresh their links.' : undefined
+		};
 	}
 
 	function readableFailure(error: string | undefined, episode = false): string {
@@ -218,20 +222,32 @@
 		if ($selectedDirectory) baseDirectory = $selectedDirectory;
 	});
 
-	function handleDownload() {
-		if (!downloadUrl) return;
-		let extractedName = fileName;
+	async function handleDownload() {
+		if (!downloadUrl || submittingDownload) return;
+		const submittedUrl = downloadUrl;
+		const submittedName = fileName;
+		let extractedName = submittedName;
 		if (!extractedName) {
 			try {
-				const parts = new URL(downloadUrl).pathname.split('/').filter((p) => p.length > 0);
-				extractedName = parts.pop() || 'download_file';
+				extractedName = new URL(submittedUrl).pathname.split('/').filter(Boolean).pop() || 'download_file';
 			} catch {
 				extractedName = 'download_file';
 			}
 		}
-		wsClient.sendDownloadRequest(downloadUrl, extractedName, baseDirectory, threadCount, asPlaylist);
-		downloadUrl = '';
-		fileName = '';
+		submittingDownload = true;
+		submissionError = '';
+		try {
+			const result = await wsClient.sendDownloadRequest(submittedUrl, extractedName, baseDirectory, threadCount, asPlaylist);
+			if (!result?.ok) throw new Error();
+			if (downloadUrl === submittedUrl && fileName === submittedName) {
+				downloadUrl = '';
+				fileName = '';
+			}
+		} catch {
+			submissionError = 'Could not send the download. Check the coordinator connection and try again.';
+		} finally {
+			submittingDownload = false;
+		}
 	}
 </script>
 
@@ -315,12 +331,13 @@
 		</label>
 
 		<button
-			disabled={!$isConnected || !downloadUrl}
+			disabled={!$isConnected || !downloadUrl || submittingDownload}
 			onclick={handleDownload}
 			class="w-full border border-white py-2 text-sm font-medium hover:bg-[#002a55] disabled:opacity-40 disabled:cursor-not-allowed cursor-pointer"
 		>
-			Download
+			{submittingDownload ? 'Sending…' : 'Download'}
 		</button>
+		{#if submissionError}<p class="text-xs" role="alert">{submissionError}</p>{/if}
 	</div>
 
 	<!-- Settings -->
@@ -432,7 +449,9 @@
 			{#if matchingDownloads.length === 0}
 				<p class="py-2 text-xs opacity-70">No matching downloads.</p>
 			{/if}
-			{#each matchingDownloads as d (d.id)}
+			{#each matchingDownloads as item (item.id)}
+				{@const group = groupsById.get(item.id)}
+				{@const d = group ? episodeGroupItem(group) : downloads.get(item.id)!}
 				<div class="border border-white/20 p-2 flex flex-col gap-1.5">
 					<div class="flex justify-between gap-2 items-start">
 						<div class="flex min-w-0 flex-1 items-center gap-1.5">

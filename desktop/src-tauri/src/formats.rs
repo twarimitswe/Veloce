@@ -442,7 +442,7 @@ pub fn is_intercept_catalog_url(url: &str) -> bool {
     };
     let host = parsed.host_str().unwrap_or("").to_lowercase();
     static MIRROR: Lazy<Regex> = Lazy::new(|| Regex::new(r"(?:^|\.)(?:moviebox|netfilm)\.[a-z]+$").unwrap());
-    host_is(&host, "videodownloader.site") || host_is(&host, "aoneroom.com") || MIRROR.is_match(&host)
+    host_is(&host, "movieboxhd.net") || host_is(&host, "videodownloader.site") || host_is(&host, "aoneroom.com") || MIRROR.is_match(&host)
 }
 
 /// Redirect/API/graphql trap URLs — backend parity.
@@ -933,6 +933,8 @@ mod tests {
             "https://videodownloader.site/?q=Absolutely%20Anything"
         ));
         assert!(is_intercept_catalog_url("https://www.moviebox.ph/moviedetail/x"));
+        assert!(is_intercept_catalog_url("https://movieboxhd.net/play/x"));
+        assert!(!is_intercept_catalog_url("https://movieboxhd.net.example.com/play/x"));
         assert!(!is_intercept_catalog_url(
             "https://bcdnxw.hakunaymatata.com/file.mp4"
         ));

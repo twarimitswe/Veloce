@@ -58,8 +58,7 @@ export function findCompletedTrackFile(saveDir: string, stem: string): string | 
 }
 
 /** Revisit older jobs that counted manifests or failed placeholders as tracks. */
-export function repairPlaylistPosition(entries: PlaylistEntry[], saveDir: string, index: number, failedIndices: number[]) {
-	const files = playlistFilesByStem(saveDir);
+export function repairPlaylistPosition(entries: PlaylistEntry[], saveDir: string, index: number, failedIndices: number[], files = playlistFilesByStem(saveDir)) {
 	let completed = 0;
 	for (let i = 0; i < Math.min(index, entries.length); i++) {
 		const candidates = files.get(trackStem(entries[i], i)) ?? [];
@@ -83,7 +82,8 @@ export function prepareResumePosition(
 	saveDir: string,
 	index: number,
 	completed: number,
-	failedIndices: number[]
+	failedIndices: number[],
+	files = playlistFilesByStem(saveDir)
 ): { index: number; completed: number; failedIndices: number[] } {
 	let i = index;
 	let done = completed;
@@ -93,7 +93,7 @@ export function prepareResumePosition(
 			i++;
 			continue;
 		}
-		if (findCompletedTrackFile(saveDir, trackStem(entries[i], i))) {
+		if (files.get(trackStem(entries[i], i))?.some(isTrackCompleteOnDisk)) {
 			done++;
 			i++;
 			continue;

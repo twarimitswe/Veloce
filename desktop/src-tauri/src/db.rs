@@ -1,4 +1,4 @@
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::Path;
 use std::sync::Mutex;
 
@@ -177,13 +177,25 @@ impl Database {
         }
     }
 
-    pub fn update_device_settings(&self, id: &str, settings: &str) -> Result<(), rusqlite::Error> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute(
-            "UPDATE devices SET settings = ?1, last_active = ?2 WHERE id = ?3",
-            params![settings, chrono::Utc::now().timestamp(), id],
-        )?;
-        Ok(())
+    pub(crate) fn merge_device_settings(
+        &self,
+        merge: impl Fn(Option<String>) -> String,
+    ) -> Result<(), rusqlite::Error> {
+        let mut conn = self.conn.lock().unwrap();
+        let transaction = conn.transaction()?;
+        let now = chrono::Utc::now().timestamp();
+        for device in ["desktop", "extension"] {
+            let previous = transaction
+                .query_row("SELECT settings FROM devices WHERE id = ?1", [device], |row| row.get(0))
+                .optional()?
+                .flatten();
+            transaction.execute(
+                "INSERT INTO devices (id, created_at, last_active, settings) VALUES (?1, ?2, ?2, ?3)
+                 ON CONFLICT(id) DO UPDATE SET last_active = excluded.last_active, settings = excluded.settings",
+                params![device, now, merge(previous)],
+            )?;
+        }
+        transaction.commit()
     }
 
     // ── Downloads ─────────────────────────────────────────────────────────
@@ -613,6 +625,20 @@ fn playlist_row_from_stmt(row: &rusqlite::Row) -> rusqlite::Result<PlaylistJobRo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_update_rolls_back_both_devices_on_failure() {
+        let db = Database::open_in_memory().unwrap();
+        db.merge_device_settings(|_| r#"{"defaultThreads":8}"#.into()).unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "CREATE TRIGGER reject_extension_settings BEFORE UPDATE ON devices
+             WHEN NEW.id = 'extension' BEGIN SELECT RAISE(ABORT, 'test failure'); END;"
+        ).unwrap();
+        assert!(db.merge_device_settings(|_| r#"{"defaultThreads":12}"#.into()).is_err());
+        for device in ["desktop", "extension"] {
+            assert_eq!(db.get_device_settings(device).unwrap().as_deref(), Some(r#"{"defaultThreads":8}"#));
+        }
+    }
 
     #[test]
     fn completed_history_keeps_independent_paths_and_removes_legacy_aliases() {

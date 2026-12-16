@@ -145,6 +145,10 @@ fn files_by_stem(save_dir: &str) -> HashMap<String, Vec<PathBuf>> {
     files
 }
 
+fn has_saved_track(files: &HashMap<String, Vec<PathBuf>>, stem: &str) -> bool {
+    files.get(stem).is_some_and(|paths| paths.iter().any(|path| is_playable_track(path)))
+}
+
 pub fn track_details(row: &db::PlaylistJobRow) -> Vec<serde_json::Value> {
     let entries: Vec<ytdlp::PlaylistEntry> = serde_json::from_str(&row.entries).unwrap_or_default();
     let failed: Vec<usize> = row.failed_indices.as_deref().and_then(|raw| serde_json::from_str(raw).ok()).unwrap_or_default();
@@ -221,6 +225,17 @@ mod track_tests {
         std::fs::write(&staged, b"\0\0\0\x0cftypM4A ").unwrap();
         assert!(publish_track(&staged, &final_path).unwrap());
         assert!(is_playable_track(&final_path));
+    }
+
+    #[test]
+    fn reused_track_index_revalidates_files_before_skipping_tracks() {
+        let dir = tempfile::tempdir().unwrap();
+        let track = dir.path().join("01 - Audio.m4a");
+        std::fs::write(&track, b"\0\0\0\x0cftypM4A ").unwrap();
+        let files = files_by_stem(dir.path().to_str().unwrap());
+        assert!(has_saved_track(&files, "01 - Audio"));
+        std::fs::remove_file(track).unwrap();
+        assert!(!has_saved_track(&files, "01 - Audio"));
     }
 
     #[test]
@@ -527,7 +542,7 @@ async fn run_playlist_job(state: Arc<AppState>, playlist_id: &str) {
             .filter(|position| !failed_indices.contains(position)).collect();
         let (ok, new_index, new_completed, new_failed) = process_single_track(
             &state, playlist_id, index, &entries, &save_dir, &referer, &config,
-            completed, failed, &mut lookahead, &upcoming,
+            completed, failed, &mut lookahead, &upcoming, &files,
         )
         .await;
 
@@ -574,7 +589,7 @@ async fn run_playlist_job(state: Arc<AppState>, playlist_id: &str) {
 
             let (ok, _new_index, new_completed, new_failed) = process_single_track(
                 &state, playlist_id, idx, &entries, &save_dir, &referer, &config,
-                completed, failed, &mut lookahead, &[],
+                completed, failed, &mut lookahead, &[], &files,
             )
             .await;
 
@@ -675,6 +690,7 @@ async fn process_single_track(
     failed: i64,
     lookahead: &mut TrackLookahead,
     upcoming: &[i64],
+    saved_files: &HashMap<String, Vec<PathBuf>>,
 ) -> (bool, i64, i64, i64) {
     let entry_idx = index as usize;
     if entry_idx >= entries.len() {
@@ -686,8 +702,7 @@ async fn process_single_track(
         .clone()
         .unwrap_or_else(|| format!("Track {}", index + 1));
     let stem = track_stem(entry, entry_idx);
-    let saved_files = files_by_stem(save_dir);
-    if saved_files.get(&stem).is_some_and(|paths| paths.iter().any(|p| is_playable_track(p))) {
+    if has_saved_track(saved_files, &stem) {
         return (true, index + 1, completed + 1, failed);
     }
 
@@ -707,7 +722,7 @@ async fn process_single_track(
     let next_urls = upcoming.iter().filter_map(|&position| {
         let next = entries.get(position as usize)?;
         let stem = track_stem(next, position as usize);
-        let saved = saved_files.get(&stem).is_some_and(|paths| paths.iter().any(|p| is_playable_track(p)));
+        let saved = has_saved_track(saved_files, &stem);
         (!saved).then(|| (position, next.url.clone()))
     }).collect();
     let (prepared, prefetched) = lookahead.resolve(index, &entry.url, next_urls).await;
@@ -723,7 +738,10 @@ async fn process_single_track(
     }
 
     let file_name = format!("{}{}", stem, ext);
-    let save_path = std::path::Path::new(save_dir).join(&file_name);
+    let save_path = Path::new(save_dir).join(&file_name);
+    if is_playable_track(&save_path) {
+        return (true, index + 1, completed + 1, failed);
+    }
     let staging_dir = Path::new(save_dir).join(".veloce").join(playlist_id);
     if let Err(error) = std::fs::create_dir_all(&staging_dir) {
         log::error!("Could not prepare playlist track: {error}");

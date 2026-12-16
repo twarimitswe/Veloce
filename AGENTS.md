@@ -384,7 +384,7 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.26** reads muxed YouTube watch and Shorts qualities from the active player and can ask the coordinator for more. Each badge keeps its existing site ownership as its player loads.
+- Extension **v1.8.28** retries TikTok badges when observed cards scroll into view or change their links. MovieBoxHD recognizes player media and ignores catalog posters. Both coordinators use the selected Instagram MP4 directly and merge known silent tracks.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 

@@ -1,4 +1,5 @@
 import { writable } from 'svelte/store';
+import { SvelteMap } from 'svelte/reactivity';
 
 export const isConnected = writable(false);
 export const selectedDirectory = writable<string | null>(null);
@@ -67,7 +68,28 @@ export interface EpisodeGroup {
 	episodes: { title: string; sourceUrl: string; jobId?: string; outcome?: 'existing' | 'unavailable' }[];
 }
 
-export const downloads = writable<Record<string, DownloadItem>>({});
+export const downloads = new SvelteMap<string, DownloadItem>();
+export const downloadIndex = new SvelteMap<string, Pick<DownloadItem, 'id' | 'fileName' | 'queuedAt'>>();
+
+function updateDownload(item: DownloadItem) {
+	const previous = downloadIndex.get(item.id);
+	if (!previous || previous.fileName !== item.fileName || previous.queuedAt !== item.queuedAt) {
+		downloadIndex.set(item.id, { id: item.id, fileName: item.fileName, queuedAt: item.queuedAt });
+	}
+	downloads.set(item.id, item);
+}
+
+function removeDownload(id: string) {
+	downloadIndex.delete(id);
+	downloads.delete(id);
+}
+
+function replaceDownloads(snapshot: Record<string, DownloadItem>) {
+	for (const id of downloads.keys()) {
+		if (!Object.hasOwn(snapshot, id)) removeDownload(id);
+	}
+	for (const item of Object.values(snapshot)) updateDownload(item);
+}
 export const episodeGroups = writable<EpisodeGroup[]>([]);
 
 const hasChrome = typeof chrome !== 'undefined' && !!chrome.runtime?.id;
@@ -113,24 +135,20 @@ class VeloceWebSocketClient {
 				}
 				if (msg.downloads && typeof msg.downloads === 'object') {
 					this.downloadRevision++;
-					downloads.set(msg.downloads as Record<string, DownloadItem>);
+					replaceDownloads(msg.downloads as Record<string, DownloadItem>);
 				}
 				break;
 			case 'VELOCE_DOWNLOAD_UPDATE':
 				if (msg.download) {
 					const d = msg.download as DownloadItem;
 					this.downloadRevision++;
-					downloads.update((map) => ({ ...map, [d.id]: { ...d, updatedAt: Date.now() } }));
+					updateDownload({ ...d, updatedAt: Date.now() });
 				}
 				break;
 			case 'VELOCE_DOWNLOAD_REMOVED':
-				if (msg.downloadId) {
+				if (typeof msg.downloadId === 'string') {
 					this.downloadRevision++;
-					downloads.update((m) => {
-						const next = { ...m };
-						delete next[msg.downloadId as string];
-						return next;
-					});
+					removeDownload(msg.downloadId);
 				}
 				break;
 			case 'VELOCE_DIRECTORY':
@@ -185,7 +203,7 @@ class VeloceWebSocketClient {
 			isConnected.set(!!state?.connected);
 			if (state?.selectedDirectory) selectedDirectory.set(state.selectedDirectory);
 			if (state?.downloads && downloadRevision === this.downloadRevision) {
-				downloads.set(state.downloads);
+				replaceDownloads(state.downloads);
 			}
 			if (state?.groups && groupRevision === this.groupRevision) episodeGroups.set(state.groups);
 			if (state?.settings) settings.set(state.settings);
@@ -201,7 +219,7 @@ class VeloceWebSocketClient {
 		threads: number = 8,
 		playlist: boolean = false
 	) {
-		void chromeSend({ type: 'VELOCE_NEW_DOWNLOAD', payload: { url, fileName, baseDirectory, threads, playlist } });
+		return chromeSend<{ ok: boolean }>({ type: 'VELOCE_NEW_DOWNLOAD', payload: { url, fileName, baseDirectory, threads, playlist } });
 	}
 
 	pauseDownload(id: string) {

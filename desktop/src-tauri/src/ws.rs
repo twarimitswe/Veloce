@@ -20,6 +20,7 @@ use crate::download::{self, StartDownloadRequest};
 use crate::playlist;
 use crate::state::AppState;
 use crate::util;
+use crate::ws_outbox::Outbox;
 
 fn anikoto_folder(base: &Path, series: &str, season: &str, named: bool) -> std::path::PathBuf {
     let root = base.join("seasons");
@@ -29,7 +30,7 @@ fn anikoto_folder(base: &Path, series: &str, season: &str, named: bool) -> std::
 /// Thread-safe registry of connected WebSocket clients.
 pub struct WsClients {
     next_id: Mutex<u64>,
-    clients: Mutex<HashMap<u64, tokio::sync::mpsc::UnboundedSender<String>>>,
+    clients: Mutex<HashMap<u64, Arc<Outbox>>>,
 }
 
 impl WsClients {
@@ -40,7 +41,7 @@ impl WsClients {
         }
     }
 
-    pub fn add(&self, tx: tokio::sync::mpsc::UnboundedSender<String>) -> u64 {
+    fn add(&self, tx: Arc<Outbox>) -> u64 {
         let mut next = self.next_id.lock().unwrap();
         let id = *next;
         *next += 1;
@@ -54,7 +55,7 @@ impl WsClients {
 
     pub fn broadcast(&self, msg: &str) {
         let mut clients = self.clients.lock().unwrap();
-        clients.retain(|_id, tx| tx.send(msg.to_string()).is_ok());
+        clients.retain(|_id, tx| tx.send(msg.to_string()));
     }
 
     pub fn broadcast_progress(
@@ -74,7 +75,7 @@ impl WsClients {
             "etaSecs": eta_secs,
         })
         .to_string();
-        self.broadcast(&msg);
+        self.clients.lock().unwrap().retain(|_, tx| tx.progress(download_id, msg.clone()));
     }
 
     pub fn broadcast_ack(
@@ -291,27 +292,31 @@ async fn ws_handler(
 
 async fn handle_socket(socket: WebSocket, state: Arc<WsState>) {
     let (mut ws_tx, mut ws_rx) = socket.split();
-    let (msg_tx, mut msg_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let outbox = Arc::new(Outbox::default());
+    let client_id = state.clients.add(outbox.clone());
+    send_initial_state(&state.app, &outbox);
 
-    let client_id = state.clients.add(msg_tx.clone());
-    send_initial_state(&state.app, &msg_tx);
-
-    let forward_task = tokio::spawn(async move {
-        while let Some(msg) = msg_rx.recv().await {
-            if ws_tx.send(Message::Text(msg.into())).await.is_err() {
+    let write = async {
+        loop {
+            let message = outbox.recv().await;
+            if ws_tx.send(Message::Text(message.into())).await.is_err() {
                 break;
             }
         }
-    });
-
-    while let Some(Ok(msg)) = ws_rx.next().await {
-        if let Message::Text(text) = msg {
-            handle_message(&text, &state, &msg_tx).await;
+    };
+    let read = async {
+        while let Some(Ok(msg)) = ws_rx.next().await {
+            if let Message::Text(text) = msg {
+                handle_message(&text, &state, &outbox).await;
+            }
         }
+    };
+    tokio::select! {
+        _ = write => {},
+        _ = read => {},
+        _ = outbox.disconnected() => {},
     }
-
     state.clients.remove(client_id);
-    forward_task.abort();
 }
 
 fn snapshot_status(status: &str) -> &str {
@@ -322,7 +327,7 @@ fn snapshot_status(status: &str) -> &str {
     }
 }
 
-fn send_initial_state(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSender<String>) {
+fn send_initial_state(app: &AppState, tx: &Arc<Outbox>) {
     // Register the extension device so foreign-key constraints don't fail on download inserts.
     let _ = app.db.upsert_device("extension");
     let _ = app.db.upsert_device("desktop");
@@ -358,7 +363,7 @@ fn send_initial_state(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSender<St
     send_download_snapshot(app, tx);
 }
 
-fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSender<String>) {
+fn send_download_snapshot(app: &AppState, tx: &Arc<Outbox>) {
     let mut snapshot: Vec<serde_json::Value> = Vec::new();
     if let Ok(downloads) = app.db.list_popup_downloads() {
         for d in downloads {
@@ -406,7 +411,7 @@ fn send_download_snapshot(app: &AppState, tx: &tokio::sync::mpsc::UnboundedSende
 async fn handle_message(
     text: &str,
     state: &Arc<WsState>,
-    tx: &tokio::sync::mpsc::UnboundedSender<String>,
+    tx: &Arc<Outbox>,
 ) {
     let data: serde_json::Value = match serde_json::from_str(text) {
         Ok(v) => v,
@@ -953,7 +958,12 @@ async fn handle_message(
             // Persist on both devices so Tauri UI + extension popup stay in sync.
             if let Some(payload) = data["payload"].as_object() {
                 let patch = serde_json::Value::Object(payload.clone());
-                state.app.apply_settings_patch(&patch);
+                if let Err(error) = state.app.apply_settings_patch(&patch) {
+                    let _ = tx.send(serde_json::json!({
+                        "type": "FILE_ACTION_ERROR", "error": format!("Could not save settings: {error}")
+                    }).to_string());
+                    return;
+                }
                 let merged = state.app.get_ui_settings();
                 state.app.ws_clients.broadcast(
                     &serde_json::json!({
@@ -992,14 +1002,18 @@ async fn handle_message(
                 } else {
                     match result {
                         Ok(Some(path)) => {
-                            app.apply_settings_patch(&serde_json::json!({
+                            let message = match app.apply_settings_patch(&serde_json::json!({
                                 "baseDirectory": &path,
                                 "base_dir": &path,
-                            }));
-                            let _ = tx.send(serde_json::json!({
-                                "type": "DIRECTORY_SELECTED",
-                                "payload": { "path": path },
-                            }).to_string());
+                            })) {
+                                Ok(()) => serde_json::json!({
+                                    "type": "DIRECTORY_SELECTED", "payload": { "path": path }
+                                }),
+                                Err(error) => serde_json::json!({
+                                    "type": "FILE_ACTION_ERROR", "error": format!("Could not save directory: {error}")
+                                }),
+                            };
+                            let _ = tx.send(message.to_string());
                         }
                         Ok(None) => {}
                         Err(()) => {
@@ -1042,20 +1056,20 @@ mod tests {
     #[test]
     fn test_ws_clients_add_remove() {
         let clients = WsClients::new();
-        let (tx, _) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let tx = Arc::new(Outbox::default());
         let id = clients.add(tx);
         assert!(clients.clients.lock().unwrap().contains_key(&id));
         clients.remove(id);
         assert!(!clients.clients.lock().unwrap().contains_key(&id));
     }
 
-    #[test]
-    fn test_broadcast_progress() {
+    #[tokio::test]
+    async fn test_broadcast_progress() {
         let clients = WsClients::new();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        clients.add(tx);
+        let tx = Arc::new(Outbox::default());
+        clients.add(tx.clone());
         clients.broadcast_progress("id-1", 500, 1000, 2_500_000, 30);
-        let msg = rx.try_recv().unwrap();
+        let msg = tx.recv().await;
         assert!(msg.contains("PROGRESS"));
         assert!(msg.contains("id-1"));
     }

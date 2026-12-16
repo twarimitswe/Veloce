@@ -737,16 +737,21 @@
 	function resumeCapture() {
 		if (!captureActive()) return;
 		observeRoot(document.documentElement);
-		setNetworkCapture(activeSite?.id === 'catchall');
+		setNetworkCapture(capturesNetworkMedia());
 		scan();
+	}
+
+	function capturesNetworkMedia() {
+		return activeSite?.id === 'catchall' || activeSite?.capturesNetworkMedia?.() === true;
 	}
 
 	function observeRoot(root) {
 		captureObserver?.observe(root, {
 			childList: true,
 			subtree: true,
-			attributes: ['catchall', 'mediafire', 'opendrive', 'anikoto', 'googledrive'].includes(activeSite?.id),
-			...(activeSite?.id === 'catchall' ? { attributeFilter: ['src', 'href', 'download', 'type'] } : {}),
+			attributes: capturesNetworkMedia() || ['mediafire', 'opendrive', 'anikoto', 'googledrive', 'tiktok'].includes(activeSite?.id),
+			...(capturesNetworkMedia() ? { attributeFilter: ['src', 'href', 'download', 'type'] } : {}),
+			...(activeSite?.id === 'tiktok' ? { attributeFilter: ['href', 'src'] } : {}),
 			...(mf?.isHost?.() ? { attributeFilter: ['href', 'hidden', 'style', 'class'] } : {}),
 			...(od?.isHost?.() ? { attributeFilter: ['src'] } : {}),
 			...(anikoto?.isHost() ? { attributeFilter: ['src'] } : {}),
@@ -1562,11 +1567,13 @@
 
 	window.addEventListener('scroll', () => {
 		scheduleBadgeLayout();
-		yt?.scheduleScrollScan?.();
-		ig?.scheduleScrollScan?.();
+		activeSite?.scheduleScrollScan?.();
 	}, { passive: true });
 	window.addEventListener('resize', scheduleBadgeLayout, { passive: true });
-	document.addEventListener('scroll', scheduleBadgeLayout, { capture: true, passive: true });
+	document.addEventListener('scroll', (event) => {
+		scheduleBadgeLayout();
+		if (event.target !== document && activeSite?.id === 'tiktok') activeSite.scheduleScrollScan?.();
+	}, { capture: true, passive: true });
 	document.addEventListener('fullscreenchange', scheduleBadgeLayout);
 	document.addEventListener('transitionend', scheduleBadgeLayout, true);
 	document.addEventListener('animationend', scheduleBadgeLayout, true);
@@ -1574,7 +1581,7 @@
 		if (event.target?.tagName === 'IFRAME') {
 			if (od?.isHost?.()) od.processFrame(event.target);
 			if (gd?.isHost?.()) gd.handleMutationNodes([event.target]);
-			if (activeSite?.id === 'catchall') processMediaElement(event.target);
+			if (capturesNetworkMedia()) processMediaElement(event.target);
 			else if (directPlayerFormats(event.target)) watchElement(event.target);
 		}
 		scheduleBadgeLayout();
@@ -2319,7 +2326,7 @@
 		if (el.mediaKeys || encryptedPlayers.has(el)) return null;
 
 		const siteResult = activeSite?.processMediaElement?.(el);
-		if (siteResult || activeSite?.id === 'catchall') return siteResult;
+		if (siteResult || capturesNetworkMedia()) return siteResult;
 		return processDirectLink(el);
 	}
 
@@ -2383,7 +2390,7 @@
 		if (tag === 'A') {
 			if (!shouldWatchLink(el)) return true;
 		} else if (tag === 'IFRAME') {
-			if (!directPlayerFormats(el) && activeSite?.id !== 'catchall') return true;
+			if (!directPlayerFormats(el) && !capturesNetworkMedia()) return true;
 		} else if (tag !== 'VIDEO' && tag !== 'AUDIO') {
 			return true;
 		}
@@ -2484,9 +2491,9 @@
 			for (const m of batch) {
 				if (m.type === 'attributes') {
 					const target = m.target.tagName === 'SOURCE' ? m.target.parentElement : m.target;
-					if (activeSite?.id === 'catchall' && target?.matches('video, audio, iframe')) processMediaElement(target);
+					if (capturesNetworkMedia() && target?.matches('video, audio, iframe')) processMediaElement(target);
 					else if (target) addedNodes.push(target);
-				} else if (activeSite?.id === 'catchall' && m.target.matches?.('video, audio')) {
+				} else if (capturesNetworkMedia() && m.target.matches?.('video, audio')) {
 					processMediaElement(m.target);
 				}
 				for (const node of m.addedNodes) {
@@ -2582,9 +2589,10 @@
 		for (const mutation of mutations) {
 			if (mutation.type === 'attributes') {
 				const playerChange = (od?.isHost?.() || anikoto?.isHost()) && mutation.target.tagName === 'IFRAME';
+				const tiktokCardChange = activeSite?.id === 'tiktok' && mutation.target.matches?.('a, video, source');
 				const mediafireChange = mf?.isFilePage?.() &&
 					mutation.target.closest?.('#downloadButton, #click_download, .download_link, .dl-info, #download-btn, .download-section, .dl-btn-wrap');
-				if (activeSite?.id !== 'catchall' && !playerChange && !mediafireChange && !gd?.isHost?.()) continue;
+				if (!capturesNetworkMedia() && !playerChange && !tiktokCardChange && !mediafireChange && !gd?.isHost?.()) continue;
 			} else if (![...mutation.addedNodes, ...mutation.removedNodes].some((node) => node.nodeType === 1)) {
 				continue;
 			}

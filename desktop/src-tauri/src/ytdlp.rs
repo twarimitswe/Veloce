@@ -1153,8 +1153,10 @@ pub fn is_instagram_silent_dash_url(url: &str) -> bool {
     base64::engine::general_purpose::STANDARD
         .decode(std.as_bytes())
         .ok()
-        .and_then(|b| String::from_utf8(b).ok())
-        .map(|s| s.to_lowercase().contains("dash_"))
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|metadata| metadata["vencode_tag"].as_str().map(str::to_ascii_lowercase))
+        .map(|tag| !tag.starts_with("xpv_progressive.") && !tag.starts_with("xpv_progressive_")
+            && tag != "xpv_progressive" && tag.contains("dash_"))
         .unwrap_or(false)
 }
 
@@ -1244,6 +1246,15 @@ mod tests {
         assert!(!picked.iter().any(|f| f.label.contains("video only")));
         assert!(!picked.iter().any(|f| f.label.contains("audio only")));
         assert!(picked.iter().any(|f| f.id == "18" || f.id == "best"));
+    }
+
+    #[test]
+    fn instagram_progressive_embed_is_not_silent_dash() {
+        use base64::Engine as _;
+        let tag = br#"{"vencode_tag":"xpv_progressive.INSTAGRAM.CLIPS.C3.718.dash_baseline_1_v1"}"#;
+        let encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(tag);
+        let url = format!("https://instagram.example.fna.fbcdn.net/video.mp4?efg={encoded}");
+        assert!(!is_instagram_silent_dash_url(&url));
     }
 
     #[test]

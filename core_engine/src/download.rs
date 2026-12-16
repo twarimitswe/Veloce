@@ -5,12 +5,12 @@ use crate::discover::retry_after;
 use crate::file_io::SharedOutput;
 use crate::rate_limit::RateLimiter;
 use anyhow::Context;
-use crossbeam_queue::SegQueue;
 use futures::StreamExt;
 use indicatif::ProgressBar;
 use reqwest::header::RANGE;
 use reqwest::Client;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tokio::time;
 
@@ -48,6 +48,45 @@ impl PieceMetrics {
             self.duration_secs.max(0.001)
         };
         self.bytes_downloaded as f64 / 1_048_576.0 / t
+    }
+}
+
+#[derive(Default)]
+pub struct PieceSummary {
+    pub count: usize,
+    pub slow: usize,
+    pub resumed: usize,
+    pub retried: usize,
+    pub bytes: u64,
+    pub ttfb_secs: f64,
+    pub transfer_secs: f64,
+    pub rows: Vec<PieceMetrics>,
+}
+
+impl PieceSummary {
+    fn record(&mut self, piece: PieceMetrics) {
+        self.count += 1;
+        self.slow += usize::from(piece.transfer_secs >= 60.0 || piece.ttfb_secs >= 10.0);
+        self.resumed += usize::from(piece.resumed_from > 0);
+        self.retried += usize::from(piece.attempt > 1);
+        self.bytes += piece.bytes_downloaded;
+        self.ttfb_secs += piece.ttfb_secs;
+        self.transfer_secs += piece.transfer_secs;
+
+        if self.count <= 24 {
+            self.rows.push(piece);
+            return;
+        }
+        if self.count == 25 {
+            self.rows.sort_unstable_by(|a, b| b.transfer_secs.total_cmp(&a.transfer_secs));
+            self.rows.truncate(12);
+        }
+        if let Some(slowest_cutoff) = self.rows.iter_mut()
+            .min_by(|a, b| a.transfer_secs.total_cmp(&b.transfer_secs))
+            .filter(|row| row.transfer_secs < piece.transfer_secs)
+        {
+            *slowest_cutoff = piece;
+        }
     }
 }
 
@@ -102,7 +141,7 @@ pub async fn download_piece(
     server_backoff: &ServerBackoff,
     slow_reconnect: &AtomicBool,
     read_buffer_bytes: usize,
-    metrics: Option<&SegQueue<PieceMetrics>>,
+    metrics: Option<&Mutex<PieceSummary>>,
     attempt: u8,
     #[cfg(target_os = "linux")] mut uring: Option<&mut IoUringEngine>,
 ) -> anyhow::Result<()> {
@@ -339,11 +378,9 @@ pub async fn download_piece(
         xfer_speed
     );
 
-    // Update the connection bar with timing info for live overlay
-    bar.set_message(format!("#{} T{:.2}s+X{:.2}s", piece_idx, ttfb_secs, transfer_secs));
-
-    if let Some(q) = metrics {
-        q.push(PieceMetrics {
+    if let Some(summary) = metrics {
+        bar.set_message(format!("#{piece_idx} T{ttfb_secs:.2}s+X{transfer_secs:.2}s"));
+        summary.lock().unwrap().record(PieceMetrics {
             piece_idx,
             worker: worker_id,
             start_byte: start,
@@ -405,6 +442,29 @@ pub fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn piece_summary_bounds_rows_and_accounts_for_unsampled_pieces() {
+        let mut summary = PieceSummary::default();
+        for i in 0..100 {
+            summary.record(PieceMetrics {
+                piece_idx: i,
+                worker: 0,
+                start_byte: 0,
+                end_byte: 10,
+                bytes_downloaded: 10,
+                resumed_from: u64::from(i == 0),
+                attempt: if i == 0 { 2 } else { 1 },
+                duration_secs: i as f64 + 1.0,
+                ttfb_secs: 1.0,
+                transfer_secs: i as f64,
+            });
+            assert_eq!(summary.rows.len(), if i < 24 { i + 1 } else { 12 });
+        }
+        assert!(summary.rows.iter().all(|row| row.piece_idx >= 88));
+        assert_eq!((summary.count, summary.resumed, summary.retried, summary.slow), (100, 1, 1, 40));
+        assert_eq!(summary.bytes, 1000);
+    }
 
     #[test]
     fn status_failure_classification() {

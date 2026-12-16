@@ -35,14 +35,18 @@
 			setPrefetchFocus
 		} = ctx;
 
+		const pendingCards = new Set();
+		const cardBadges = new WeakMap();
+		let scrollFrame = 0;
 
 		function isHost() {
-			return /tiktok\.com/i.test(location.hostname);
+			return globalThis.__veloceMedia.hostIs(location.hostname, 'tiktok.com');
 		}
 
 		function canonicalUrl(href = location.href) {
 			try {
 				const u = new URL(href, location.origin);
+				if (!globalThis.__veloceMedia.hostIs(u.hostname, 'tiktok.com')) return null;
 				const m = u.pathname.match(VIDEO_URL_RE);
 				if (m) return `https://www.tiktok.com/@${m[1]}/video/${m[2]}`;
 			} catch { /* ignore */ }
@@ -62,9 +66,10 @@
 		function findCardByAnchorWalk(el) {
 			let node = el?.parentElement;
 			for (let i = 0; i < 10 && node; i++) {
-				const anchors = node.querySelectorAll?.('a[href*="/video/"]') || [];
-				if (anchors.length === 1) return node;
-				if (anchors.length > 1) return node;
+				if (node.matches('main, body, html')) break;
+				const links = cardLinks(node);
+				if (links.size === 1) return node;
+				if (links.size > 1) break;
 				node = node.parentElement;
 			}
 			return null;
@@ -74,14 +79,20 @@
 			return el?.closest?.(FEED_CARD) || findCardByAnchorWalk(el);
 		}
 
+		function cardLinks(card) {
+			const links = new Map();
+			const anchors = card.matches('a[href]') ? [card] : card.querySelectorAll('a[href*="/video/"]');
+			for (const anchor of anchors) {
+				const url = canonicalUrl(anchor.href);
+				if (url && !links.has(url)) links.set(url, { anchor, url });
+			}
+			return links;
+		}
+
 		function findWatchLinkInCard(card) {
 			if (!card) return null;
-			const anchors = card.querySelectorAll?.('a[href*="/video/"]') || [];
-			for (const a of anchors) {
-				const url = canonicalUrl(a.getAttribute('href') || a.href);
-				if (url) return { anchor: a, url };
-			}
-			return null;
+			const links = cardLinks(card);
+			return links.size === 1 ? links.values().next().value : null;
 		}
 
 		function findVideoUrl(el) {
@@ -114,23 +125,28 @@
 
 		function processFeedCard(card) {
 			if (!captureActive() || !card) return null;
+			pendingCards.delete(card);
 			const hit = findWatchLinkInCard(card);
+			const previous = cardBadges.get(card);
+			if (previous && previous.url !== hit?.url && badges.get(previous.url)?.anchor === previous.anchor) {
+				removeBadge(previous.url);
+				cardBadges.delete(card);
+			}
 			if (!hit) return null;
 
 			const { anchor, url } = hit;
 			const urlKey = normalizeBadgeKey(url);
-			if (!shouldAttemptBadge?.(urlKey, anchor)) return null;
-			if (anchor.getAttribute(SCANNED_ATTR)) {
-				if (!badges.has(urlKey)) anchor.removeAttribute(SCANNED_ATTR);
-				else return url;
-			}
-
-			const video = card.querySelector?.('video') || anchor;
+			const video = [...card.querySelectorAll('video')].find((media) => visiblePlayerRect(media)) || anchor;
+			if (!shouldAttemptBadge?.(urlKey, video)) return null;
 			const startPrefetch = coreShouldStartPrefetch(url, anchor);
 			const placed = placeBadge(url, video, url, startPrefetch);
-			if (!placed) return null;
+			if (!placed) {
+				if (isNearViewport(card, BADGE_MARGIN_PX)) pendingCards.add(card);
+				return null;
+			}
 
-			anchor.setAttribute(SCANNED_ATTR, '1');
+			video.setAttribute(SCANNED_ATTR, '1');
+			cardBadges.set(card, { url: urlKey, anchor: video });
 			return url;
 		}
 
@@ -157,6 +173,23 @@
 			return null;
 		}
 
+		function scheduleScrollScan() {
+			if (scrollFrame || !pendingCards.size || !captureActive()) return;
+			scrollFrame = requestAnimationFrame(() => {
+				scrollFrame = 0;
+				for (const card of [...pendingCards]) {
+					if (!card.isConnected || !isNearViewport(card, BADGE_MARGIN_PX)) pendingCards.delete(card);
+					else if (isNearViewport(card, 0)) processFeedCard(card);
+				}
+			});
+		}
+
+		function disconnect() {
+			pendingCards.clear();
+			if (scrollFrame) cancelAnimationFrame(scrollFrame);
+			scrollFrame = 0;
+		}
+
 		function queryFeedCards() {
 			return Array.from(document.querySelectorAll(FEED_CARD));
 		}
@@ -181,6 +214,7 @@
 
 
 		function resetCapture() {
+			disconnect();
 			closeMenu();
 			for (const key of [...badgeKeys]) removeBadge(key);
 			resetScanStateDeep(document.documentElement);
@@ -221,6 +255,8 @@
 				processVideoPage();
 				const url = canonicalUrl();
 				if (url) eagerPrefetch(url);
+			} else {
+				document.querySelectorAll('main video, [role="main"] video').forEach((video) => watchElement(video));
 			}
 			scanFeedCards(watchBudgetRef);
 			return true;
@@ -232,6 +268,15 @@
 			for (const node of nodes) {
 				if (node.nodeType !== 1) continue;
 				if (node.matches?.(FEED_CARD)) watchFeedCard(node);
+				const card = node.closest?.(FEED_CARD);
+				if (card && globalThis.__veloceMedia.hasAddedElement([node], 'video, a')) {
+					watchFeedCard(card);
+					if (isNearViewport(card, BADGE_MARGIN_PX)) processFeedCard(card);
+				}
+				if (!isVideoPermalinkPage()) {
+					if (node.matches('video')) watchElement(node);
+					for (const media of node.querySelectorAll('video')) watchElement(media);
+				}
 				if (node.querySelectorAll) {
 					for (const card of node.querySelectorAll?.(FEED_CARD) || []) {
 						watchFeedCard(card);
@@ -273,6 +318,8 @@
 			processMediaElement,
 			watchFeedCard,
 			scan,
+			scheduleScrollScan,
+			disconnect,
 			handleMutationNodes,
 			getWatchBudget,
 			getScanDebounceMs,

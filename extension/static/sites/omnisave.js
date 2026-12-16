@@ -17,13 +17,15 @@
 		let lastRawStorage = null;
 		let cachedPage;
 		let cachedAt = 0;
+		const movieBoxHd = globalThis.__veloceMedia.hostIs(location.hostname, 'movieboxhd.net');
+		const detectPlayer = () => movieBoxHd && /^\/(?:[a-z]{2}\/)?play\//.test(location.pathname);
+		const playerDetector = movieBoxHd ? globalThis.__veloceCreateMediaDetector(ctx, false) : null;
 
 		const RETRY_POLL_MS = 300;
 		const RETRY_TIMEOUT_MS = 2500;
 
 		function isHost() {
-			const h = location.hostname.toLowerCase();
-			return /videodownloader\.site|moviebox\.|netfilm\.|aoneroom\.com/i.test(h);
+			return globalThis.__veloceMedia.siteId(new URL(location.href)) === 'omnisave';
 		}
 
 		const sanitizeFileStem = (name) => globalThis.__veloceMedia.sanitizeName(name) || 'download';
@@ -247,8 +249,9 @@
 			];
 		}
 
-		function scan() {
+		function scan(scanPlayer = true) {
 			if (!captureActive()) return true;
+			if (scanPlayer && detectPlayer()) playerDetector.scanSubtree(document.querySelector('main') || document.body || document.documentElement);
 			const anchor = document.getElementById('download-modal-title');
 			const url = location.href.split('#')[0];
 			if (badgeKey && (badgeKey !== url || !anchor)) {
@@ -421,7 +424,19 @@
 			id: 'omnisave',
 			isHost,
 			scan,
-			handleMutationNodes: scan,
+			handleMutationNodes(nodes) {
+				if (detectPlayer() && globalThis.__veloceMedia.hasAddedElement(nodes, 'video, audio, iframe[src]')) {
+					for (const node of nodes) playerDetector.scanSubtree(node);
+				}
+				return scan(false);
+			},
+			capturesNetworkMedia: detectPlayer,
+			processMediaElement: (element) => detectPlayer() ? playerDetector.processMediaElement(element) : null,
+			receiveResource(url, mime) {
+				if (detectPlayer()) playerDetector.receiveResource(url, mime);
+			},
+			reset: () => playerDetector?.reset(),
+			hookNavigation: () => playerDetector?.hookNavigation(),
 			isElementForeground(element) {
 				if (element.id !== 'download-modal-title') return null;
 				return Boolean(clipRectToViewport(element.getBoundingClientRect()));

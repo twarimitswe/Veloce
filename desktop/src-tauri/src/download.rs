@@ -764,6 +764,21 @@ pub fn pump_scheduler(state: Arc<AppState>) {
     }
 }
 
+fn engine_referer<'a>(page: &'a str, media: &str, referer: Option<&'a str>) -> Option<&'a str> {
+    referer.or_else(|| {
+        let source = formats::detect_source(page);
+        let googlevideo = || {
+            url::Url::parse(media).ok().is_some_and(|url| {
+                url.host_str()
+                    .is_some_and(|host| host == "googlevideo.com" || host.ends_with(".googlevideo.com"))
+            })
+        };
+        (source == formats::MediaSource::MediaFire
+            || (source == formats::MediaSource::YouTube && googlevideo()))
+            .then_some(page)
+    })
+}
+
 async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::JobState, referer: Option<String>) -> Result<(), String> {
     if job.failed_cdn_url.is_some() && formats::detect_source(&job.url) != formats::MediaSource::MediaFire {
         state.best_url_cache.invalidate(&formats::normalize_url(&job.url));
@@ -1026,15 +1041,7 @@ async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::J
         .unwrap_or(default_threads)
         .clamp(1, 64);
     let page_source = formats::detect_source(&job.url);
-    // MediaFire CDN often requires Referer = the file page. Prefer stored referer,
-    // else fall back to the page URL we scraped.
-    let referer = referer.or_else(|| {
-        if page_source == formats::MediaSource::MediaFire {
-            Some(job.url.clone())
-        } else {
-            None
-        }
-    });
+    let referer = engine_referer(&job.url, &download_url, referer.as_deref());
     let auto_tune = config.engine_auto_tune
         && !matches!(
             page_source,
@@ -1052,7 +1059,7 @@ async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::J
         config.engine_quiet,
         config.engine_read_buffer_bytes,
         auto_tune,
-        referer.as_deref(),
+        referer,
         Some(&base_dir),
         on_progress,
         Some(last_engine_error.clone()),
@@ -1729,5 +1736,17 @@ mod tests {
         .await
         .unwrap_err();
         assert!(err.contains("Blocked"));
+    }
+
+    #[test]
+    fn uses_watch_page_for_googlevideo_and_preserves_explicit_referers() {
+        let page = "https://www.youtube.com/watch?v=example";
+        let media = "https://rr1.googlevideo.com/videoplayback?itag=18";
+        let explicit = "https://www.youtube.com/shorts/example";
+        assert_eq!(engine_referer(page, media, None), Some(page));
+        assert_eq!(engine_referer(page, media, Some(explicit)), Some(explicit));
+        assert_eq!(engine_referer(page, "https://googlevideo.com.example/video.mp4", None), None);
+        let mediafire = "https://www.mediafire.com/file/key/name/file";
+        assert_eq!(engine_referer(mediafire, "https://download1.mediafire.com/name", None), Some(mediafire));
     }
 }

@@ -6,7 +6,7 @@
 		['tiktok', (h) => hostIs(h, 'tiktok.com')],
 		['twitter', (h) => hostIs(h, 'x.com') || hostIs(h, 'twitter.com')],
 		['mediafire', (h) => hostIs(h, 'mediafire.com')],
-		['omnisave', (h) => /(?:^|\.)(?:moviebox|netfilm)\.[a-z]+$/.test(h) || hostIs(h, 'videodownloader.site') || hostIs(h, 'aoneroom.com')],
+		['omnisave', (h) => /(?:^|\.)(?:moviebox|netfilm)\.[a-z]+$/.test(h) || hostIs(h, 'movieboxhd.net') || hostIs(h, 'videodownloader.site') || hostIs(h, 'aoneroom.com')],
 		['opendrive', (h) => hostIs(h, 'opendrive.com') || h === 'od.lk'],
 		['googledrive', (h, p) => (h === 'drive.google.com' && /^\/file\/(?:u\/\d+\/)?d\/[\w-]+\/(?:view|preview)\/?$/i.test(p)) ||
 			(h === 'drive.usercontent.google.com' && p === '/download')],
