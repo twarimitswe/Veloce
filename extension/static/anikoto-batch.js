@@ -3,7 +3,6 @@
 	const historyKey = storageKey + '-history';
 	const alarmName = 'veloce-anikoto-batch';
 	const modeKey = (id) => storageKey + '-mode-' + id;
-	const frameId = 'veloce-episode-worker';
 
 	function watchUrl(value) {
 		if (typeof value !== 'string') return null;
@@ -102,10 +101,12 @@
 		});
 	}
 
-	async function readEpisodePage(expectedUrl) {
+	async function readEpisodePage(expectedUrl, attempted) {
 		if (location.origin + location.pathname.replace(/\/$/, '') !== expectedUrl) return null;
+		const playerFrame = '#player-wrapper #player iframe[src]';
+		const previousFrames = attempted.length ? new Set([...document.querySelectorAll(playerFrame)].map((item) => item.src)) : null;
 		return new Promise((resolve) => {
-			let selected = false;
+			let selected;
 			let result;
 			const finish = (value) => {
 				observer.disconnect();
@@ -113,12 +114,21 @@
 				resolve(value);
 			};
 			const inspect = () => {
-				const frame = document.querySelector('#player-wrapper #player iframe[src]');
+				const frame = [...document.querySelectorAll(playerFrame)].map((item) => URL.parse(item.src))
+					.find((url) => url?.protocol === 'https:' && !previousFrames?.has(url.href));
 				const video = document.querySelector('#player-wrapper #player video');
+				const servers = [...document.querySelectorAll('#w-servers li[data-link-id]')]
+					.filter((item) => item.getClientRects().length && !attempted.includes(item.dataset.linkId));
+				const server = servers.find((item) => item.matches('.active')) || servers[0];
 				const files = [];
+				let browserLinks = false;
 				const addFile = (href, label) => {
 					const url = URL.parse(href, location.href);
-					if (url?.protocol !== 'https:' || !/\.(?:mp4|m4v|webm|mkv|mov|m3u8|mpd)$/i.test(url.pathname)) return;
+					if (url?.protocol !== 'https:') return;
+					if (!/\.(?:mp4|m4v|webm|mkv|mov|m3u8|mpd)$/i.test(url.pathname)) {
+						browserLinks ||= Boolean(label);
+						return;
+					}
 					files.push({ url: url.href, label });
 				};
 				for (const link of document.querySelectorAll('#downloadModalBody a[href], #w-servers a.mapper-dl-chip[href]:not(.mapper-dl-grp-toggle)')) {
@@ -138,29 +148,23 @@
 					} catch { /* The normal Download dialog may still supply these links. */ }
 				}
 				if (video?.currentSrc && !video.mediaKeys && !video.srcObject) addFile(video.currentSrc, '');
-				if (files.length) result = { files };
-				if (frame || video?.currentSrc) {
-					finish({ frame: frame?.src, files });
-					return;
-				}
-				const servers = [...document.querySelectorAll('#w-servers li[data-link-id]')];
-				const server = servers.find((item) => item.matches('.active') && item.getClientRects().length) ||
-					servers.find((item) => item.getClientRects().length);
+				const supported = frame?.hostname === 'megaplay.buzz' && frame.pathname.startsWith('/stream/');
+				result = { frame: supported ? frame.href : undefined, playerHost: frame?.hostname, files, browserLinks,
+					server: selected || server?.dataset.linkId, alternatives: servers.some((item) => item.dataset.linkId !== (selected || server?.dataset.linkId)) };
+				if (frame || (selected && files.length) || (!server && (files.length || browserLinks || attempted.length))) return finish(result);
 				if (!selected && server) {
-					selected = true;
+					selected = server.dataset.linkId;
 					server.click();
-				} else if (!selected && files.length) {
-					finish({ files });
 				}
 			};
 			const observer = new MutationObserver(inspect);
-			const timeout = setTimeout(() => finish(result || null), 12_000);
-			observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+			const timeout = setTimeout(() => finish(result || null), attempted.length ? 4500 : 12_000);
+			observer.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ['src', 'data-link-id'] });
 			inspect();
 		});
 	}
 
-	globalThis.__veloceCreateAnikotoBatch = ({ api, ensureConnected, getBaseDirectory, prepareFolders, queueEpisode, readPlayer, notify, getDownloads, controlDownload, publishGroups }) => {
+	globalThis.__veloceCreateAnikotoBatch = ({ api, ensureConnected, getBaseDirectory, prepareFolders, queueEpisode, readPlayer, notify, getDownloads, controlDownload, publishGroups, trace }) => {
 		let running = false;
 		let rerun = false;
 		let tabId;
@@ -185,7 +189,6 @@
 				};
 				const removed = (id) => {
 					if (id === targetId) {
-						if (id === tabId) tabId = undefined;
 						cleanup();
 						reject(new Error('The episode tab was closed.'));
 					}
@@ -255,8 +258,8 @@
 					let catalog;
 					if (sourceTab != null) {
 						catalog = url === seed ? await current : await readCatalog(sourceTab, url, true);
-					} else {
-						// Only older, already confirmed batches can reach this path.
+					}
+					if (!catalog && (sourceTab == null || url !== seed)) {
 						try {
 							if (workTab == null) workTab = (await api.tabs.create({ url: 'about:blank', active: false })).id;
 							await navigate(workTab, url);
@@ -294,60 +297,45 @@
 			return { seasons: ordered, missingSeasons };
 		}
 
-		async function resolveEpisode(episode, sourceTab) {
+		async function resolveEpisode(episode, sourceTab, debug) {
 			const source = sourceTab == null ? null : await api.tabs.get(sourceTab).catch(() => null);
-			if (URL.parse(source?.url || '')?.origin !== new URL(episode.url).origin) {
+			const currentEpisode = watchUrl(source?.url) === episode.url;
+			if (!currentEpisode) {
 				if (tabId == null) {
 					tabId = (await api.tabs.create({ url: 'about:blank', active: false })).id;
 					await api.storage.session.set({ [storageKey]: tabId });
 				}
 				sourceTab = tabId;
-				if (URL.parse((await api.tabs.get(tabId)).url || '')?.origin !== new URL(episode.url).origin) {
-					await navigate(tabId, seasonUrl(episode.url));
+				if (watchUrl((await api.tabs.get(tabId)).url) !== episode.url) {
+					await navigate(tabId, episode.url);
 				}
 			}
-			const [opened] = await api.scripting.executeScript({
-				target: { tabId: sourceTab }, args: [episode.url, frameId],
-				func: async (url, id) => {
-					if (new URL(url).origin !== location.origin) return false;
-					const frame = document.createElement('iframe');
-					frame.id = id;
-					frame.src = url;
-					frame.setAttribute('sandbox', 'allow-scripts allow-same-origin');
-					frame.setAttribute('aria-hidden', 'true');
-					frame.tabIndex = -1;
-					frame.style.cssText = 'position:fixed;left:-10000px;top:0;width:900px;height:600px;opacity:0;pointer-events:none';
-					document.getElementById(id)?.remove();
-					return new Promise((resolve) => {
-						const timer = setTimeout(() => resolve(false), 14_000);
-						frame.addEventListener('load', () => {
-							clearTimeout(timer);
-							resolve(true);
-						}, { once: true });
-						document.body.appendChild(frame);
-					});
-				}
-			});
-			try {
-				if (!opened?.result) return null;
-				const results = await api.scripting.executeScript({
-					target: { tabId: sourceTab, allFrames: true }, func: readEpisodePage, args: [episode.url]
+			const attempted = [];
+			let failure = 'Anikoto did not expose a usable stream or file for this episode.';
+			for (let i = 0; i < 5; i++) {
+				const [result] = await api.scripting.executeScript({
+					target: { tabId: sourceTab }, func: readEpisodePage, args: [episode.url, attempted]
 				});
-				const info = results.find(({ result }) => result)?.result;
-				return await selectEpisodeSource(episode, sourceTab, info);
-			} finally {
-				await api.scripting.executeScript({
-					target: { tabId: sourceTab }, args: [frameId],
-					func: (id) => document.getElementById(id)?.remove()
-				}).catch(() => {});
+				const info = result?.result;
+				if (!info) break;
+				if (debug) trace('Batch episode page read', {
+					currentEpisode, attempt: i + 1, playerHost: info.playerHost,
+					directFiles: info.files?.length ?? 0, browserLinks: info.browserLinks
+				});
+				const selected = await selectEpisodeSource(episode, sourceTab, info, debug);
+				if (selected.payload) return selected;
+				failure = selected.error || failure;
+				if (currentEpisode || !info.alternatives || !info.server || attempted.includes(info.server)) break;
+				attempted.push(info.server);
 			}
+			return { error: failure };
 		}
 
-		async function selectEpisodeSource(episode, sourceTab, info) {
-			if (!info) return null;
+		async function selectEpisodeSource(episode, sourceTab, info, debug) {
 			let sources = [];
+			let media;
 			if (info.frame) {
-				const media = await readPlayer(sourceTab, info.frame, frameId);
+				media = await readPlayer(sourceTab, info.frame, debug, true);
 				if (!media?.encrypted) sources = (media?.sources || []).map((source) => ({ ...source, referer: info.frame }));
 			}
 			sources.push(...(info.files || []).map((file) => ({ ...file, referer: episode.url })));
@@ -358,16 +346,29 @@
 				const stream = /\.(?:m3u8|mpd)$/i.test(url.pathname);
 				const ext = /\.(mp4|m4v|webm|mkv|mov)$/i.exec(url.pathname)?.[0] ||
 					(stream || item.type === 'mp4' || item.type === 'video/mp4' ? '.mp4' : '');
-				const height = Number(/\b(\d{3,4})p\b/i.exec(item.label)?.[1]) || 0;
+				const height = item.height || Number(/\b(\d{2,4})p\b/i.exec(item.label)?.[1] || (/^\d{2,4}$/.test(item.label) ? item.label : 0));
 				return ext ? [{ url: url.href, stream, ext, height, referer: item.referer }] : [];
 			});
 			const limit = episode.quality;
 			const best = choices
 				.filter(({ height }) => !limit || (height > 0 && height <= limit))
 				.sort((a, b) => b.height - a.height || Number(a.stream) - Number(b.stream))[0];
-			if (!best) return null;
+			if (debug) trace('Batch quality resolved', { requested: limit, selected: best?.height, choices: choices.length });
+			if (!best) {
+				if (choices.length && limit) return { error: `Anikoto did not expose a verified quality at or below ${limit}p. Try Automatic.` };
+				if (media?.encrypted) return { error: 'The player reported encrypted media.' };
+				if (info.browserLinks) return { error: 'Anikoto only exposed provider pages for this episode. Open the episode to use the browser.' };
+				if (info.playerHost && !info.frame) return { error: `The ${info.playerHost} player did not expose a supported download source.` };
+				if (info.frame) {
+					if (media?.scriptError) return { error: 'Chrome could not inspect the MegaPlay frame.' };
+					if (!media?.frameMatched) return { error: 'The MegaPlay frame did not finish loading the expected player.' };
+					if (!media.playerReady) return { error: 'The MegaPlay page loaded, but its player did not initialize.' };
+					return { error: 'MegaPlay initialized, but it exposed no playable stream or file.' };
+				}
+				return {};
+			}
 			const number = episodeNumber(episode.url).padStart(2, '0');
-			return {
+			return { payload: {
 				url: best.stream ? best.url : episode.url,
 				directUrl: best.stream ? undefined : best.url,
 				pageUrl: episode.url,
@@ -376,7 +377,7 @@
 				ext: best.ext,
 				baseDirectory: episode.baseDirectory || episode.directory,
 				seasonFolders: episode.seasonFolders
-			};
+			} };
 		}
 
 		async function advance(batch) {
@@ -386,10 +387,18 @@
 				batch.index++;
 				return;
 			}
-			const payload = await resolveEpisode(episode, batch.sourceTab).catch(() => null);
+			if (batch.debug) trace('Resolving batch episode', { batch: batch.id, episode: episodeNumber(episode.url) });
+			const { payload, error } = await resolveEpisode(episode, batch.sourceTab, batch.debug).catch((error) => {
+				if (batch.debug) trace('Batch episode could not load', { episode: episodeNumber(episode.url), error: error.message });
+				return { error: 'Veloce could not read this Anikoto episode page.' };
+			});
 			if (batch.id && await mode(batch.id) !== 'running') return false;
-			const result = payload ? await queueEpisode(payload) : 'unavailable';
+			const result = payload ? await queueEpisode(payload, batch.debug) : 'unavailable';
+			if (batch.debug) trace('Batch episode queue reply', {
+				batch: batch.id, id: result?.id, result: result?.id ? 'accepted' : result?.error ? 'rejected' : result
+			});
 			if (result === 'offline') return false;
+			episode.error = error || result?.error;
 			if (result?.id) {
 				episode.jobId = result.id;
 				episode.outcome = undefined;
@@ -575,6 +584,7 @@
 		});
 		api.alarms.onAlarm.addListener((alarm) => { if (alarm.name === alarmName) wake(); });
 		api.tabs.onRemoved.addListener((id) => {
+			if (id === tabId) tabId = undefined;
 			catalogs.delete(id);
 			void api.storage.session.remove(reviewKey(id)).catch(() => {});
 		});
@@ -637,7 +647,7 @@
 				await api.storage.session.set({ [reviewKey(tabId)]: plan });
 				return plan;
 			},
-			async confirm(tabId, tabUrl, planId, startHere, requestedQuality, baseDirectory) {
+			async confirm(tabId, tabUrl, planId, startHere, requestedQuality, baseDirectory, debug) {
 				if (starting) return { error: 'An Anikoto batch is already being prepared.' };
 				starting = true;
 				try {
@@ -679,7 +689,7 @@
 					await api.storage.local.set({
 						[storageKey]: {
 							id: 'anikoto-' + plan.id, title: plan.allSeasons ? plan.series + ' · Seasons' : plan.title + ' · Episodes',
-							page: plan.page, sourceTab: tabId, queuedAt: Date.now(),
+							page: plan.page, sourceTab: tabId, queuedAt: Date.now(), debug,
 							episodes, index: 0, queued: 0, existing: 0, unavailable: [], missingSeasons: plan.missingSeasons
 						},
 						[historyKey]: previous?.id ? [previous, ...history] : history
