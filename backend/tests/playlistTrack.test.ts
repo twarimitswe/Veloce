@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { mkdirSync, writeFileSync, rmSync } from 'fs';
 import path from 'path';
-import { findCompletedTrackFile, isPreparedTrackFresh, parseFailedIndices, repairPlaylistPosition, trackStem } from '../src/lib/server/playlistTrack';
+import { findCompletedTrackFile, isPreparedTrackFresh, parseFailedIndices, playlistFilesByStem, prepareResumePosition, repairPlaylistPosition, trackStem } from '../src/lib/server/playlistTrack';
 
 describe('playlistTrack', () => {
 	const tmp = path.join(process.cwd(), 'tests', '_tmp_playlist_track');
@@ -40,6 +40,26 @@ describe('playlistTrack', () => {
 		});
 		expect(findCompletedTrackFile(tmp, '02 - Stream')).toBeNull();
 		expect(findCompletedTrackFile(tmp, '03 - Empty')).toBeNull();
+	});
+
+	it('reuses an index across resume checks while revalidating files on disk', () => {
+		const entries = [
+			{ url: 'https://x/a', title: 'First' },
+			{ url: 'https://x/b', title: 'Second' }
+		];
+		const first = path.join(tmp, '01 - First.webm');
+		const second = path.join(tmp, '02 - Second.webm');
+		const webm = Buffer.from([0x1a, 0x45, 0xdf, 0xa3, 1, 2, 3, 4]);
+		writeFileSync(first, webm);
+		writeFileSync(second, webm);
+		const files = playlistFilesByStem(tmp);
+		rmSync(second);
+		expect(repairPlaylistPosition(entries, 'unused', 2, [], files)).toEqual({
+			index: 1, completed: 1, failedIndices: []
+		});
+		expect(prepareResumePosition(entries, 'unused', 0, 0, [], files)).toEqual({
+			index: 1, completed: 1, failedIndices: []
+		});
 	});
 
 	it('ignores in-progress downloads with veloce_state', () => {
