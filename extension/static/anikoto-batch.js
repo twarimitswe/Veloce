@@ -121,7 +121,7 @@
 					if (url?.protocol !== 'https:' || !/\.(?:mp4|m4v|webm|mkv|mov|m3u8|mpd)$/i.test(url.pathname)) return;
 					files.push({ url: url.href, label });
 				};
-				for (const link of document.querySelectorAll('#downloadModalBody a[href]')) {
+				for (const link of document.querySelectorAll('#downloadModalBody a[href], #w-servers a.mapper-dl-chip[href]:not(.mapper-dl-grp-toggle)')) {
 					addFile(link.href, link.textContent.trim());
 				}
 				for (const control of document.querySelectorAll('#w-servers [download-data]')) {

@@ -3,7 +3,7 @@
 	const placeholderSelector = '#player-wrapper #player';
 	const serverSelector = '#w-servers li[data-link-id]';
 	const catalogSelector = '.ani.poster > a[href*="/watch/"]';
-	const downloadSelector = '#downloadModalBody a[href]';
+	const downloadSelector = '#downloadModalBody a[href], #w-servers a.mapper-dl-chip[href]:not(.mapper-dl-grp-toggle)';
 	const downloadControlSelector = '#w-servers [download-data]';
 	const episodePath = /^\/watch\/[a-z0-9_-]+(?:\/ep-[0-9.]+)?\/?$/i;
 	const fileType = /\.(mp4|m4v|webm|mkv|mov|srt|vtt|ass|zip)$/i;
@@ -406,6 +406,7 @@
 				playerBadge = source;
 				player.setAttribute(ctx.SCANNED_ATTR, '1');
 			}
+			return true;
 		}
 
 		return {
@@ -425,6 +426,7 @@
 			handleMutationNodes(nodes) {
 				const selector = playerSelector + ', ' + placeholderSelector + ', ' + catalogSelector;
 				if (nodes.some((node) => node.matches?.(selector) || node.querySelector?.(selector))) scan();
+				return episodePath.test(location.pathname) || location.pathname === '/' || location.pathname === '/home';
 			},
 			handleDocumentClick(event) {
 				if (!captureActive() || event.defaultPrevented || event.button !== 0 ||
