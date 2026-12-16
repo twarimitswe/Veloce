@@ -38,7 +38,7 @@ const runningPlaylists = new Map<string, RunningPlaylist>();
 const playlistQueue: string[] = [];
 let playlistWorkerActive = false;
 
-type BroadcastFn = (obj: unknown) => void;
+type BroadcastFn = (obj: unknown, progressKey?: string) => void;
 
 function playlistDir(baseDir: string, folderName: string): string | null {
 	const root = path.resolve(baseDir);
@@ -75,7 +75,7 @@ function broadcastPlaylist(
 		saveDir: row.saveDir,
 		error: (extra.error as string | undefined) ?? row.error ?? undefined,
 		isPlaylist: true
-	});
+	}, extra.speedBps !== undefined ? `playlist:${row.id}` : undefined);
 }
 
 async function patchJob(id: string, patch: Partial<typeof playlistJobs.$inferInsert>) {

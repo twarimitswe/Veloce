@@ -1,4 +1,5 @@
 import { WebSocketServer, WebSocket } from 'ws';
+import { WebSocketOutbox } from './wsOutbox';
 import type { Server } from 'http';
 import { db, dbInit } from './db';
 import { chunks, downloads, devices, playlistJobs } from './db/schema';
@@ -167,13 +168,13 @@ function looksLikeStaleCdnFailure(log: string): boolean {
 }
 
 // ── Connected clients (broadcast target) ─────────────────────────────────────
-const clients = new Set<WebSocket>();
+const clients = new Map<WebSocket, WebSocketOutbox>();
 
-function broadcast(obj: unknown) {
+function broadcast(obj: unknown, progressKey?: string) {
+	const event = obj as { downloadId?: string; playlistId?: string };
+	const key = progressKey ?? event.downloadId ?? (event.playlistId ? `playlist:${event.playlistId}` : undefined);
 	const msg = JSON.stringify(obj);
-	for (const c of clients) {
-		if (c.readyState === 1) c.send(msg);
-	}
+	for (const outbox of clients.values()) outbox.send(msg, key, progressKey !== undefined);
 }
 
 // ── Running engine processes, keyed by downloadId, with caller intent ─────────
@@ -613,7 +614,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					referer: providedManifest ? embedOrigin || spec.referer : undefined,
 					onProgress: (progress) => {
 						if (running.get(id)?.intent !== 'normal') return;
-						broadcast({ type: 'PROGRESS', downloadId: id, ...progress });
+						broadcast({ type: 'PROGRESS', downloadId: id, ...progress }, id);
 						if (Date.now() - lastProgressWrite >= 5000) {
 							lastProgressWrite = Date.now();
 							void db.update(downloads).set({ downloadedBytes: progress.downloaded, totalBytes: progress.total })
@@ -841,7 +842,7 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 							etaSecs: progress.eta_secs || 0,
 							elapsedSecs: progress.elapsed_secs || 0,
 							threads: progress.threads || []
-						});
+						}, id);
 					} else if (progress.type === 'already_exists') {
 						await settle('completed');
 					} else if (progress.type === 'fatal') {
@@ -1276,7 +1277,9 @@ async function sendDownloadSnapshot(ws: WebSocket) {
 		}))
 	];
 	if (ws.readyState === WebSocket.OPEN) {
-		ws.send(JSON.stringify({ type: 'DOWNLOAD_SNAPSHOT', downloads: snapshot }));
+		const outbox = clients.get(ws);
+		outbox?.clearProgress();
+		outbox?.send(JSON.stringify({ type: 'DOWNLOAD_SNAPSHOT', downloads: snapshot }));
 	}
 	return playlists;
 }
@@ -1318,7 +1321,8 @@ export function setupWebSocketServer(server: Server) {
 		dbInit.then(() => reconcileInterrupted());
 	}
 	wss.on('connection', async (ws, req) => {
-		clients.add(ws);
+		const outbox = new WebSocketOutbox(ws);
+		clients.set(ws, outbox);
 		const origin = req.headers.origin || 'native';
 		console.log(`[Veloce] client connected from ${origin} (${clients.size} total)`);
 		const macAddress = getMacAddress();
@@ -1334,8 +1338,8 @@ export function setupWebSocketServer(server: Server) {
 				}
 				await loadSettings(macAddress);
 				if (ws.readyState === 1) {
-					ws.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: runtime.baseDirectory } }));
-					ws.send(JSON.stringify({ type: 'SETTINGS', settings: { ...runtime } }));
+					outbox.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: runtime.baseDirectory } }));
+					outbox.send(JSON.stringify({ type: 'SETTINGS', settings: { ...runtime } }));
 				}
 			} catch (err) {
 				console.error('Failed to initialize device identity:', err);
@@ -1364,7 +1368,7 @@ export function setupWebSocketServer(server: Server) {
 
 				if (data.type === 'PING') {
 					if (ws.readyState === 1) {
-						ws.send(JSON.stringify({ type: 'PONG' }));
+						outbox.send(JSON.stringify({ type: 'PONG' }));
 					}
 					return;
 				}
@@ -1377,7 +1381,7 @@ export function setupWebSocketServer(server: Server) {
 				if (data.type === 'GET_PLAYLIST_TRACKS') {
 					const row = await getPlaylistJob(data.downloadId);
 					if (ws.readyState === WebSocket.OPEN) {
-						ws.send(JSON.stringify({
+						outbox.send(JSON.stringify({
 							type: 'PLAYLIST_TRACKS', requestId: data.requestId,
 							tracks: row ? getPlaylistTrackDetails(row) : null
 						}));
@@ -1389,7 +1393,7 @@ export function setupWebSocketServer(server: Server) {
 					const row = await getPlaylistJob(data.downloadId);
 					const track = row && Number.isSafeInteger(data.index) ? getPlaylistTrackFile(row, data.index) : null;
 					if (track) xdgOpen(track);
-					else ws.send(JSON.stringify({ type: 'FILE_ACTION_ERROR', error: 'The playable track file is no longer available.' }));
+					else outbox.send(JSON.stringify({ type: 'FILE_ACTION_ERROR', error: 'The playable track file is no longer available.' }));
 					return;
 				}
 
@@ -1409,7 +1413,7 @@ export function setupWebSocketServer(server: Server) {
 						queuedAt: requestTime(payload.queuedAt)
 					});
 					if (!result.ok) {
-						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
+						outbox.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
 					}
 					return;
 				}
@@ -1440,7 +1444,7 @@ export function setupWebSocketServer(server: Server) {
 							error = 'Could not create the Anikoto season folders.';
 						}
 					}
-					ws.send(JSON.stringify({ type: 'ANIKOTO_FOLDERS_READY', requestId: data.requestId, error }));
+					outbox.send(JSON.stringify({ type: 'ANIKOTO_FOLDERS_READY', requestId: data.requestId, error }));
 					return;
 				}
 
@@ -1449,13 +1453,13 @@ export function setupWebSocketServer(server: Server) {
 					// Validate the URL up front (scheme + SSRF guard).
 					const safety = isSafeDownloadUrl(data.payload.url ?? '');
 					if (!safety.ok) {
-						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: safety.reason }));
+						outbox.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: safety.reason }));
 						return;
 					}
 					if (data.payload.directUrl) {
 						const directSafety = isSafeDownloadUrl(data.payload.directUrl);
 						if (!directSafety.ok) {
-							ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: directSafety.reason }));
+							outbox.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: directSafety.reason }));
 							return;
 						}
 					}
@@ -1487,11 +1491,11 @@ export function setupWebSocketServer(server: Server) {
 							broadcast
 						});
 						if (!result.ok) {
-							ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
+							outbox.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, error: result.error }));
 							return;
 						}
 						schedulePlaylistJob(result.playlistId, playlistRuntimeFromSettings(), broadcast);
-						ws.send(JSON.stringify({
+						outbox.send(JSON.stringify({
 							type: 'PLAYLIST_QUEUED',
 							playlistId: result.playlistId,
 							count: result.total,
@@ -1508,7 +1512,7 @@ export function setupWebSocketServer(server: Server) {
 					if (seasonFolders !== undefined && (!sourcePage || !isSeasonFolderName(seasonFolders?.series) ||
 						!isSeasonFolderName(seasonFolders?.season) ||
 						(seasonFolders.legacySeason !== undefined && !isSeasonFolderName(seasonFolders.legacySeason)))) {
-						ws.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: 'Invalid Anikoto season folder.' }));
+						outbox.send(JSON.stringify({ type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: 'Invalid Anikoto season folder.' }));
 						return;
 					}
 					const result = await queueDownload({
@@ -1528,7 +1532,7 @@ export function setupWebSocketServer(server: Server) {
 						referer: data.payload.referer || data.payload.pageUrl
 					});
 					if (!result.ok) {
-						ws.send(JSON.stringify('confirm' in result
+						outbox.send(JSON.stringify('confirm' in result
 							? { type: 'DOWNLOAD_CONFIRM_REQUIRED', requestId: data.requestId, fileName: result.confirm, downloadId: result.downloadId }
 							: { type: 'DOWNLOAD_ERROR', downloadId: null, requestId: data.requestId, error: result.error }));
 					}
@@ -1539,7 +1543,7 @@ export function setupWebSocketServer(server: Server) {
 					const requestId = data.requestId;
 					const force = data.payload?.force === true;
 					if (/^(blob:|data:|mediastream:)/i.test(pageUrl)) {
-						ws.send(JSON.stringify({
+						outbox.send(JSON.stringify({
 							type: 'FORMATS_ERROR',
 							requestId,
 							error: 'Browser-only blob URL — reload the Veloce extension and refresh the page. The badge should resolve to the Instagram post link (/p/…).'
@@ -1548,7 +1552,7 @@ export function setupWebSocketServer(server: Server) {
 					}
 					const safety = isSafeDownloadUrl(pageUrl);
 					if (!safety.ok) {
-						ws.send(JSON.stringify({ type: 'FORMATS_ERROR', requestId, error: safety.reason }));
+						outbox.send(JSON.stringify({ type: 'FORMATS_ERROR', requestId, error: safety.reason }));
 						return;
 					}
 					void (async () => {
@@ -1557,7 +1561,7 @@ export function setupWebSocketServer(server: Server) {
 							if (!formats.length) {
 								const hint = getRecentFormatError(pageUrl);
 								if (ws.readyState === 1) {
-									ws.send(JSON.stringify({
+									outbox.send(JSON.stringify({
 										type: 'FORMATS_ERROR',
 										requestId,
 										error: hint ?? 'No formats found for this URL.'
@@ -1566,12 +1570,12 @@ export function setupWebSocketServer(server: Server) {
 								return;
 							}
 							if (ws.readyState === 1) {
-								ws.send(JSON.stringify({ type: 'FORMATS_LIST', requestId, formats }));
+								outbox.send(JSON.stringify({ type: 'FORMATS_LIST', requestId, formats }));
 							}
 						} catch (e) {
 							console.error('LIST_FORMATS failed:', e);
 							if (ws.readyState === 1) {
-								ws.send(JSON.stringify({ type: 'FORMATS_ERROR', requestId, error: 'Could not list formats.' }));
+								outbox.send(JSON.stringify({ type: 'FORMATS_ERROR', requestId, error: 'Could not list formats.' }));
 							}
 						}
 					})();
@@ -1653,7 +1657,7 @@ export function setupWebSocketServer(server: Server) {
 				} else if (data.type === 'REQUEST_DIRECTORY_PICKER') {
 					const result = await pickDirectory();
 					if (data.payload?.temporary === true && typeof data.requestId === 'string') {
-						if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({
+						if (ws.readyState === WebSocket.OPEN) outbox.send(JSON.stringify({
 							type: 'DIRECTORY_PICKER_RESULT', requestId: data.requestId,
 							path: result || undefined,
 							error: result === undefined ? 'Could not open a native folder picker.' : undefined
@@ -1664,10 +1668,10 @@ export function setupWebSocketServer(server: Server) {
 						runtime.baseDirectory = result;
 						await persistSettings(macAddress);
 						if (ws.readyState === 1) {
-							ws.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: result } }));
+							outbox.send(JSON.stringify({ type: 'DIRECTORY_SELECTED', payload: { path: result } }));
 						}
 					} else if (result === undefined && ws.readyState === 1) {
-						ws.send(JSON.stringify({
+						outbox.send(JSON.stringify({
 							type: 'DIRECTORY_PICKER_UNAVAILABLE',
 							error: 'No graphical folder picker found. Install zenity or kdialog, or type the path manually.'
 						}));
@@ -1681,13 +1685,13 @@ export function setupWebSocketServer(server: Server) {
 					}
 					const row = (await db.select().from(downloads).where(eq(downloads.id, data.downloadId)))[0];
 					if (!row || !existsSync(row.savePath)) {
-						ws.send(JSON.stringify({ type: 'FILE_ACTION_ERROR', error: 'File no longer exists at its saved location.' }));
+						outbox.send(JSON.stringify({ type: 'FILE_ACTION_ERROR', error: 'File no longer exists at its saved location.' }));
 						return;
 					}
 					if (data.type === 'OPEN_FILE') xdgOpen(row.savePath);
 					else revealInFileManager(row.savePath);
 				} else if (data.type === 'GET_SETTINGS') {
-					if (ws.readyState === 1) ws.send(JSON.stringify({ type: 'SETTINGS', settings: { ...runtime } }));
+					if (ws.readyState === 1) outbox.send(JSON.stringify({ type: 'SETTINGS', settings: { ...runtime } }));
 				} else if (data.type === 'SET_SETTINGS') {
 					applySettings(data.payload ?? {});
 					await persistSettings(macAddress);
@@ -1700,6 +1704,7 @@ export function setupWebSocketServer(server: Server) {
 		});
 
 		ws.on('close', () => {
+			outbox.clearProgress();
 			clients.delete(ws);
 			console.log(`[Veloce] client disconnected (${clients.size} remaining)`);
 		});
