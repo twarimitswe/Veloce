@@ -35,7 +35,7 @@ Detected in `formatSources.ts` → `detectMediaSource(url)`:
 
 | Signature | Host patterns | List formats | Download notes |
 |-----------|---------------|--------------|----------------|
-| `youtube` | `youtube.com`, `youtu.be` | The active player can expose muxed qualities. The coordinator uses yt-dlp + **`--js-runtimes node`**, browser cookies and public Android/iOS fallbacks. | Preserve the exact signed progressive URL and use the watch page as referrer. |
+| `youtube` | `youtube.com`, `youtu.be` | Show available player formats while the coordinator fetches more with yt-dlp + **`--js-runtimes node`**, browser cookies and public Android/iOS fallbacks. | Keep signed progressive links and the video page referrer. Higher split qualities pass a local height selection to yt-dlp for a merge with audio. |
 | `instagram` | `instagram.com` | yt-dlp + cookies; try **Chrome first**, then Chromium; `/p/` and `/reel/` variants | Carousel = playlist; cookies must match browser user actually uses |
 | `tiktok` | `tiktok.com` | Generic yt-dlp race | Login often required |
 | `twitter` | `twitter.com`, `x.com` | Generic yt-dlp race | |
@@ -160,7 +160,7 @@ All three layers must use the **same normalized key** (`normalizeFormatUrl` / `n
 
 | Site / family | Signature | Behavior class | Format source | Notes |
 |---------------|-----------|----------------|---------------|-------|
-| YouTube | `youtube` | A | yt-dlp `-J` | Card-scoped watch URL; **watch page** badge on `#movie_player video`; SPA `v=` changes reset badges + prefetch focus; **no sidebar prefetch** on watch (main player only); radio `list=RD…` stripped to `watch?v=ID` |
+| YouTube | `youtube` | A | Player response and yt-dlp `-J` | Badge shows on mouse hover or keyboard focus, and stays visible on touch. Prefetch the main video and the hovered card. SPA changes reset badges and prefetch focus. |
 | Instagram | `instagram` | A | Public embed MP4 or yt-dlp + cookies | **Feed:** `main article`. **Post/reel page:** use the viewer or a matching media preview while it loads. **Stories:** `/stories/user/ID`. Photo-only viewer pages do not get a badge. **No prefetch** on feed. |
 | TikTok | `tiktok` | A | yt-dlp | Dedicated handler `sites/tiktok.js`: card-scoped permalink anchor (not center hit-testing, which TikTok's overlay UI blocks); feed-scroll prefetch like YouTube sidebar |
 | X/Twitter | `twitter` | A | yt-dlp | Dedicated `sites/twitter.js` resolves `blob:`-sourced timeline/permalink video to the tweet's `/status/ID` URL |
@@ -185,10 +185,10 @@ Agents working on a site should **inspect the live DOM** (DevTools → Elements,
 
 | Page | DOM anchor | Badge target | Resolved URL |
 |------|------------|--------------|--------------|
-| Homepage / feed | `ytd-rich-item-renderer`, `ytd-video-renderer`, `yt-lockup-view-model`, … | Thumbnail `<a id="thumbnail">` inside card (shadow DOM) | `https://www.youtube.com/watch?v=ID` or `/shorts/ID` |
+| Homepage / feed | `ytd-rich-item-renderer`, `ytd-video-renderer`, `yt-lockup-view-model`, … | `a.ytLockupViewModelContentImage` or `a#thumbnail` inside the card, including open shadow roots | `https://www.youtube.com/watch?v=ID` or `/shorts/ID` |
 | Watch | `#movie_player` → `video.html5-main-video` | Main player `<video>` | `watch?v=ID` — **strip** `list`, `start_radio`, `index` |
-| Watch sidebar | `ytd-watch-next-secondary-results-renderer` cards | Same feed-card rules as homepage | Per-card `watch?v=OTHER` (not playlist URL) |
-| Shorts | `ytd-shorts` → `#shorts-container` video | Main shorts player | `/shorts/ID` |
+| Watch sidebar | `yt-lockup-view-model`, including legacy compact cards | Same feed-card rules as homepage | Per-card `watch?v=OTHER` |
+| Shorts | `#reel-overlay-container` → `ytd-reel-video-renderer` → `#shorts-player video` | Visible Shorts player. The reel overlay is the hover target. | `/shorts/ID` |
 | Radio / mix | `watch?v=X&list=RDX&start_radio=1` | Main player only for prefetch | Always `watch?v=X` for yt-dlp |
 
 **SPA navigation:** YouTube updates `history` and fires `yt-navigate-finish` when the `v` param changes (sidebar click, autoplay next). Veloce must reset badges and prefetch the new `v` — see `onWatchVideoChanged()` + `hookNavigation()`.
@@ -386,7 +386,18 @@ Range downloader binary spawned by desktop + Node. Full notes: [`core_engine/REA
 ## Current status and setup
 
 - Linux setup builds the dashboard, coordinator, extension, and engine. The systemd service runs `backend/start.mjs`. Reserve `pnpm dev` for dashboard development. [Setup](README.md#setup-on-linux)
-- Extension **v1.8.32** reuses an Anikoto batch when only its quality changes, carries active and completed jobs forward from matching batch records, and distinguishes MegaPlay frame and player startup failures. Both coordinators support choosing a resolution from an Anikoto HLS master with separate audio.
+- Extension **v1.8.34** shows a media merge as queued until it acquires a yt-dlp worker. Both coordinators keep Anikoto HLS at one fragment at a time, space out retries, and fail if a fragment is unavailable. Version 1.8.33 uses the manifest version in both SvelteKit build stages so the Chrome popup starts and reports the coordinator connection.
+- Both coordinators keep yt-dlp merge files in `.veloce/streams/` beside the destination. The completed video moves into the visible download folder after the merge succeeds. Pause and retry keep the staged files, and older HLS checkpoints move there when their jobs restart.
+- Both coordinators tune the number of concurrent Anikoto HLS episodes from measured bytes over time. They retain a higher limit only when it improves throughput, periodically test a lower limit, and back off on HTTP 429 or 503 while active transfers finish. Extension **v1.8.35** computes the episode batch bar from episodes saved.
+- Extension **v1.8.36** waits for each Anikoto download round to finish before refreshing failed episode URLs. It allows up to 10 attempts per episode, preserves saved episodes, and reports any remaining failures and recovery steps in Show episodes.
+- Extension **v1.8.37** shows YouTube player formats immediately, adds coordinator formats in the same menu, and targets badges by hover or keyboard focus on desktop. Both coordinators can merge a selected split YouTube resolution with audio.
+- Extension **v1.8.43** keeps the YouTube badge visible while its format menu is open and shows the Shorts badge when hovering over the reel overlay.
+- Extension **v1.8.44** holds a hovered YouTube feed badge in place when an autoplay preview replaces the thumbnail.
+- Extension **v1.8.38** waits for the coordinator acknowledgement on YouTube and Instagram downloads, and routes unverified Instagram video links through the merge path. Both coordinators copy the video and encode AAC audio when combining separate tracks in MP4.
+- Extension **v1.8.39** keeps YouTube badges visible across the whole card or player and briefly while the pointer moves to the badge.
+- Extension **v1.8.40** names YouTube files after the selected video, starts format lookups when opening or playing a video, and shows the size for each quality when known. Split video and audio rows show a combined estimate.
+- Extension **v1.8.41** uses YouTube metadata when Shorts still displays a generic page title, and waits for that lookup before submitting a download with no confirmed title.
+- Extension **v1.8.42** replaces stale badge overlays after reload and restores the YouTube content script when a previously open tab becomes active.
 - Both coordinators support playable playlist tracks, track lookahead, and resuming from saved ranges. Linux submits batched disk writes on demand. [Engine notes](core_engine/README.md)
 - Desktop **v0.1.0** shares the port and database with Node. Run one coordinator at a time. [Desktop setup](desktop/README.md)
 
