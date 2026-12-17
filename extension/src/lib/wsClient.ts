@@ -47,6 +47,7 @@ export interface DownloadItem {
 	playlistTotal?: number;
 	episodeTracks?: PlaylistTrack[];
 	episodeMode?: 'running' | 'paused' | 'stopped';
+	episodeRetryPending?: boolean;
 }
 
 export interface PlaylistTrack {
@@ -55,6 +56,8 @@ export interface PlaylistTrack {
 	status: DownloadStatus;
 	sourceUrl?: string;
 	error?: string;
+	attempts?: number;
+	advice?: string;
 }
 
 export interface EpisodeGroup {
@@ -64,8 +67,10 @@ export interface EpisodeGroup {
 	queuedAt: number;
 	mode: 'running' | 'paused' | 'stopped';
 	finished: boolean;
+	settled?: boolean;
+	retryPending?: boolean;
 	hidden?: boolean;
-	episodes: { title: string; sourceUrl: string; jobId?: string; outcome?: 'existing' | 'unavailable'; error?: string }[];
+	episodes: { title: string; sourceUrl: string; jobId?: string; outcome?: 'existing' | 'unavailable'; error?: string; attempts?: number; advice?: string }[];
 }
 
 export const downloads = new SvelteMap<string, DownloadItem>();

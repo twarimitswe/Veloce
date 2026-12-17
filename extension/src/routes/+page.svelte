@@ -152,18 +152,23 @@
 			const status = child?.status ?? (episode.outcome === 'existing' ? 'completed'
 				: episode.outcome === 'unavailable' || group.finished ? 'error' : 'queued');
 			return { index, title: episode.title, sourceUrl: episode.sourceUrl, status,
-				error: status === 'error' ? readableFailure(child?.error || episode.error, true) : undefined };
+				error: status === 'error' ? readableFailure(episode.error || child?.error, true) : undefined,
+				attempts: episode.attempts, advice: episode.advice };
 		});
 		const saved = episodeTracks.filter((track) => track.status === 'completed').length;
 		const count = episodeTracks.length;
-		const active = episodeTracks.some((track) => track.status === 'downloading' || track.status === 'queued');
+		const downloading = episodeTracks.some((track) => track.status === 'downloading');
+		const queued = episodeTracks.some((track) => track.status === 'queued');
 		const status = saved === count ? 'completed' : group.mode === 'paused' ? 'paused'
-			: group.mode === 'stopped' ? 'error' : active || !group.finished ? 'downloading' : 'error';
+			: group.mode === 'stopped' ? 'error' : downloading ? 'downloading'
+			: queued || !group.finished || group.retryPending ? 'queued' : 'error';
 		return {
 			id: group.id, fileName: group.title, sourceUrl: group.sourceUrl, queuedAt: group.queuedAt, updatedAt: group.queuedAt,
 			isPlaylist: true, episodeTracks, episodeMode: group.mode, playlistCurrent: saved, playlistTotal: count,
+			episodeRetryPending: group.retryPending,
 			status, downloaded, total, speedBps, etaSecs: 0,
 			error: group.mode === 'stopped' ? 'The batch was cancelled. Completed episodes are still available.'
+				: status === 'error' && group.settled ? 'Automatic retries ended. Show episodes for the last failure and what to try next.'
 				: status === 'error' ? 'Some episodes need another attempt. Retry the batch to refresh their links.' : undefined
 		};
 	}
@@ -181,7 +186,7 @@
 	function statusText(d: DownloadItem): string {
 		if (d.episodeMode === 'stopped') return 'Cancelled';
 		if (d.episodeTracks && d.status === 'error') return 'Needs attention';
-		if (d.episodeTracks && d.status === 'downloading' && !d.speedBps) return 'Preparing episodes…';
+		if (d.episodeRetryPending && d.status === 'queued') return 'Retry scheduled';
 		if (d.status === 'error') return d.failureTitle ?? 'Failed';
 		if (d.activity === 'resuming') return 'Resuming…';
 		if (d.activity === 'retrying') return 'Retrying…';
@@ -191,6 +196,7 @@
 	}
 
 	function pct(d: DownloadItem): number {
+		if (d.episodeTracks) return d.playlistTotal ? (d.playlistCurrent ?? 0) / d.playlistTotal * 100 : 0;
 		if (!d.total) return 0;
 		return Math.min(100, Math.round((d.downloaded / d.total) * 100));
 	}
@@ -466,8 +472,11 @@
 						{#if d.browserManaged}
 							<p class="text-[11px] opacity-70">Open Source page and use Drive’s Download button. Choose Veloce or the browser in the review.</p>
 						{/if}
-					{:else}
-						<div class="h-1 w-full bg-white/15">
+					{/if}
+					{#if d.status !== 'error' || d.episodeTracks}
+						<div class="h-1 w-full bg-white/15" role="progressbar"
+							aria-label={d.episodeTracks ? 'Episodes saved' : 'Download progress'}
+							aria-valuenow={d.status === 'completed' ? 100 : pct(d)}>
 							<div
 								class="h-full bg-white transition-[width] duration-200"
 								style="width: {d.status === 'completed' ? 100 : pct(d)}%"
@@ -582,6 +591,9 @@
 													class="shrink-0 border border-white/25 px-1.5 hover:bg-[#002a55]">Source page</a>
 											{/if}
 											{#if track.error}<p class="w-full pl-7 opacity-70">{track.error}</p>{/if}
+											{#if track.status === 'error' && track.advice}
+												<p class="w-full pl-7 opacity-70">{track.attempts ? `${track.attempts} attempts. ` : ''}{track.advice}</p>
+											{/if}
 										</li>
 									{/each}
 								</ol>

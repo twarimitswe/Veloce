@@ -9,6 +9,7 @@ const RECONNECT_MAX_MS = 30000;
 
 let ws = null;
 let connected = null;
+let downloadHistoryReady = false;
 let reconnectTimer = null;
 let reconnectDelay = RECONNECT_BASE_MS;
 let wsPingTimer = null;
@@ -395,6 +396,7 @@ function setConnected(val) {
 	connected = val;
 	chrome.storage.local.set({ veloce_connected: val });
 	broadcastToExtension({ type: 'VELOCE_STATE', connected: val, downloads, selectedDirectory });
+	if (!val) downloadHistoryReady = false;
 }
 
 function upsertDownload(id, patch) {
@@ -502,8 +504,10 @@ function handleWsMessage(data) {
 		case 'DOWNLOAD_ACK': {
 			const prev = downloads[data.downloadId];
 			const review = downloadRequests.get(data.requestId);
+				downloadHistoryReady = true;
 			if (review?.reviewId && data.downloadId) {
 				if (data.alreadyActive || data.status === 'completed') finishDriveReview(data.downloadId, review);
+				anikotoBatch.wake();
 				else driveReviewJobs.set(data.downloadId, { tabId: review.tabId, reviewId: review.reviewId });
 			}
 			const driveSource = driveDownloadSource(data.sourceUrl);
@@ -586,6 +590,7 @@ function handleWsMessage(data) {
 			break;
 		case 'DOWNLOAD_CANCELLED': {
 			const name = downloads[data.downloadId]?.fileName ?? 'Download';
+			void anikotoBatch.downloadChanged(data.downloadId);
 			broadcastToExtension({ type: 'VELOCE_DOWNLOAD_CANCELLED', fileName: name });
 			forgetDownload(data.downloadId);
 			break;
@@ -621,7 +626,12 @@ function handleWsMessage(data) {
 				etaSecs: 0
 			});
 			if (data.requestId) reportDownloadRequest(data.requestId, error, true);
-			if (!driveNeedsBrowser) notify(`veloce-err-${data.downloadId ?? Date.now()}`, `${title}: ${name}`, error + sourceHint);
+			if (!driveNeedsBrowser) {
+				const report = () => notify(`veloce-err-${data.downloadId ?? Date.now()}`, `${title}: ${name}`, error + sourceHint);
+				if (data.downloadId) void anikotoBatch.downloadChanged(data.downloadId, error)
+					.then((batchOwnsJob) => { if (!batchOwnsJob) report(); }, report);
+				else report();
+			}
 			break;
 		}
 		case 'FILE_ACTION_ERROR': {
@@ -1518,6 +1528,10 @@ const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 	}
 });
 
+	historyReady: async () => {
+		if (!downloadHistoryReady && await ensureConnected()) await refreshDownloadHistory();
+		return downloadHistoryReady;
+	},
 function sendAnikotoBatchRequest(type, payload, timeoutMs = 8000) {
 	return new Promise((resolve) => {
 		const requestId = crypto.randomUUID();

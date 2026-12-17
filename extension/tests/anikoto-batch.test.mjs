@@ -26,7 +26,10 @@ function storage() {
 }
 
 function fixture(t, unavailable = new Set(), pages = new Map()) {
-	const env = { URL, crypto, setTimeout, clearTimeout, console };
+	let now = Date.now();
+	const env = { URL, crypto, setTimeout, clearTimeout, console, Date: class extends Date {
+		static now() { return now; }
+	} };
 	runInNewContext(script, env);
 	const tabs = new Map([[1, open]]);
 	const updates = events();
@@ -34,6 +37,8 @@ function fixture(t, unavailable = new Set(), pages = new Map()) {
 	const screened = [];
 	const queued = [];
 	const downloads = {};
+	const notifications = [];
+	let alarm;
 	const local = storage();
 	let lastTab = 1;
 	const catalog = {
@@ -43,7 +48,12 @@ function fixture(t, unavailable = new Set(), pages = new Map()) {
 	const batch = env.__veloceCreateAnikotoBatch({
 		api: {
 			storage: { local, session: storage(), onChanged: events() },
-			alarms: { create: async () => {}, clear: async () => {}, onAlarm: events() },
+			alarms: {
+				get: async () => alarm,
+				create: async (name) => { alarm = { name }; },
+				clear: async () => { alarm = undefined; },
+				onAlarm: events()
+			},
 			tabs: {
 				onUpdated: updates, onRemoved: removed,
 				get: async (id) => ({ id, url: tabs.get(id) }),
@@ -75,6 +85,7 @@ function fixture(t, unavailable = new Set(), pages = new Map()) {
 		ensureConnected: async () => true,
 		getBaseDirectory: () => '/downloads',
 		getDownloads: () => downloads,
+		notify: (...args) => notifications.push(args),
 		prepareFolders: async () => ({}),
 		readPlayer: async () => ({ sources: [{ url: 'https://cdn.example.test/file.m3u8', height: 720 }] }),
 		queueEpisode: async (payload) => {
@@ -97,7 +108,8 @@ function fixture(t, unavailable = new Set(), pages = new Map()) {
 		assert.fail('Batch did not finish');
 	};
 	t.after(() => assert.deepEqual([...tabs.keys()], [1]));
-	return { submit, finished, screened, queued, batch, local };
+	return { submit, finished, screened, queued, batch, local, downloads, notifications,
+		nextMinute: () => { now += 61_000; batch.wake(); } };
 }
 
 test('all episodes reuse the open episode and retry failed episodes without queuing the active job twice', async (t) => {
@@ -158,4 +170,61 @@ test('tries an alternate server when the default has no usable formats and retai
 	assert.equal(queued[0].pageUrl, first + '/ep-1');
 	assert.equal(result.episodes[1].outcome, 'unavailable');
 	assert.match(result.episodes[1].error, /only exposed provider pages/);
+});
+
+test('waits for the whole round, refreshes only failed episodes, and reports after ten attempts', async (t) => {
+	const failedEpisode = first + '/ep-1';
+	let resolved = 0;
+	const pages = new Map([[failedEpisode, () => ({
+		files: [{ url: `https://cdn.example.test/720.mp4?attempt=${++resolved}`, label: '720p' }]
+	})]]);
+	const { submit, batch, finished, queued, downloads, notifications, nextMinute } = fixture(t, new Set(), pages);
+	const until = async (probe) => {
+		for (let i = 0; i < 100; i++) {
+			const result = await probe();
+			if (result) return result;
+			await new Promise((resolve) => setTimeout(resolve, 5));
+		}
+		assert.fail('Batch did not reach the expected state');
+	};
+	await submit(false);
+	await finished();
+	try {
+		for (let attempt = 1; attempt <= 10; attempt++) {
+			const id = String(attempt === 1 ? 1 : attempt + 1);
+			downloads[id] = { status: 'error', error: 'The download stopped before it finished.' };
+			assert.equal(await batch.downloadChanged(id, 'HTTP 429: Too Many Requests'), true);
+			if (attempt === 1) {
+				nextMinute();
+				await new Promise((resolve) => setTimeout(resolve, 20));
+				assert.equal(queued.length, 2);
+				assert.equal((await batch.groups())[0].retryPending, false);
+				downloads[2] = { status: 'completed' };
+				await batch.downloadChanged('2');
+			}
+			if (attempt < 10) {
+				await until(async () => (await batch.groups())[0].retryPending);
+				nextMinute();
+				await until(() => queued.length === attempt + 2);
+				await finished();
+			}
+		}
+		const final = await until(async () => {
+			const [group] = await batch.groups();
+			return group.settled && group;
+		});
+		assert.equal(final.episodes[0].attempts, 10);
+		assert.match(final.episodes[0].error, /HTTP 429/);
+		assert.match(final.episodes[0].advice, /Wait for the provider/);
+		assert.equal(final.episodes[1].attempts, 1);
+		assert.equal(queued.filter(({ pageUrl }) => pageUrl === open).length, 1);
+		assert.equal(new Set(queued.filter(({ pageUrl }) => pageUrl === failedEpisode).map(({ directUrl }) => directUrl)).size, 10);
+		nextMinute();
+		await new Promise((resolve) => setTimeout(resolve, 20));
+		assert.equal(queued.length, 11);
+		assert.equal(notifications.length, 1);
+		assert.match(notifications[0][2], /HTTP 429.+Wait for the provider/);
+	} finally {
+		await finished();
+	}
 });

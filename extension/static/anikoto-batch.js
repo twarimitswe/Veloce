@@ -2,7 +2,18 @@
 	const storageKey = 'veloce_anikoto_batch';
 	const historyKey = storageKey + '-history';
 	const alarmName = 'veloce-anikoto-batch';
+	const maxAttempts = 10;
 	const modeKey = (id) => storageKey + '-mode-' + id;
+	const failureKey = (id) => storageKey + '-failure-' + id;
+
+	function mitigation(error = '') {
+		if (/disk|space|permission|write|save folder/i.test(error)) return 'Free disk space or choose a writable save folder, then retry.';
+		if (/quality|resolution|verified/i.test(error)) return 'Open the episode and choose Automatic or a lower quality.';
+		if (/browser|provider page|encrypted/i.test(error)) return 'Open the episode and use the provider’s download option if available.';
+		if (/429|503|rate.limit|throttl/i.test(error)) return 'Wait for the provider to recover before retrying.';
+		if (/connection|timed?\s*out|no new data|network/i.test(error)) return 'Check your connection and confirm the episode plays before retrying.';
+		return 'Open the episode, check that it plays, then switch servers or retry with a fresh link.';
+	}
 
 	function watchUrl(value) {
 		if (typeof value !== 'string') return null;
@@ -164,13 +175,18 @@
 		});
 	}
 
-	globalThis.__veloceCreateAnikotoBatch = ({ api, ensureConnected, getBaseDirectory, prepareFolders, queueEpisode, readPlayer, notify, getDownloads, controlDownload, publishGroups, trace }) => {
+	globalThis.__veloceCreateAnikotoBatch = ({ api, ensureConnected, historyReady = () => true, getBaseDirectory, prepareFolders, queueEpisode, readPlayer, notify, getDownloads, controlDownload, publishGroups, trace }) => {
 		let running = false;
 		let rerun = false;
 		let tabId;
 		let starting = false;
+		let reviewing = false;
 		let publishRevision = 0;
 		const reviewKey = (id) => `${storageKey}-review-${id}`;
+
+		async function ensureAlarm() {
+			if (!await api.alarms.get(alarmName)) await api.alarms.create(alarmName, { periodInMinutes: 1 });
+		}
 
 		async function navigate(targetId, url) {
 			await new Promise((resolve, reject) => {
@@ -297,7 +313,8 @@
 			return { seasons: ordered, missingSeasons };
 		}
 
-		async function resolveEpisode(episode, sourceTab, debug) {
+		async function resolveEpisode(episode, sourceTab, debug, fresh) {
+			if (fresh) sourceTab = undefined;
 			const source = sourceTab == null ? null : await api.tabs.get(sourceTab).catch(() => null);
 			const currentEpisode = watchUrl(source?.url) === episode.url;
 			if (!currentEpisode) {
@@ -306,7 +323,7 @@
 					await api.storage.session.set({ [storageKey]: tabId });
 				}
 				sourceTab = tabId;
-				if (watchUrl((await api.tabs.get(tabId)).url) !== episode.url) {
+				if (fresh || watchUrl((await api.tabs.get(tabId)).url) !== episode.url) {
 					await navigate(tabId, episode.url);
 				}
 			}
@@ -382,13 +399,15 @@
 
 		async function advance(batch) {
 			const episode = batch.episodes[batch.index];
-			const saved = getDownloads()[episode.jobId];
-			if (episode.outcome === 'existing' || (saved && ['completed', 'downloading', 'queued'].includes(saved.status))) {
+			const jobs = getDownloads();
+			const saved = jobs[episode.jobId];
+			if (episode.outcome === 'existing' || (saved && ['completed', 'downloading', 'queued', 'paused'].includes(saved.status)) ||
+				(batch.retryRound && (!needsEpisodeRetry(episode, jobs) || attempts(episode) >= maxAttempts))) {
 				batch.index++;
 				return;
 			}
 			if (batch.debug) trace('Resolving batch episode', { batch: batch.id, episode: episodeNumber(episode.url) });
-			const { payload, error } = await resolveEpisode(episode, batch.sourceTab, batch.debug).catch((error) => {
+			const { payload, error } = await resolveEpisode(episode, batch.sourceTab, batch.debug, batch.retryRound).catch((error) => {
 				if (batch.debug) trace('Batch episode could not load', { episode: episodeNumber(episode.url), error: error.message });
 				return { error: 'Veloce could not read this Anikoto episode page.' };
 			});
@@ -398,6 +417,7 @@
 				batch: batch.id, id: result?.id, result: result?.id ? 'accepted' : result?.error ? 'rejected' : result
 			});
 			if (result === 'offline') return false;
+			episode.attempts = attempts(episode) + 1;
 			episode.error = error || result?.error;
 			if (result?.id) {
 				episode.jobId = result.id;
@@ -418,13 +438,29 @@
 		}
 
 		async function run() {
-			if (running) return;
+			if (running || starting) return;
 			running = true;
 			try {
-				const [{ current: batch, history }, session] = await Promise.all([
+				const [{ current, history }, session] = await Promise.all([
 					storedGroups(), api.storage.session.get(storageKey)
 				]);
-				if (!batch || batch.finished) return;
+				if (current?.id && current.autoRetry === undefined && !current.hidden &&
+					(!current.finished || current.episodes.some(({ jobId }) => ['queued', 'downloading'].includes(getDownloads()[jobId]?.status)))) {
+					current.autoRetry = true;
+					await api.storage.local.set({ [storageKey]: current });
+					await api.alarms.create(alarmName, { periodInMinutes: 1 });
+				}
+				let batch = current && !current.finished ? current : undefined;
+				if (!batch) {
+					reviewing = true;
+					try {
+						batch = await selectRetryRound(current, history);
+					} finally {
+						reviewing = false;
+					}
+				}
+				if (!batch) return;
+				if (batch.autoRetry) await ensureAlarm();
 				keepExistingEpisodeJobs(batch, history);
 				tabId = session[storageKey];
 				if (tabId != null && !(await api.tabs.get(tabId).catch(() => null))) tabId = undefined;
@@ -456,17 +492,17 @@
 					await api.storage.local.set({ [storageKey]: batch });
 				}
 				if (await mode(batch.id) === 'paused') {
-					await api.alarms.clear(alarmName);
 					return;
 				}
 				const errors = batch.unavailable.length + batch.missingSeasons;
 				if (!batch.id) notify(alarmName, batch.cancelled ? 'Anikoto batch stopped' : 'Anikoto episodes prepared',
 					`${batch.queued} queued, ${batch.existing} already queued or downloaded, ${errors} unavailable.`);
-				await api.alarms.clear(alarmName);
 				await api.storage.session.remove(storageKey);
 				if (tabId != null) await api.tabs.remove(tabId).catch(() => {});
 				tabId = undefined;
 				await api.storage.local.set({ [storageKey]: { ...batch, finished: true } });
+				if (batch.autoRetry) rerun = true;
+				else await api.alarms.clear(alarmName);
 			} finally {
 				running = false;
 				if (rerun) {
@@ -513,7 +549,72 @@
 		}
 
 		function needsEpisodeRetry(episode, jobs) {
-			return episode.outcome === 'unavailable' || jobs[episode.jobId]?.status === 'error';
+			const status = jobs[episode.jobId]?.status;
+			return status === 'error' || (!status && episode.outcome === 'unavailable');
+		}
+
+		function attempts(episode) {
+			return episode.attempts ?? Number(Boolean(episode.jobId || episode.outcome));
+		}
+
+		async function selectRetryRound(current, history) {
+			const batches = [current, ...history].filter((batch) => batch?.id && batch.autoRetry && !batch.settled && !batch.cancelled && !batch.hidden);
+			if (!batches.length) {
+				await api.alarms.clear(alarmName);
+				return;
+			}
+			await ensureAlarm();
+			if (!await historyReady() || !await ensureConnected()) return;
+			const jobs = getDownloads();
+			for (const batch of batches) {
+				const state = await mode(batch.id);
+				if (state === 'stopped') {
+					batch.settled = true;
+					await api.storage.local.set(batch === current ? { [storageKey]: batch } : { [historyKey]: history });
+					continue;
+				}
+				if (state !== 'running') continue;
+				if (batch.episodes.some(({ jobId }) => ['queued', 'downloading', 'paused'].includes(jobs[jobId]?.status))) continue;
+				const failed = batch.episodes.filter((episode) => needsEpisodeRetry(episode, jobs));
+				const failureKeys = failed.flatMap(({ jobId, outcome }) => jobId && outcome !== 'unavailable' ? [failureKey(jobId)] : []);
+				const retained = failureKeys.length ? await api.storage.local.get(failureKeys) : {};
+				for (const episode of failed) {
+					if (episode.outcome !== 'unavailable') {
+						episode.error = retained[failureKey(episode.jobId)] || jobs[episode.jobId]?.error || episode.error;
+					}
+				}
+				const retryable = failed.filter((episode) => attempts(episode) < maxAttempts);
+				if (retryable.length) {
+					if (!batch.retryAt) {
+						const highest = Math.max(...retryable.map(attempts));
+						batch.retryAt = Date.now() + Math.min(60_000, 15_000 * 2 ** (highest - 1));
+						await api.storage.local.set(batch === current ? { [storageKey]: batch } : { [historyKey]: history });
+					} else if (Date.now() >= batch.retryAt && !starting) {
+						batch.index = 0;
+						batch.finished = false;
+						batch.retryRound = true;
+						batch.retryAt = undefined;
+						batch.unavailable = [];
+						const rest = history.filter(({ id }) => id !== batch.id);
+						await api.storage.local.set({
+							[storageKey]: batch,
+							[historyKey]: batch !== current && current?.id ? [current, ...rest] : rest
+						});
+						return batch;
+					}
+					continue;
+				}
+				batch.settled = true;
+				await api.storage.local.set(batch === current ? { [storageKey]: batch } : { [historyKey]: history });
+				const missing = batch.episodes.filter((episode) => episode.outcome !== 'existing' && jobs[episode.jobId]?.status !== 'completed');
+				if (missing.length) {
+					const sample = missing[0];
+					const reason = sample.error?.split('\n')[0].slice(0, 100) || 'No finished file was recorded.';
+					notify?.(`${alarmName}-${batch.id}`, 'Anikoto episodes need attention',
+						`${missing.length} episode${missing.length === 1 ? '' : 's'} still unavailable. Episode ${episodeNumber(sample.url)}: ${reason} ${mitigation(sample.error)}`);
+				}
+			}
+			if (batches.every((batch) => batch.settled)) await api.alarms.clear(alarmName);
 		}
 
 		function identifyLegacy(batch) {
@@ -555,9 +656,11 @@
 				if (!hidden && group.length > 1) keepExistingEpisodeJobs(batch, group);
 				return {
 					id: batch.id, title: batch.title, sourceUrl: batch.page, queuedAt: batch.queuedAt, mode: modes[modeKey(batch.id)] || 'running',
-					finished: batch.finished === true, hidden,
+					finished: batch.finished === true, hidden, settled: batch.settled === true,
+					retryPending: Boolean(batch.retryAt || (batch.retryRound && !batch.finished)),
 					episodes: batch.episodes.map((episode) => ({
-						title: trackTitle(episode), sourceUrl: episode.url, jobId: episode.jobId, outcome: episode.outcome, error: episode.error
+						title: trackTitle(episode), sourceUrl: episode.url, jobId: episode.jobId, outcome: episode.outcome, error: episode.error,
+						attempts: attempts(episode), advice: batch.settled ? mitigation(episode.error) : undefined
 					}))
 				};
 			});
@@ -597,6 +700,13 @@
 					}
 					batch.index = 0;
 					batch.finished = false;
+					batch.autoRetry = true;
+					batch.settled = false;
+					batch.retryAt = undefined;
+					batch.retryRound = true;
+					for (const episode of batch.episodes) {
+						if (needsEpisodeRetry(episode, jobs)) episode.attempts = 0;
+					}
 					batch.unavailable = [];
 					await api.storage.local.set({
 						[storageKey]: batch,
@@ -638,6 +748,21 @@
 			wake,
 			groups,
 			controlGroup,
+			async downloadChanged(id, error) {
+				if (!error) {
+					void api.storage.local.remove(failureKey(id)).catch(() => {});
+					wake();
+					return;
+				}
+				const { current, history } = await storedGroups();
+				const owner = [current, ...history].find((batch) =>
+					batch?.autoRetry && !batch.settled && batch.episodes.some((episode) => episode.jobId === id));
+				if (owner) {
+					await api.storage.local.set({ [failureKey(id)]: error.replace(/https?:\/\/\S+/gi, '(source link)').slice(0, 300) });
+					wake();
+				}
+				return Boolean(owner);
+			},
 			singleFolder(title, tabUrl) {
 				const season = safeFolder(typeof title === 'string' && title.trim()
 					? title : seasonUrl(tabUrl)?.split('/').at(-1));
@@ -693,7 +818,7 @@
 				return plan;
 			},
 			async confirm(tabId, tabUrl, planId, startHere, requestedQuality, baseDirectory, debug) {
-				if (starting) return { error: 'An Anikoto batch is already being prepared.' };
+				if (starting || reviewing) return { error: 'An Anikoto batch is already being prepared.' };
 				starting = true;
 				try {
 					const { current: previous, history } = await storedGroups();
@@ -726,7 +851,10 @@
 					const existing = [previous, ...history].find((batch) => batch?.id && !batch.hidden && batchKey(batch.episodes) === selection);
 					if (existing && await mode(existing.id) !== 'stopped') {
 						const jobs = getDownloads();
-						const retrying = existing.finished && existing.episodes.some((episode) => needsEpisodeRetry(episode, jobs));
+						const failed = existing.episodes.filter((episode) => needsEpisodeRetry(episode, jobs));
+						const waitingForRetry = existing.autoRetry && !existing.settled &&
+							failed.some((episode) => attempts(episode) < maxAttempts) && failed.every((episode) => episode.quality === quality);
+						const retrying = existing.finished && !waitingForRetry && failed.length > 0;
 						if (retrying && !await controlGroup(existing.id, 'RESUME_DOWNLOAD', undefined, { tabId, debug, quality })) {
 							return { error: 'Could not retry the unavailable episodes.' };
 						}
@@ -742,7 +870,7 @@
 						[storageKey]: {
 							id: 'anikoto-' + plan.id, title: plan.allSeasons ? plan.series + ' · Seasons' : plan.title + ' · Episodes',
 							page: plan.page, sourceTab: tabId, queuedAt: Date.now(), debug,
-							episodes, index: 0, queued: 0, existing: 0, unavailable: [], missingSeasons: plan.missingSeasons
+							episodes, index: 0, queued: 0, existing: 0, unavailable: [], missingSeasons: plan.missingSeasons, autoRetry: true
 						},
 						[historyKey]: previous?.id ? [previous, ...history] : history
 					});
@@ -752,10 +880,12 @@
 					return { ok: true, count: episodes.length };
 				} finally {
 					starting = false;
+					wake();
 				}
 			},
 			async stop() {
 				const batch = (await api.storage.local.get(storageKey))[storageKey];
+				if (batch?.id) return controlGroup(batch.id, 'CANCEL_DOWNLOAD');
 				if (batch && !batch.finished) await api.storage.local.set({ [storageKey]: { ...batch, cancelled: true } });
 				wake();
 			}
