@@ -90,6 +90,9 @@
 			case 'DOWNLOAD_ACK':
 				upsert(data.downloadId, { fileName: data.fileName, status: data.status ?? 'queued' });
 				break;
+			case 'DOWNLOAD_STARTED':
+				upsert(data.downloadId, { status: 'downloading' });
+				break;
 			case 'PROGRESS':
 				upsert(data.downloadId, {
 					status: 'downloading', downloaded: data.downloaded ?? 0, total: data.total ?? 0,

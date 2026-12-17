@@ -548,6 +548,9 @@ function handleWsMessage(data) {
 			if (data.speedBps > 0) finishDriveReview(data.downloadId);
 			upsertDownload(data.downloadId, {
 				status: 'downloading',
+		case 'DOWNLOAD_STARTED':
+			upsertDownload(data.downloadId, { status: 'downloading' });
+			break;
 				activity: data.speedBps > 0 ? undefined : downloads[data.downloadId]?.activity,
 				downloaded: data.downloaded ?? 0,
 				total: data.total ?? 0,
