@@ -365,10 +365,11 @@
   }
 
   async function startDownload(url: string, directUrl: string | null, fileName: string, kind?: string) {
+    const selection = kind === "adaptive" && directUrl && /#veloce-height=\d+$/.test(directUrl) ? directUrl : null;
     try {
       await invoke<string>("start_download", {
-        url,
-        directUrl: kind === "manifest" ? null : directUrl,
+        url: selection || url,
+        directUrl: kind === "manifest" || kind === "adaptive" ? null : directUrl,
         fileName: fileName || "download",
         referer: kind === "progressive" && directUrl ? url : null,
       });
