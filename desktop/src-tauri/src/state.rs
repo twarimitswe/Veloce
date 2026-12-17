@@ -403,6 +403,7 @@ impl AppState {
             }
             "cancelled" => self.ws_clients.broadcast_removed(id),
             "paused" => self.ws_clients.broadcast_paused(id),
+            "downloading" => self.ws_clients.broadcast_started(id),
             _ => {}
         }
     }

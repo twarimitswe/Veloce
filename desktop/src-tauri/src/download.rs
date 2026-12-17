@@ -363,7 +363,7 @@ async fn resolve_download_with_referer(
         }
     }
 
-    if formats::is_manifest_format_url(page_url) {
+    if formats::is_manifest_format_url(page_url) || formats::youtube_height_selection(page_url).is_some() {
         return Ok(ResolvedFetch::Merge);
     }
 
@@ -836,7 +836,6 @@ async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::J
                     .to_string(),
             );
         }
-        let _ = state.db.update_download_status(&download_id, "downloading");
         let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
         {
             let mut flags = state.cancellation_flags.lock().unwrap();
@@ -871,8 +870,17 @@ async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::J
                 let percent = (100.0 * progress.downloaded as f64 / progress.total.max(1) as f64).min(99.9);
                 progress_state.emit_progress(&progress_id, progress.downloaded, progress.total, progress.speed_bps, progress.eta_secs, percent);
             };
-            let on_progress = embedded_stream.then_some(&publish as &(dyn Fn(ytdlp::StreamProgress) + Sync));
-            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, on_progress, &cancel_flag)
+            let on_progress = Some(&publish as &(dyn Fn(ytdlp::StreamProgress) + Sync));
+            let on_start = || {
+                let started = progress_state.db.start_queued_download(&progress_id)
+                    .map_err(|error| error.to_string())?;
+                if !started || cancel_flag.load(Ordering::SeqCst) {
+                    return Err("cancelled".into());
+                }
+                progress_state.runtime_handle.block_on(progress_state.emit_status(&progress_id, "downloading", None));
+                Ok(())
+            };
+            ytdlp::download_merged_to_file(&page_url, &save_path, manifest, stream_referer, &on_start, on_progress, &cancel_flag)
         })
         .await
         .map_err(|e| format!("yt-dlp merge task failed: {e}"))?;
@@ -881,7 +889,9 @@ async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::J
             let mut flags = state.cancellation_flags.lock().unwrap();
             flags.remove(&id);
         }
-        if state.db.get_download(&id).ok().flatten().is_some_and(|row| row.status == "paused") {
+        if result.is_err()
+            && state.db.get_download(&id).ok().flatten().is_some_and(|row| row.status == "paused")
+        {
             state.scheduler.finish(&id);
             pump_scheduler(state.clone());
             return Ok(());
@@ -901,8 +911,7 @@ async fn start_engine_for_job(state: Arc<AppState>, mut job: crate::scheduler::J
                 Ok(())
             }
             Err(e) if e == "cancelled" => {
-                let _ = std::fs::remove_file(&save_path_str);
-                util::remove_resume_sidecars(std::path::Path::new(&save_path_str));
+                crate::stream_files::remove(std::path::Path::new(&save_path_str));
                 let _ = state.db.update_download_status(&id, "cancelled");
                 state.emit_status(&id, "cancelled", None).await;
                 state.remove_active(&id).await;
@@ -1351,12 +1360,15 @@ pub async fn save_blob_download(
 }
 
 pub async fn cancel_download_job(state: &AppState, id: &str) -> Result<(), String> {
-    {
+    let stopping_merge = {
         let flags = state.cancellation_flags.lock().unwrap();
         if let Some(flag) = flags.get(id) {
             flag.store(true, Ordering::SeqCst);
+            true
+        } else {
+            false
         }
-    }
+    };
     {
         let mut engines = state.active_engines.lock().unwrap();
         if let Some(engine) = engines.get_mut(id) {
@@ -1364,6 +1376,11 @@ pub async fn cancel_download_job(state: &AppState, id: &str) -> Result<(), Strin
         }
     }
     let _ = state.db.update_download_status(id, "cancelled");
+    if !stopping_merge {
+        if let Ok(Some(row)) = state.db.get_download(id) {
+            crate::stream_files::remove(std::path::Path::new(&row.save_path));
+        }
+    }
     state.scheduler.finish(id);
     state.emit_status(id, "cancelled", None).await;
     state.ws_clients.broadcast_removed(id);

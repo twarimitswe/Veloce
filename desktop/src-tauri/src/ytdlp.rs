@@ -1,7 +1,7 @@
 use once_cell::sync::Lazy;
 use serde_json;
 use std::io::{BufRead, BufReader, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -67,11 +67,14 @@ fn ensure_ytdlp() -> Result<PathBuf, String> {
     crate::util::ytdlp_binary().ok_or_else(ytdlp_missing_err)
 }
 
-fn with_ytdlp_slot<F, R>(f: F) -> R
+fn with_ytdlp_slot<F, R>(cancel: Option<&AtomicBool>, f: F) -> Result<R, String>
 where
-    F: FnOnce() -> R,
+    F: FnOnce() -> Result<R, String>,
 {
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("yt-dlp cancelled".into());
+        }
         {
             let mut slots = YTDLP_SLOTS.lock().unwrap();
             if *slots < YTDLP_MAX_CONCURRENT {
@@ -181,6 +184,7 @@ fn collect_process_output(
     timeout: Duration,
     cancel: Option<&AtomicBool>,
     stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
+    adaptive_stream: bool,
 ) -> Result<String, String> {
     let stdout = child.stdout.take().expect("yt-dlp stdout is piped");
     let stderr = child.stderr.take().expect("yt-dlp stderr is piped");
@@ -194,20 +198,42 @@ fn collect_process_output(
             let Some(callback) = stream_progress else {
                 return read_process_output(stdout, YTDLP_MAX_STDOUT_BYTES);
             };
-            let mut last_downloaded = 0;
+            let mut last_downloaded = None;
             for line in BufReader::new(stdout).lines() {
                 let line = line.map_err(|error| error.to_string())?;
+                if adaptive_stream {
+                    crate::stream_workers::record_message(&line);
+                }
                 let Some(progress) = parse_stream_progress(&line) else { continue; };
-                if progress.downloaded < last_downloaded { continue; }
-                if progress.downloaded > last_downloaded {
+                if progress.downloaded < last_downloaded.unwrap_or(0) { continue; }
+                let delta = progress.downloaded - last_downloaded.unwrap_or(progress.downloaded);
+                if last_downloaded.is_none() || delta > 0 {
                     *activity_ref.lock().unwrap() = Instant::now();
                 }
-                last_downloaded = progress.downloaded;
+                if adaptive_stream {
+                    crate::stream_workers::record_bytes(delta);
+                }
+                last_downloaded = Some(progress.downloaded);
                 callback(progress);
             }
             Ok(Vec::new())
         });
-        let errors = scope.spawn(move || read_process_output(stderr, YTDLP_MAX_STDERR_BYTES));
+        let errors = scope.spawn(move || {
+            if !adaptive_stream {
+                return read_process_output(stderr, YTDLP_MAX_STDERR_BYTES);
+            }
+            let mut reader = BufReader::new(stderr.take(YTDLP_MAX_STDERR_BYTES + 1));
+            let mut bytes = Vec::new();
+            let mut start = 0;
+            while reader.read_until(b'\n', &mut bytes).map_err(|error| error.to_string())? > 0 {
+                crate::stream_workers::record_message(&String::from_utf8_lossy(&bytes[start..]));
+                start = bytes.len();
+            }
+            if bytes.len() as u64 > YTDLP_MAX_STDERR_BYTES {
+                return Err("yt-dlp output exceeded the size limit".into());
+            }
+            Ok(bytes)
+        });
         let start = Instant::now();
         let result = loop {
             if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
@@ -245,7 +271,7 @@ fn execute_ytdlp(
     timeout_secs: u64,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, String> {
-    execute_ytdlp_with_progress(args, timeout_secs, cancel, None)
+    with_ytdlp_slot(cancel, || execute_ytdlp_with_progress(args, timeout_secs, cancel, None, false))
 }
 
 fn execute_ytdlp_with_progress(
@@ -253,24 +279,20 @@ fn execute_ytdlp_with_progress(
     timeout_secs: u64,
     cancel: Option<&AtomicBool>,
     stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
+    adaptive_stream: bool,
 ) -> Result<String, String> {
-    with_ytdlp_slot(|| {
-        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
-            return Err("yt-dlp cancelled".to_string());
-        }
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("yt-dlp cancelled".into());
+    }
 
-        let bin = ensure_ytdlp()?;
-        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-        let mut cmd = Command::new(&bin);
-        cmd.args(&arg_refs)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+    let child = Command::new(ensure_ytdlp()?)
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("Failed to spawn yt-dlp: {e}"))?;
 
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("Failed to spawn yt-dlp: {}", e))?;
-        collect_process_output(child, Duration::from_secs(timeout_secs), cancel, stream_progress)
-    })
+    collect_process_output(child, Duration::from_secs(timeout_secs), cancel, stream_progress, adaptive_stream)
 }
 
 fn try_attempt(url: &str, attempt: &YtAttempt, cancel: Option<&AtomicBool>) -> Result<Vec<MediaFormat>, String> {
@@ -545,87 +567,65 @@ pub fn finalize_instagram_picker(formats: Vec<MediaFormat>) -> Vec<MediaFormat> 
 /// `-J` pass so the extension can pass `directUrl` and skip that second extract.
 /// When only DASH split A/V exists, offer adaptive Best (empty url) for yt-dlp+ffmpeg merge.
 /// Never falls back to video-only — those downloads have no sound.
-pub fn finalize_combined_av_picker(formats: Vec<MediaFormat>, source: &str) -> Vec<MediaFormat> {
-    let mut combined: Vec<MediaFormat> = formats
-        .iter()
-        .filter(|f| is_combined_av_label(&f.label) && !is_instagram_silent_dash_url(&f.url))
-        .cloned()
-        .collect();
+pub fn finalize_youtube_picker(formats: Vec<MediaFormat>, page_url: &str) -> Vec<MediaFormat> {
+    use std::collections::{BTreeMap, HashSet};
 
-    combined.sort_by(|a, b| {
-        let hb = parse_height(&b.label);
-        let ha = parse_height(&a.label);
-        hb.cmp(&ha).then(b.filesize.unwrap_or(0).cmp(&a.filesize.unwrap_or(0)))
-    });
-
-    if !combined.is_empty() {
-        let title_stem = combined
-            .first()
-            .map(|f| f.label.split(" — ").next().unwrap_or("video").to_string())
-            .unwrap_or_else(|| "video".to_string());
-
-        let best_url = combined
-            .first()
-            .map(|f| f.url.clone())
-            .unwrap_or_default();
-        let best_ext = combined
-            .first()
-            .map(|f| f.ext.clone())
-            .unwrap_or_else(|| ".mp4".to_string());
-        let best_size = combined.first().and_then(|f| f.filesize);
-
-        let best = MediaFormat {
-            id: "best".to_string(),
-            label: format!("{title_stem} — Best"),
-            url: best_url,
-            ext: best_ext,
-            filesize: best_size,
-            file_name: None,
-            source: Some(source.to_string()),
-            kind: Some("progressive".to_string()),
-        };
-
-        let mut out = vec![best];
-        out.extend(combined.into_iter().take(23));
-        return out;
+    let title = formats.first().map(|f| f.label.split(" — ").next().unwrap_or("video"))
+        .unwrap_or("video").to_owned();
+    let height = |f: &MediaFormat| parse_height(f.label.rsplit(" — ").next().unwrap_or(""));
+    let mut video_sizes = BTreeMap::<u32, u64>::new();
+    let mut audio_size = 0;
+    let mut combined_heights = HashSet::new();
+    let mut visuals = Vec::new();
+    let mut audio = BTreeMap::<String, MediaFormat>::new();
+    let mut has_audio = false;
+    let mut has_video = false;
+    for mut format in formats {
+        format.source = Some("youtube".into());
+        let label = format.label.to_lowercase();
+        if label.contains("audio only") {
+            has_audio = true;
+            audio_size = audio_size.max(format.filesize.unwrap_or(0));
+            if format.kind.as_deref() != Some("manifest") && !format.url.is_empty()
+                && audio.get(&format.ext).is_none_or(|f| f.filesize <= format.filesize)
+            {
+                audio.insert(format.ext.clone(), format);
+            }
+        } else if label.contains("video only") || is_instagram_silent_dash_url(&format.url) {
+            has_video = true;
+            let size = video_sizes.entry(height(&format)).or_default();
+            *size = (*size).max(format.filesize.unwrap_or(0));
+        } else if is_combined_av_label(&format.label) {
+            combined_heights.insert(height(&format));
+            visuals.push(format);
+        }
     }
-
-    if has_separate_av_pair(&formats) {
-        let title_stem = formats
-            .iter()
-            .find_map(|f| {
-                let stem = f.label.split(" — ").next().unwrap_or("").trim();
-                if stem.is_empty() {
-                    None
-                } else {
-                    Some(stem.to_string())
-                }
-            })
-            .unwrap_or_else(|| "video".to_string());
-        return vec![MediaFormat {
-            id: "best".to_string(),
-            label: format!("{title_stem} — Best"),
-            url: String::new(),
-            ext: ".mp4".to_string(),
-            filesize: None,
-            file_name: None,
-            source: Some(source.to_string()),
-            kind: Some("adaptive".to_string()),
-        }];
+    let adaptive = |id, label, url| MediaFormat {
+        id, label, url, ext: ".mp4".into(), filesize: None, file_name: None,
+        source: Some("youtube".into()), kind: Some("adaptive".into()),
+    };
+    if has_audio && !page_url.is_empty() {
+        visuals.extend(video_sizes.into_iter()
+            .filter(|(height, _)| *height > 0 && !combined_heights.contains(height))
+            .map(|(height, size)| MediaFormat {
+                filesize: (size > 0 && audio_size > 0).then(|| size.saturating_add(audio_size)),
+                ..adaptive(
+                    format!("height-{height}"),
+                    format!("{title} — {height}p MP4"),
+                    format!("{page_url}#veloce-height={height}"),
+                )
+            }));
     }
-
-    Vec::new()
-}
-
-fn has_separate_av_pair(formats: &[MediaFormat]) -> bool {
-    let has_video = formats.iter().any(|f| {
-        let l = f.label.to_lowercase();
-        l.contains("video only") || is_instagram_silent_dash_url(&f.url)
-    });
-    let has_audio = formats
-        .iter()
-        .any(|f| f.label.to_lowercase().contains("audio only"));
-    has_video && has_audio
+    visuals.sort_by_key(|format| std::cmp::Reverse((height(format), format.filesize)));
+    let best_label = format!("{title} — Best");
+    let best = if let Some(top) = visuals.first() {
+        Some(MediaFormat { id: "best".into(), label: best_label, ..top.clone() })
+    } else if has_video && has_audio {
+        Some(adaptive("best".into(), best_label, String::new()))
+    } else {
+        None
+    };
+    best.into_iter().chain(visuals).chain(audio.into_values()).collect()
 }
 
 fn is_combined_av_label(label: &str) -> bool {
@@ -638,24 +638,14 @@ fn is_combined_av_label(label: &str) -> bool {
 }
 
 /// YouTube picker wrapper — same combined A/V logic as Instagram.
-pub fn finalize_youtube_picker(formats: Vec<MediaFormat>) -> Vec<MediaFormat> {
-    finalize_combined_av_picker(formats, "youtube")
-}
-
 fn parse_height(label: &str) -> u32 {
-    if let Some(cap) = regex::Regex::new(r"(\d{3,4})x(\d{3,4})")
-        .ok()
-        .and_then(|re| re.captures(label))
-    {
-        return cap.get(2).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-    }
-    if let Some(cap) = regex::Regex::new(r"(\d{3,4})p")
-        .ok()
-        .and_then(|re| re.captures(label))
-    {
-        return cap.get(1).and_then(|m| m.as_str().parse().ok()).unwrap_or(0);
-    }
-    0
+    static HEIGHT: Lazy<regex::Regex> = Lazy::new(|| {
+        regex::Regex::new(r"\b\d{2,4}x(\d{2,4})\b|\b(\d{2,4})p\b").expect("resolution pattern")
+    });
+    HEIGHT.captures(label)
+        .and_then(|m| m.get(1).or_else(|| m.get(2)))
+        .and_then(|m| m.as_str().parse().ok())
+        .unwrap_or(0)
 }
 
 /// List available formats for a media URL using yt-dlp -J.
@@ -678,7 +668,7 @@ pub fn list_formats(url: &str, force: bool) -> Result<Vec<MediaFormat>, String> 
     }
 
     Ok(if is_youtube && !formats.is_empty() {
-        finalize_youtube_picker(formats)
+        finalize_youtube_picker(formats, url)
     } else {
         formats
     })
@@ -755,15 +745,25 @@ pub fn extract_url_with_format_cancel(
     Err("Could not extract media URL".to_string())
 }
 
-/// True when `ffmpeg` is available on PATH (needed to mux DASH A+V).
+fn ffmpeg_path() -> Option<PathBuf> {
+    let binary = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+    let dev = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../backend/bin").join(binary);
+    let sibling = std::env::current_exe().ok().map(|exe| exe.with_file_name(binary));
+    [sibling, Some(dev), Some(PathBuf::from(binary))]
+        .into_iter()
+        .flatten()
+        .find(|candidate| {
+            Command::new(candidate)
+                .arg("-version")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        })
+}
+
 pub fn ffmpeg_available() -> bool {
-    Command::new("ffmpeg")
-        .arg("-version")
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    ffmpeg_path().is_some()
 }
 
 /// Download HLS/DASH or merge split media with yt-dlp into `save_path`.
@@ -772,96 +772,131 @@ pub fn download_merged_to_file(
     save_path: &str,
     manifest: bool,
     referer: Option<&str>,
+    on_start: &dyn Fn() -> Result<(), String>,
     stream_progress: Option<&(dyn Fn(StreamProgress) + Sync)>,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    if !ffmpeg_available() {
-        return Err(
-            "FFmpeg is required to assemble this stream. Install FFmpeg and retry."
-                .into(),
-        );
-    }
+    let ffmpeg = ffmpeg_path()
+        .ok_or("FFmpeg is required to assemble this stream. Install FFmpeg and retry.")?;
     let _bin = ensure_ytdlp()?;
-    if let Some(parent) = std::path::Path::new(save_path).parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
+    let save_path = Path::new(save_path);
 
-    let cookie_strategies: &[&[&str]] = if stream_progress.is_some() { &[&[]] } else { &[
+    let public_stream = manifest && crate::formats::mega_play_origin(referer).is_some();
+    let cookie_strategies: &[&[&str]] = if public_stream { &[&[]] } else { &[
         &["--cookies-from-browser", "firefox"],
         &["--cookies-from-browser", "chrome"],
         &["--cookies-from-browser", "chromium"],
         &[],
     ] };
 
-    let selection = stream_progress
-        .and_then(|_| crate::formats::anikoto_hls_selection(page_url));
+    let selection = crate::formats::youtube_height_selection(page_url).or_else(|| {
+        crate::formats::anikoto_hls_selection(page_url).filter(|_| public_stream)
+    });
     let (page_url, format) = match selection {
-        Some((url, height)) => (url, format!("b[height={height}]/bv[height={height}]+ba")),
+        Some((url, height)) => (url, format!("b[height={height}][vcodec!=none][acodec!=none]/bv[height={height}]+ba")),
         None if manifest => (page_url, "bv*+ba/best[vcodec!=none][acodec!=none]/best".into()),
         None => (page_url, "bv*+ba/best[vcodec!=none][acodec!=none]".into()),
     };
-    let mut last_err = String::new();
-    for cookies in cookie_strategies {
-        let mut args: Vec<String> = ytdlp_shared_args()
-            .into_iter()
-            .map(String::from)
-            .collect();
-        for c in *cookies {
-            args.push((*c).into());
+    let public_hls = public_stream
+        && url::Url::parse(page_url)
+            .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".m3u8"));
+    let download = || {
+        let staged = crate::stream_files::prepare(save_path).map_err(|error| error.to_string())?;
+        if cancel.load(Ordering::SeqCst) {
+            return Err("cancelled".into());
         }
-        if let Some(referer) = referer {
-            args.extend(["--referer".into(), referer.into()]);
+        on_start()?;
+        let mut last_err = String::new();
+        let public_first = crate::formats::detect_source(page_url) == crate::formats::MediaSource::YouTube;
+        let mut strategies = cookie_strategies.to_vec();
+        if public_first {
+            strategies.rotate_right(1);
         }
-        if stream_progress.is_some() {
-            args.extend(["--progress", "--newline", "--progress-delta", "1", "--progress-template", STREAM_PROGRESS_TEMPLATE].map(String::from));
-        } else {
-            args.push("--no-progress".into());
-        }
-        args.extend([
-            "-f".into(),
-            format.clone(),
-            "--merge-output-format".into(),
-            "mp4".into(),
-            // Match backend: keep PTS + end on shorter stream (IG DASH ~ms skew).
-            "--postprocessor-args".into(),
-            "Merger:-copyts -shortest".into(),
-            "--fixup".into(),
-            "force".into(),
-            "--no-playlist".into(),
-            "--no-warnings".into(),
-            "--socket-timeout".into(),
-            "20".into(),
-            "--retries".into(),
-            "2".into(),
-            "-o".into(),
-            save_path.to_string(),
-            "--".into(),
-            page_url.to_string(),
-        ]);
+        for cookies in strategies {
+            let mut args: Vec<String> = ytdlp_shared_args()
+                .into_iter()
+                .map(String::from)
+                .collect();
+            for c in cookies {
+                args.push((*c).into());
+            }
+            if ffmpeg.is_absolute() {
+                args.extend(["--ffmpeg-location".into(), ffmpeg.to_string_lossy().into_owned()]);
+            }
+            if let Some(referer) = referer {
+                args.extend(["--referer".into(), referer.into()]);
+            }
+            if stream_progress.is_some() {
+                args.extend(["--progress", "--newline", "--progress-delta", "1", "--progress-template", STREAM_PROGRESS_TEMPLATE].map(String::from));
+            } else {
+                args.push("--no-progress".into());
+            }
+            if public_hls {
+                args.extend([
+                    "--concurrent-fragments", "1", "--fragment-retries", "4",
+                    "--abort-on-unavailable-fragments",
+                    "--retry-sleep", "http:exp=1:16", "--retry-sleep", "fragment:exp=1:16",
+                ].map(String::from));
+            } else {
+                args.push("--no-warnings".into());
+            }
+            args.extend([
+                "-f".into(),
+                format.clone(),
+                "--merge-output-format".into(),
+                "mp4".into(),
+                // Match backend: keep PTS + end on shorter stream (IG DASH ~ms skew).
+                "--postprocessor-args".into(),
+                "Merger+ffmpeg_o:-copyts -shortest -c:a aac".into(),
+                "--fixup".into(),
+                "force".into(),
+                "--no-playlist".into(),
+                "--socket-timeout".into(),
+                "20".into(),
+                "--retries".into(),
+                "2".into(),
+                "-o".into(),
+                staged.to_string_lossy().replace('%', "%%"),
+                "--".into(),
+                page_url.to_string(),
+            ]);
 
-        match execute_ytdlp_with_progress(&args, 180, Some(cancel), stream_progress) {
-            Ok(_) => {
-                if let Ok(meta) = std::fs::metadata(save_path) {
-                    if meta.len() > 0 {
-                        return Ok(());
+            match execute_ytdlp_with_progress(&args, 180, Some(cancel), stream_progress, public_hls) {
+                Ok(_) => {
+                    if std::fs::metadata(&staged).is_ok_and(|meta| meta.is_file() && meta.len() > 0) {
+                        if cancel.load(Ordering::SeqCst) {
+                            return Err("cancelled".into());
+                        }
+                        return crate::stream_files::publish(&staged, save_path)
+                            .map_err(|error| error.to_string());
                     }
+                    last_err = "yt-dlp merge produced an empty file".into();
                 }
-                last_err = "yt-dlp merge produced an empty file".into();
-            }
-            Err(e) => {
-                if cancel.load(Ordering::SeqCst) {
-                    return Err("cancelled".into());
+                Err(e) => {
+                    if cancel.load(Ordering::SeqCst) {
+                        return Err("cancelled".into());
+                    }
+                    last_err = e;
                 }
-                last_err = e;
             }
         }
-    }
 
-    Err(if last_err.is_empty() {
-        "Could not merge video+audio with yt-dlp. Stay logged in (Firefox recommended), install ffmpeg, and retry.".into()
+        Err(if last_err.is_empty() {
+            "Could not merge video+audio with yt-dlp. Stay logged in (Firefox recommended), install ffmpeg, and retry.".into()
+        } else {
+            last_err
+        })
+    };
+    let result = if public_hls {
+        let _worker = crate::stream_workers::acquire(cancel)?;
+        download()
     } else {
-        last_err
-    })
+        with_ytdlp_slot(Some(cancel), download)
+    };
+    if result.is_err() && cancel.load(Ordering::SeqCst) {
+        return Err("cancelled".into());
+    }
+    result
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1028,9 +1063,10 @@ fn parse_formats_single(info: &serde_json::Value) -> Result<Vec<MediaFormat>, St
         let size_str = filesize
             .map(|s| format!(" · {}", crate::util::format_bytes(s)))
             .unwrap_or_default();
+        let quality = info["height"].as_u64().map(|height| format!("{height}p ")).unwrap_or_default();
         let label = match av {
-            AvKind::Both => format!("{safe_title} — {ext}{size_str}"),
-            AvKind::Video => format!("{safe_title} — video only {ext}{size_str}"),
+            AvKind::Both => format!("{safe_title} — {quality}{ext}{size_str}"),
+            AvKind::Video => format!("{safe_title} — {quality}video only {ext}{size_str}"),
             AvKind::Audio => format!("{safe_title} — audio only {ext}{size_str}"),
         };
         formats.push(MediaFormat {
@@ -1065,7 +1101,8 @@ fn parse_formats_single(info: &serde_json::Value) -> Result<Vec<MediaFormat>, St
             let Some(av) = av_from_codecs(f.get("vcodec"), f.get("acodec"), format_url) else {
                 continue;
             };
-            let resolution = f["resolution"].as_str().unwrap_or("");
+            let height_label = f["height"].as_u64().map(|height| format!("{height}p"));
+            let resolution = height_label.as_deref().or_else(|| f["resolution"].as_str()).unwrap_or("");
             let filesize = f["filesize"]
                 .as_u64()
                 .or_else(|| f["filesize_approx"].as_u64());
@@ -1244,9 +1281,9 @@ mod tests {
         assert!(!ids.contains(&"sb0"));
         // Parse keeps split streams; YouTube picker (finalize) drops them.
         assert!(ids.contains(&"18"));
-        let picked = finalize_youtube_picker(formats);
+        let picked = finalize_youtube_picker(formats, "https://www.youtube.com/watch?v=abcdefghijk");
         assert!(!picked.iter().any(|f| f.label.contains("video only")));
-        assert!(!picked.iter().any(|f| f.label.contains("audio only")));
+        assert!(picked.iter().any(|f| f.label.contains("audio only")));
         assert!(picked.iter().any(|f| f.id == "18" || f.id == "best"));
     }
 
@@ -1327,8 +1364,8 @@ mod tests {
                 kind: Some("progressive".into()),
             },
         ];
-        let out = finalize_combined_av_picker(formats, "youtube");
-        assert_eq!(out.len(), 1);
+        let out = finalize_youtube_picker(formats, "https://www.youtube.com/watch?v=abcdefghijk");
+        assert_eq!(out.len(), 2);
         assert_eq!(out[0].id, "best");
         assert_eq!(out[0].label, "Throwback — Best");
         assert_eq!(out[0].kind.as_deref(), Some("adaptive"));
@@ -1374,14 +1411,14 @@ mod tests {
                 kind: Some("progressive".into()),
             },
         ];
-        let out = finalize_youtube_picker(raw);
+        let out = finalize_youtube_picker(raw, "https://www.youtube.com/watch?v=abcdefghijk");
         assert_eq!(out[0].id, "best");
         assert_eq!(out[0].label, "Song — Best");
-        // Best must carry the top progressive URL so download skips a second yt-dlp.
-        assert_eq!(out[0].url, "https://v.example/p");
+        assert!(out[0].url.ends_with("#veloce-height=1080"));
+        assert!(out.iter().any(|f| f.id == "height-1080"));
         assert!(out.iter().any(|f| f.id == "18"));
         assert!(!out.iter().any(|f| f.id == "137"));
-        assert!(!out.iter().any(|f| f.id == "140"));
+        assert!(out.iter().any(|f| f.id == "140"));
         assert_eq!(out[0].source.as_deref(), Some("youtube"));
     }
 
@@ -1417,7 +1454,7 @@ mod tests {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        let output = collect_process_output(child, Duration::from_secs(5), None, None).unwrap();
+        let output = collect_process_output(child, Duration::from_secs(5), None, None, false).unwrap();
         assert_eq!(output.len(), 131_072);
     }
 
@@ -1513,7 +1550,7 @@ mod tests {
     #[test]
     fn list_formats_applies_youtube_picker_to_fixture_json() {
         let parsed = parse_formats(YOUTUBE_MULTI, "https://www.youtube.com/watch?v=abc").unwrap();
-        let picked = finalize_youtube_picker(parsed);
+        let picked = finalize_youtube_picker(parsed, "https://www.youtube.com/watch?v=abcdefghijk");
         assert!(!picked.is_empty());
         assert_eq!(picked[0].id, "best");
     }

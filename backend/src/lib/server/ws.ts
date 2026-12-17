@@ -10,6 +10,7 @@ import path from 'path';
 import { pathToFileURL } from 'node:url';
 import os from 'os';
 import { statfs, unlink, writeFile, mkdir } from 'fs/promises';
+import { hasStreamFiles, removeStreamFiles } from './streamFiles';
 import { existsSync, statSync } from 'fs';
 import { spawn, execFile } from 'child_process';
 import type { ChildProcess } from 'child_process';
@@ -25,7 +26,7 @@ console.error = (...args) => logWithTime(origError, ...args);
 console.warn = (...args) => logWithTime(origWarn, ...args);
 
 import { extractMediaUrl, extractMediaWithFormat, listFormats, getRecentFormatError, isDirectFileUrl, isManifestFormatUrl, isInstagramMediaPageUrl, startMergedYtDlpDownload, isInstagramSilentDashUrl, removeBestUrlCache, normalizeFormatUrl, probeMediaType, resolveMediafireDownload, isMediafireCdnForPage, MediaFirePageError } from './extractor';
-import { anikotoEpisodeUrl, anikotoHlsSelection, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin, youtubeProgressiveItag } from './formatSources';
+import { anikotoEpisodeUrl, anikotoHlsSelection, detectMediaSource, downloadSourcePage, isSeasonFolderName, megaPlayOrigin, youtubeHeightSelection, youtubeProgressiveItag } from './formatSources';
 import {
 	defaultPlaylistFormatSettings,
 	parsePlaylistFormatSettings,
@@ -234,6 +235,7 @@ async function reserveSavePath(savePath: string): Promise<string> {
 
 async function cleanupFiles(savePath: string) {
 	await unlink(savePath).catch(() => {});
+	await removeStreamFiles(savePath);
 	removeResumeSidecars(savePath);
 }
 
@@ -402,6 +404,17 @@ async function setStatus(id: string, status: DownloadStatus) {
 	await db.update(downloads).set({ status }).where(eq(downloads.id, id));
 }
 
+async function markMergeStarted(id: string, source: string) {
+	if (running.get(id)?.intent !== 'normal') return;
+	const [started] = await db.update(downloads).set({ status: 'downloading' })
+		.where(and(eq(downloads.id, id), eq(downloads.status, 'queued')))
+		.returning({ id: downloads.id });
+	if (started && running.get(id)?.intent === 'normal') {
+		console.log(`[Veloce] Merge download via yt-dlp (${source}) for ${id}`);
+		broadcast({ type: 'DOWNLOAD_STARTED', downloadId: id });
+	}
+}
+
 async function markError(id: string, error: string) {
 	await setStatus(id, 'error');
 	broadcast({ type: 'DOWNLOAD_ERROR', downloadId: id, error });
@@ -545,21 +558,22 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					await markError(id, 'Insufficient disk space');
 					return;
 				}
-				await setStatus(id, 'downloading');
-				console.log(`[Veloce] Merge download via yt-dlp (${source}): ${spec.pageUrl}`);
-				const { proc, promise } = startMergedYtDlpDownload(spec.pageUrl, savePath);
+				const { proc, promise } = startMergedYtDlpDownload(spec.pageUrl, savePath, {
+					onStart: () => markMergeStarted(id, source)
+				});
 				running.set(id, { proc, intent: 'normal' });
 				const result = await promise;
 				const intent = running.get(id)?.intent ?? 'normal';
 				running.delete(id);
 
 				if (intent === 'cancelled' || (intent === 'normal' && !result.ok && result.error === 'cancelled')) {
-					await cleanupFiles(savePath);
+					if (result.ok) await cleanupFiles(savePath);
+					else await removeStreamFiles(savePath);
 					await deleteDownloadRow(id);
 					broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
 					return;
 				}
-				if (intent === 'paused') {
+				if (intent === 'paused' && !result.ok) {
 					await setStatus(id, 'paused');
 					broadcast({ type: 'DOWNLOAD_PAUSED', downloadId: id });
 					return;
@@ -585,7 +599,8 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 			}
 
 			// Prefer a single muxed CDN URL for the range engine (YouTube / others).
-			const muxed = providedManifest ? null : await extractMediaWithFormat(
+			const youtubeSelection = youtubeHeightSelection(spec.pageUrl);
+			const muxed = providedManifest || youtubeSelection ? null : await extractMediaWithFormat(
 				spec.pageUrl,
 				'best[vcodec!=none][acodec!=none]'
 			);
@@ -604,16 +619,15 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 					await markError(id, 'Insufficient disk space');
 					return;
 				}
-				await setStatus(id, 'downloading');
 				const embedOrigin = providedManifest ? megaPlayOrigin(spec.referer) : undefined;
-				const selection = embedOrigin ? anikotoHlsSelection(spec.pageUrl) : undefined;
-				console.log(`[Veloce] Merge download via yt-dlp (${embedOrigin ? 'anikoto' : source}) for ${id}`);
+				const selection = youtubeSelection ?? (embedOrigin ? anikotoHlsSelection(spec.pageUrl) : undefined);
 				let lastProgressWrite = 0;
 				const { proc, promise } = startMergedYtDlpDownload(selection?.url ?? spec.pageUrl, savePath, {
 					manifest: source !== 'youtube',
 					publicStream: Boolean(embedOrigin),
 					height: selection?.height,
 					referer: providedManifest ? embedOrigin || spec.referer : undefined,
+					onStart: () => markMergeStarted(id, embedOrigin ? 'anikoto' : source),
 					onProgress: (progress) => {
 						if (running.get(id)?.intent !== 'normal') return;
 						broadcast({ type: 'PROGRESS', downloadId: id, ...progress }, id);
@@ -631,12 +645,13 @@ async function runDownloadJob(spec: JobSpec): Promise<void> {
 				running.delete(id);
 
 				if (intent === 'cancelled' || (intent === 'normal' && !result.ok && result.error === 'cancelled')) {
-					await cleanupFiles(savePath);
+					if (result.ok) await cleanupFiles(savePath);
+					else await removeStreamFiles(savePath);
 					await deleteDownloadRow(id);
 					broadcast({ type: 'DOWNLOAD_REMOVED', downloadId: id });
 					return;
 				}
-				if (intent === 'paused') {
+				if (intent === 'paused' && !result.ok) {
 					await setStatus(id, 'paused');
 					broadcast({ type: 'DOWNLOAD_PAUSED', downloadId: id });
 					return;
@@ -1211,7 +1226,7 @@ async function reconcileInterrupted() {
 		if (stuck.length === 0) return;
 		for (const row of stuck) {
 			migrateLegacySidecars(row.savePath);
-			// Only auto-resume rows that actually made progress. A row with no
+			// Keep jobs that were still waiting. For interrupted transfers, a row with no
 			// bytes, no partial file and no resume state is likely a job that
 			// fails immediately (dead URL, missing engine, bad cookies) — re-running
 			// it on every coordinator start just re-fails it silently. Surface it
@@ -1219,8 +1234,9 @@ async function reconcileInterrupted() {
 			const madeProgress =
 				(row.downloadedBytes ?? 0) > 0 ||
 				hasResumeState(row.savePath) ||
-				existsSync(row.savePath);
-			if (!madeProgress) {
+				existsSync(row.savePath) ||
+				await hasStreamFiles(row.savePath);
+			if (row.status === 'downloading' && !madeProgress) {
 				await markError(
 					row.id,
 					'Interrupted before any data downloaded — click Retry.'
@@ -1471,7 +1487,7 @@ export function setupWebSocketServer(server: Server) {
 					const requestedUrl = data.payload.url;
 					const sourcePage = anikotoEpisodeUrl(data.payload.pageUrl);
 					const selectedStream = sourcePage && megaPlayOrigin(referer) && anikotoHlsSelection(requestedUrl);
-					const rawUrl = data.payload.playlist || selectedStream
+					const rawUrl = data.payload.playlist || selectedStream || youtubeHeightSelection(requestedUrl)
 						? requestedUrl
 						: normalizeFormatUrl(data.payload.directUrl && referer && requestedUrl === data.payload.directUrl ? referer : requestedUrl);
 
@@ -1648,6 +1664,7 @@ export function setupWebSocketServer(server: Server) {
 						const [row] = await db.select({ status: downloads.status, savePath: downloads.savePath })
 							.from(downloads).where(eq(downloads.id, data.downloadId));
 						if (row && ['queued', 'downloading', 'paused'].includes(row.status)) return;
+						if (row && row.status !== 'completed') await removeStreamFiles(row.savePath);
 						const duplicates = row?.status === 'completed' && row.savePath
 							? await db.select({ id: downloads.id }).from(downloads).where(and(
 								eq(downloads.savePath, row.savePath), eq(downloads.status, 'completed')))

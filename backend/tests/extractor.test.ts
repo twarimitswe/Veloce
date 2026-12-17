@@ -112,20 +112,21 @@ describe('isExtractorDomain', () => {
 });
 
 describe('finalizeFormatsForPicker', () => {
-	it('hides YouTube video-only streams and adds a best row', () => {
+	it('offers progressive, merged high-resolution, and audio-only YouTube rows', () => {
 		const raw: MediaFormat[] = [
-			{ id: '137', label: 'Song — 1920x1080 webm · 200 MB', url: 'https://v.example/v', ext: '.webm', av: 'video' },
+			{ id: '137', label: 'Song — 1920x1080 webm · 200 MB', url: 'https://v.example/v', ext: '.webm', av: 'video', filesize: 200_000_000 },
 			{ id: '18', label: 'Song — 640x360 mp4 · 11 MB', url: 'https://v.example/p', ext: '.mp4', av: 'both' },
-			{ id: '140', label: 'Song — audio only m4a', url: 'https://v.example/a', ext: '.m4a', av: 'audio' }
+			{ id: '140', label: 'Song — audio only m4a', url: 'https://v.example/a', ext: '.m4a', av: 'audio', filesize: 1_000_000 }
 		];
-		const out = finalizeFormatsForPicker(raw, 'youtube');
+		const out = finalizeFormatsForPicker(raw, 'youtube', 'https://www.youtube.com/watch?v=abcdefghijk');
 		expect(out[0]?.id).toBe('best');
 		expect(out[0]?.label).toBe('Song — Best');
-		// Best is seeded from the top progressive URL so download can skip a second yt-dlp.
-		expect(out[0]?.url).toBe('https://v.example/p');
+		expect(out[0]?.url).toBe('https://www.youtube.com/watch?v=abcdefghijk#veloce-height=1080');
+		expect(out.find((f) => f.id === 'height-1080')?.kind).toBe('adaptive');
+		expect(out.find((f) => f.id === 'height-1080')?.filesize).toBe(201_000_000);
 		expect(out.some((f) => f.id === '137')).toBe(false);
 		expect(out.some((f) => f.id === '18')).toBe(true);
-		expect(out.some((f) => f.id === '140')).toBe(false);
+		expect(out.some((f) => f.id === '140')).toBe(true);
 	});
 
 	it('lists Instagram Best + audio only (hides video-only)', () => {
@@ -275,7 +276,7 @@ describe('finalizeFormatsForPicker', () => {
 			],
 			'youtube'
 		);
-		expect(out).toHaveLength(1);
+		expect(out.map((f) => f.id)).toEqual(['best', 'dash-a']);
 		expect(out[0]?.id).toBe('best');
 		expect(out[0]?.kind).toBe('adaptive');
 		expect(out[0]?.url).toBe('');

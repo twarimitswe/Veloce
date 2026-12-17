@@ -222,6 +222,15 @@ impl Database {
         Ok(())
     }
 
+    pub(crate) fn start_queued_download(&self, id: &str) -> Result<bool, rusqlite::Error> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE downloads SET status = 'downloading' WHERE id = ?1 AND status = 'queued'",
+            params![id],
+        )
+        .map(|changed| changed != 0)
+    }
+
     pub fn update_download_url(&self, id: &str, direct_url: &str) -> Result<(), rusqlite::Error> {
         let conn = self.conn.lock().unwrap();
         conn.execute("UPDATE downloads SET direct_url = NULLIF(?1, '') WHERE id = ?2", params![direct_url, id])?;
@@ -625,6 +634,21 @@ fn playlist_row_from_stmt(row: &rusqlite::Row) -> rusqlite::Result<PlaylistJobRo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn acquiring_a_worker_does_not_restart_a_paused_download() {
+        let db = Database::open_in_memory().unwrap();
+        db.upsert_device("extension").unwrap();
+        db.conn.lock().unwrap().execute_batch(
+            "INSERT INTO downloads (id, device_id, url, file_name, save_path, status)
+             VALUES ('job', 'extension', 'https://example.com/clip.m3u8', 'clip.mp4', '/files/clip.mp4', 'queued');"
+        ).unwrap();
+        assert!(db.start_queued_download("job").unwrap());
+        assert_eq!(db.get_download("job").unwrap().unwrap().status, "downloading");
+        db.update_download_status("job", "paused").unwrap();
+        assert!(!db.start_queued_download("job").unwrap());
+        assert_eq!(db.get_download("job").unwrap().unwrap().status, "paused");
+    }
 
     #[test]
     fn settings_update_rolls_back_both_devices_on_failure() {

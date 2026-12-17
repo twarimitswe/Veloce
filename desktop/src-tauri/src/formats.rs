@@ -51,6 +51,19 @@ pub fn is_season_folder_name(value: &str) -> bool {
         && !RESERVED.is_match(value)
 }
 
+pub fn youtube_height_selection(value: &str) -> Option<(&str, u16)> {
+    let (page, fragment) = value.rsplit_once('#')?;
+    let height = fragment.strip_prefix("veloce-height=")?;
+    if detect_source(page) != MediaSource::YouTube
+        || !(2..=4).contains(&height.len())
+        || height.starts_with('0')
+        || !height.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return None;
+    }
+    Some((page, height.parse().ok()?))
+}
+
 pub fn mega_play_origin(referer: Option<&str>) -> Option<String> {
     let url = url::Url::parse(referer?).ok()?;
     (url.scheme() == "https" && url.host_str() == Some("megaplay.buzz") && url.path().starts_with("/stream/"))

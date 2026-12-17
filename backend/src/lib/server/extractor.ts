@@ -1,6 +1,8 @@
 import { spawn, spawnSync, type ChildProcess } from 'child_process';
 import { createRequire } from 'module';
 import fs from 'fs';
+import { prepareStreamFile, publishStreamFile } from './streamFiles';
+import { acquireStreamWorker, backOffStreamWorkers, recordStreamBytes, streamThrottled } from './streamWorkers';
 import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -144,16 +146,28 @@ const ytdlpWaiters: Array<() => void> = [];
 /** Largest yt-dlp stdout we will buffer before killing the child (JSON blowout guard). */
 const YTDLP_MAX_STDOUT_BYTES = 24 * 1024 * 1024;
 
-function acquireYtdlpSlot(): Promise<() => void> {
-	return new Promise<void>((resolve) => {
+function acquireYtdlpSlot(signal?: AbortSignal): Promise<() => void> {
+	return new Promise<void>((resolve, reject) => {
+		if (signal?.aborted) {
+			reject(signal.reason);
+			return;
+		}
 		if (ytdlpActive < YTDLP_MAX_CONCURRENT) {
 			ytdlpActive++;
 			resolve();
 		} else {
-			ytdlpWaiters.push(() => {
+			const acquire = () => {
+				signal?.removeEventListener('abort', abort);
 				ytdlpActive++;
 				resolve();
-			});
+			};
+			const abort = () => {
+				const index = ytdlpWaiters.indexOf(acquire);
+				if (index >= 0) ytdlpWaiters.splice(index, 1);
+				reject(signal?.reason);
+			};
+			ytdlpWaiters.push(acquire);
+			signal?.addEventListener('abort', abort, { once: true });
 		}
 	}).then(() => {
 		let released = false;
@@ -249,7 +263,8 @@ const bestUrlCache = new BoundedMap<string, { url: string; ts: number }>(400);
 /** Prefer Best row; else first format with a usable URL. */
 function seedBestUrlFromFormats(cacheKey: string, formats: MediaFormat[]): void {
 	const seed =
-		formats.find((f) => f.id === 'best' && f.url) || formats.find((f) => !!f.url);
+		formats.find((f) => f.id === 'best' && f.kind === 'progressive' && f.url) ||
+		formats.find((f) => f.kind === 'progressive' && f.av === 'both' && f.url);
 	if (seed?.url) {
 		bestUrlCache.set(cacheKey, { url: seed.url, ts: Date.now() });
 	}
@@ -485,7 +500,7 @@ async function listFormatsUncached(
 	console.log(
 		`[Extractor] listFormats source=${source} raw=${formats.length} force=${opts?.force === true}`
 	);
-	const pickerFormats = finalizeFormatsForPicker(formats, source);
+	const pickerFormats = finalizeFormatsForPicker(formats, source, cacheKey);
 	console.log(
 		`[Extractor] listFormats picker=${pickerFormats.length}`
 	);
@@ -1041,10 +1056,11 @@ function formatsFromInfo(info: Record<string, unknown>, title: string): MediaFor
 		const av = avFromCodecs(info.vcodec, info.acodec, cleanDirect) ?? 'both';
 		const size = (info.filesize || info.filesize_approx) as number | undefined;
 		const sizeStr = size ? ` · ${formatBytes(size)}` : '';
+		const quality = Number.isSafeInteger(info.height) ? `${info.height}p ` : '';
 		const label =
 			av === 'both'
-				? `${safeTitle} — ${directExt}${sizeStr}`.trim()
-				: `${safeTitle} — ${av === 'video' ? 'video only' : 'audio only'} ${directExt}${sizeStr}`.trim();
+				? `${safeTitle} — ${quality}${directExt}${sizeStr}`.trim()
+				: `${safeTitle} — ${quality}${av === 'video' ? 'video only' : 'audio only'} ${directExt}${sizeStr}`.trim();
 		out.push({
 			id: '0',
 			label,
@@ -1065,7 +1081,8 @@ function formatsFromInfo(info: Record<string, unknown>, title: string): MediaFor
 		const av = avFromCodecs(f.vcodec, f.acodec, formatUrl);
 		if (!av) continue;
 
-		const res = f.resolution && f.resolution !== 'audio only' ? String(f.resolution) : '';
+		const res = Number.isSafeInteger(f.height) && av !== 'audio' ? `${f.height}p` :
+			f.resolution && f.resolution !== 'audio only' ? String(f.resolution) : '';
 		const size = (f.filesize || f.filesize_approx) as number | undefined;
 		const sizeStr = size ? ` · ${formatBytes(size)}` : '';
 		const ext = (f.ext as string) || 'mp4';
@@ -1352,9 +1369,9 @@ function dedupeFormats(out: MediaFormat[]): MediaFormat[] {
 }
 
 function parseFormatHeight(label: string): number {
-	const m = label.match(/(\d{3,4})x(\d{3,4})/);
+	const m = label.match(/(\d{2,4})x(\d{2,4})/);
 	if (m) return parseInt(m[2], 10);
-	const p = label.match(/\b(\d{3,4})p\b/i);
+	const p = label.match(/\b(\d{2,4})p\b/i);
 	if (p) return parseInt(p[1], 10);
 	return 0;
 }
@@ -1375,63 +1392,39 @@ function titleStemFromFormats(formats: MediaFormat[]): string {
 	return 'video';
 }
 
-function hasSeparateAvPair(formats: MediaFormat[]): boolean {
-	const hasVideo = formats.some(
-		(f) => f.av === 'video' || /\bvideo only\b/i.test(f.label) || isInstagramSilentDashUrl(f.url)
-	);
-	const hasAudio = formats.some((f) => f.av === 'audio' || /\baudio only\b/i.test(f.label));
-	return hasVideo && hasAudio;
+function youtubePickerFormats(formats: MediaFormat[], pageUrl: string): MediaFormat[] {
+	const audio = formats.filter((f) => f.av === 'audio' || /\baudio only\b/i.test(f.label));
+	const video = formats.filter((f) => f.av === 'video' || /\bvideo only\b/i.test(f.label));
+	const muxed = dedupeFormats(formats.filter(isCombinedAvFormat));
+	const title = titleStemFromFormats(formats);
+	const heightOf = (f: MediaFormat) => parseFormatHeight(f.label.split(' — ').at(-1) ?? '');
+	const known = new Set(muxed.map(heightOf));
+	const audioSize = audio.reduce((size, row) => Math.max(size, row.filesize ?? 0), 0);
+	const videoSizes = new Map<number, number>();
+	for (const row of video) {
+		const height = heightOf(row);
+		if (height > 0 && !known.has(height)) {
+			videoSizes.set(height, Math.max(videoSizes.get(height) ?? 0, row.filesize ?? 0));
+		}
+	}
+	const paired = audio.length && pageUrl ? [...videoSizes].map(([height, size]): MediaFormat => ({
+		id: `height-${height}`, label: `${title} — ${height}p MP4`,
+		url: `${pageUrl}#veloce-height=${height}`, ext: '.mp4',
+		filesize: size && audioSize ? size + audioSize : undefined,
+		source: 'youtube', kind: 'adaptive', av: 'both'
+	})) : [];
+	const visuals = [...muxed, ...paired].sort((a, b) => heightOf(b) - heightOf(a) || (b.filesize ?? 0) - (a.filesize ?? 0));
+	const best = visuals[0] ?? (video.length && audio.length ? {
+		url: '', ext: '.mp4', source: 'youtube', kind: 'adaptive' as const, av: 'both' as const
+	} : undefined);
+	const audioRows = [...new Map(audio.filter((f) => f.kind !== 'manifest' && f.url)
+		.sort((a, b) => (a.filesize ?? 0) - (b.filesize ?? 0))
+		.map((f) => [f.ext, f])).values()];
+	return [...(best ? [{ ...best, id: 'best', label: `${title} — Best` }] : []), ...visuals, ...audioRows];
 }
 
-/** YouTube only: hide silent video-only / audio-only; offer a "Best" row.
- * Instagram stays on the generic picker (pre-b3eb727) — applying this filter
- * emptied the menu when Instagram only returned DASH split streams.
- * When only DASH split A/V exists on YouTube, offer adaptive Best for yt-dlp+ffmpeg merge.
- */
-function combinedAvPickerFormats(formats: MediaFormat[], source: MediaSource): MediaFormat[] {
-	const combined = dedupeFormats(formats.filter(isCombinedAvFormat));
-	combined.sort((a, b) => {
-		const hb = parseFormatHeight(b.label);
-		const ha = parseFormatHeight(a.label);
-		if (hb !== ha) return hb - ha;
-		return (b.filesize ?? 0) - (a.filesize ?? 0);
-	});
-	if (combined.length > 0) {
-		const titleStem = combined[0]?.label.split(' — ')[0] || 'video';
-		const top = combined[0];
-		const best: MediaFormat = {
-			id: 'best',
-			label: `${titleStem} — Best`,
-			url: top?.url || '',
-			ext: top?.ext || '.mp4',
-			filesize: top?.filesize,
-			source,
-			kind: 'progressive',
-			av: 'both'
-		};
-		return [best, ...combined].slice(0, 24);
-	}
-	if (hasSeparateAvPair(formats)) {
-		const titleStem = titleStemFromFormats(formats);
-		return [
-			{
-				id: 'best',
-				label: `${titleStem} — Best`,
-				url: '',
-				ext: '.mp4',
-				source,
-				kind: 'adaptive',
-				av: 'both'
-			}
-		];
-	}
-	return [];
-}
-
-export function finalizeFormatsForPicker(formats: MediaFormat[], source: MediaSource): MediaFormat[] {
-	if (source === 'youtube') {
-		return combinedAvPickerFormats(formats, source);
-	}
+export function finalizeFormatsForPicker(formats: MediaFormat[], source: MediaSource, pageUrl = ''): MediaFormat[] {
+	if (source === 'youtube') return youtubePickerFormats(formats, pageUrl);
 
 	if (source === 'instagram') {
 		return instagramPickerFormats(formats);
@@ -1603,19 +1596,21 @@ const STREAM_PROGRESS_TEMPLATE = 'download:veloce-progress\t%(progress.downloade
 export function startMergedYtDlpDownload(
 	pageUrl: string,
 	savePath: string,
-	opts?: { timeoutMs?: number; manifest?: boolean; referer?: string; publicStream?: boolean; height?: number; onProgress?: (progress: StreamProgress) => void }
+	opts?: { timeoutMs?: number; manifest?: boolean; referer?: string; publicStream?: boolean; height?: number; onStart?: () => Promise<void>; onProgress?: (progress: StreamProgress) => void }
 ): { proc: ChildProcess; promise: Promise<MergedDownloadResult> } {
 	const timeoutMs = opts?.timeoutMs ?? 180_000;
 	const ytdlpPath = ytdlpBinaryPath();
 	const strategies = opts?.publicStream ? [[]] : cookieArgStrategies(true);
+	if (detectMediaSource(pageUrl) === 'youtube') strategies.unshift(strategies.pop()!);
+	const publicHls = opts?.publicStream && /\.m3u8$/i.test(URL.parse(pageUrl)?.pathname ?? '');
 
 	let current: ChildProcess | null = null;
-	let killed = false;
-	const kill = () => {
-		killed = true;
+	const cancellation = new AbortController();
+	const kill = (signal: NodeJS.Signals = 'SIGTERM') => {
+		cancellation.abort();
 		if (current && !current.killed) {
 			try {
-				current.kill('SIGTERM');
+				current.kill(signal);
 			} catch {
 				/* ignore */
 			}
@@ -1631,133 +1626,155 @@ export function startMergedYtDlpDownload(
 					'ffmpeg not found. Expected backend/bin/ffmpeg (copied from @ffmpeg-installer/ffmpeg). Re-run: cd backend && pnpm add @ffmpeg-installer/ffmpeg && cp "$(node -e "console.log(require(\'@ffmpeg-installer/ffmpeg\').path)")" bin/ffmpeg && chmod +x bin/ffmpeg'
 			};
 		}
-		fs.mkdirSync(path.dirname(savePath), { recursive: true });
-		let lastErr = '';
-		for (const cookieArgs of strategies) {
-			if (killed) return { ok: false, error: 'cancelled' };
-			const browser = cookieArgs[1] || '';
-			if (browser && cookieBrowserSkip.has(browser)) continue;
+		const release = await (publicHls ? acquireStreamWorker(cancellation.signal) : acquireYtdlpSlot(cancellation.signal)).catch(() => null);
+		if (!release) return { ok: false, error: 'cancelled' };
+		try {
+			if (cancellation.signal.aborted) return { ok: false, error: 'cancelled' };
+			const staged = await prepareStreamFile(savePath);
+			if (cancellation.signal.aborted) return { ok: false, error: 'cancelled' };
+			await opts?.onStart?.();
+			let lastErr = '';
+			for (const cookieArgs of strategies) {
+				if (cancellation.signal.aborted) return { ok: false, error: 'cancelled' };
+				const browser = cookieArgs[1] || '';
+				if (browser && cookieBrowserSkip.has(browser)) continue;
 
-			const height = opts?.height;
-			const format = height
-				? `b[height=${height}]/bv[height=${height}]+ba`
-				: opts?.manifest ? YTDLP_MERGE_FORMAT + '/best' : YTDLP_MERGE_FORMAT;
-			const args = [
-				...ytdlpSharedArgs(),
-				...cookieArgs,
-				...(opts?.referer ? ['--referer', opts.referer] : []),
-				'--ffmpeg-location',
-				ffmpegPath,
-				'-f',
-				format,
-				'--merge-output-format',
-				'mp4',
-				// Instagram DASH often has ~ms length skew (audio shorter) and sometimes
-				// non-zero start PTS. Keep timestamps + end on the shorter stream.
-				'--postprocessor-args',
-				'Merger:-copyts -shortest',
-				'--fixup',
-				'force',
-				'--no-playlist',
-				'--no-warnings',
-				...(opts?.publicStream
-					? ['--progress', '--newline', '--progress-delta', '1', '--progress-template', STREAM_PROGRESS_TEMPLATE]
-					: ['--no-progress']),
-				'--socket-timeout',
-				'20',
-				'--retries',
-				'2',
-				'-o',
-				savePath,
-				'--',
-				pageUrl
-			];
+				const height = opts?.height;
+				const format = height
+					? `b[height=${height}][vcodec!=none][acodec!=none]/bv[height=${height}]+ba`
+					: opts?.manifest ? YTDLP_MERGE_FORMAT + '/best' : YTDLP_MERGE_FORMAT;
+				const args = [
+					...ytdlpSharedArgs(),
+					...cookieArgs,
+					...(opts?.referer ? ['--referer', opts.referer] : []),
+					'--ffmpeg-location',
+					ffmpegPath,
+					'-f',
+					format,
+					'--merge-output-format',
+					'mp4',
+					// Instagram DASH often has ~ms length skew (audio shorter) and sometimes
+					// non-zero start PTS. Keep timestamps + end on the shorter stream.
+					'--postprocessor-args',
+					'Merger+ffmpeg_o:-copyts -shortest -c:a aac',
+					'--fixup',
+					'force',
+					'--no-playlist',
+					...(publicHls ? [] : ['--no-warnings']),
+					...(opts?.onProgress
+						? ['--progress', '--newline', '--progress-delta', '1', '--progress-template', STREAM_PROGRESS_TEMPLATE]
+						: ['--no-progress']),
+					...(publicHls ? [
+						'--concurrent-fragments', '1', '--fragment-retries', '4', '--abort-on-unavailable-fragments',
+						'--retry-sleep', 'http:exp=1:16', '--retry-sleep', 'fragment:exp=1:16'
+					] : []),
+					'--socket-timeout',
+					'20',
+					'--retries',
+					'2',
+					'-o',
+					staged.replaceAll('%', '%%'),
+					'--',
+					pageUrl
+				];
 
-			const mergeSlot = await acquireYtdlpSlot();
-			const result = await new Promise<MergedDownloadResult>((resolve) => {
-				const proc = spawn(ytdlpPath, args, { stdio: ['ignore', opts?.publicStream ? 'pipe' : 'ignore', 'pipe'] });
-				current = proc;
-				let stderr = '';
-				proc.stderr?.on('data', (chunk) => {
-					stderr = (stderr + chunk.toString()).slice(-8192);
-				});
-				let timedOut = false;
-				const timer = setTimeout(() => {
-					timedOut = true;
-					proc.kill('SIGKILL');
-				}, timeoutMs);
-				let stdout = '';
-				let lastDownloaded = 0;
-				proc.stdout?.on('data', (chunk) => {
-					if (killed || timedOut) return;
-					stdout += chunk.toString();
-					const lines = stdout.split('\n');
-					stdout = lines.pop()?.slice(-4096) ?? '';
-					for (const line of lines) {
-						if (!line.startsWith('veloce-progress\t')) continue;
-						const [, ...fields] = line.trimEnd().split('\t');
-						const [downloaded, total, estimated, speedBps, etaSecs] = fields.map((value) => {
-							const number = Number(value);
-							return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0;
-						});
-						if (!downloaded || downloaded < lastDownloaded) continue;
-						if (downloaded > lastDownloaded) timer.refresh();
-						lastDownloaded = downloaded;
-						opts?.onProgress?.({ downloaded, total: Math.max(downloaded, total || estimated || 0), speedBps: speedBps || 0, etaSecs: etaSecs || 0 });
-					}
-				});
-				proc.on('error', (err) => {
-					clearTimeout(timer);
-					resolve({ ok: false, error: err.message });
-				});
-				proc.on('close', (code) => {
-					clearTimeout(timer);
-					if (killed) {
-						resolve({ ok: false, error: 'cancelled' });
-						return;
-					}
-					if (timedOut) {
-						resolve({ ok: false, error: opts?.publicStream
-							? `The stream received no new data for ${Math.round(timeoutMs / 1000)} seconds. Retry to continue from saved segments.`
-							: `yt-dlp merge timed out after ${Math.round(timeoutMs / 1000)}s` });
-						return;
-					}
-					if (code === 0 && fs.existsSync(savePath) && fs.statSync(savePath).size > 0) {
-						resolve({ ok: true });
-						return;
-					}
-					const errText = stderr.trim().split('\n').pop() || `yt-dlp exited ${code}`;
-					if (browser) markCookieBrowserBad(browser, errText);
-					resolve({ ok: false, error: errText.slice(0, 240) });
-				});
-			}).finally(() => mergeSlot());
+				const result = await runMerge(args, browser, staged);
 
-			if (result.ok) return result;
-			lastErr = result.error;
-			if (result.error === 'cancelled') return result;
+				if (result.ok) {
+					if (cancellation.signal.aborted) return { ok: false, error: 'cancelled' };
+					await publishStreamFile(staged, savePath);
+					return result;
+				}
+				lastErr = result.error;
+				if (result.error === 'cancelled') return result;
+			}
+			return {
+				ok: false,
+				error:
+					lastErr ||
+					'Could not merge video+audio with yt-dlp. Stay logged in (Firefox recommended) and retry.'
+			};
+		} catch (error) {
+			return { ok: false, error: error instanceof Error ? error.message : String(error) };
+		} finally {
+			release();
 		}
-		return {
-			ok: false,
-			error:
-				lastErr ||
-				'Could not merge video+audio with yt-dlp. Stay logged in (Firefox recommended) and retry.'
-		};
 	})();
+
+	function runMerge(args: string[], browser: string, staged: string): Promise<MergedDownloadResult> {
+		return new Promise((resolve) => {
+			const proc = spawn(ytdlpPath, args, { stdio: ['ignore', opts?.onProgress || publicHls ? 'pipe' : 'ignore', 'pipe'] });
+			current = proc;
+			let stderr = '';
+			let stderrLine = '';
+			proc.stderr?.on('data', (chunk) => {
+				stderr = (stderr + chunk.toString()).slice(-8192);
+				if (!publicHls) return;
+				const lines = (stderrLine + chunk.toString()).split('\n');
+				stderrLine = lines.pop()?.slice(-4096) ?? '';
+				if (lines.some(streamThrottled)) backOffStreamWorkers();
+			});
+			let timedOut = false;
+			const timer = setTimeout(() => {
+				timedOut = true;
+				proc.kill('SIGKILL');
+			}, timeoutMs);
+			let stdout = '';
+			let lastDownloaded: number | undefined;
+			proc.stdout?.on('data', (chunk) => {
+				if (cancellation.signal.aborted || timedOut) return;
+				stdout += chunk.toString();
+				const lines = stdout.split('\n');
+				stdout = lines.pop()?.slice(-4096) ?? '';
+				for (const line of lines) {
+					if (publicHls && streamThrottled(line)) backOffStreamWorkers();
+					if (!line.startsWith('veloce-progress\t')) continue;
+					const [, ...fields] = line.trimEnd().split('\t');
+					const [downloaded, total, estimated, speedBps, etaSecs] = fields.map((value) => {
+						const number = Number(value);
+						return Number.isFinite(number) ? Math.max(0, Math.floor(number)) : 0;
+					});
+					if (!downloaded || downloaded < (lastDownloaded ?? 0)) continue;
+					const delta = downloaded - (lastDownloaded ?? downloaded);
+					if (lastDownloaded === undefined || delta > 0) timer.refresh();
+					if (publicHls) recordStreamBytes(delta);
+					lastDownloaded = downloaded;
+					opts?.onProgress?.({ downloaded, total: Math.max(downloaded, total || estimated || 0), speedBps: speedBps || 0, etaSecs: etaSecs || 0 });
+				}
+			});
+			proc.on('error', (err) => {
+				clearTimeout(timer);
+				resolve({ ok: false, error: err.message });
+			});
+			proc.on('close', (code) => {
+				clearTimeout(timer);
+				if (cancellation.signal.aborted) {
+					resolve({ ok: false, error: 'cancelled' });
+					return;
+				}
+				if (timedOut) {
+					resolve({ ok: false, error: opts?.publicStream
+						? `The stream received no new data for ${Math.round(timeoutMs / 1000)} seconds. Retry to continue from saved segments.`
+						: `yt-dlp merge timed out after ${Math.round(timeoutMs / 1000)}s` });
+					return;
+				}
+				const output = code === 0 ? fs.statSync(staged, { throwIfNoEntry: false }) : undefined;
+				if (output?.isFile() && output.size > 0) {
+					resolve({ ok: true });
+					return;
+				}
+				const errText = stderr.trim().split('\n').pop() || `yt-dlp exited ${code}`;
+				if (browser) markCookieBrowserBad(browser, errText);
+				resolve({ ok: false, error: errText.slice(0, 240) });
+			});
+		});
+	}
 
 	// Proxy ChildProcess so cancel/pause can kill whatever attempt is running.
 	const proxy = {
-		kill: (signal?: NodeJS.Signals) => {
-			kill();
-			if (signal && current) {
-				try {
-					current.kill(signal);
-				} catch {
-					/* ignore */
-				}
-			}
-		},
+		kill,
 		get killed() {
-			return killed || !!current?.killed;
+			return cancellation.signal.aborted || !!current?.killed;
 		}
 	} as ChildProcess;
 

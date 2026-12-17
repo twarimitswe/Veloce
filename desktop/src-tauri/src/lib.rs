@@ -6,6 +6,8 @@ pub mod formats;
 pub mod playlist;
 pub mod scheduler;
 pub mod state;
+mod stream_files;
+mod stream_workers;
 pub mod util;
 pub mod ws;
 mod ws_outbox;

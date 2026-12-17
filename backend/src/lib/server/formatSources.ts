@@ -207,3 +207,11 @@ export function failCacheTtlMs(source: MediaSource, urlKey: string): number {
 	if (source === 'instagram' || /instagram\.com/i.test(urlKey)) return 5 * 60 * 1000;
 	return 90 * 1000;
 }
+/** A local quality selection, stripped before sending the watch URL to yt-dlp. */
+export function youtubeHeightSelection(value: string): { url: string; height: number } | undefined {
+	const url = URL.parse(value);
+	const selected = /^#veloce-height=([1-9]\d{1,3})$/.exec(url?.hash ?? '');
+	if (!url || !selected || detectMediaSource(value) !== 'youtube') return;
+	const base = value.slice(0, value.lastIndexOf('#'));
+	return { url: base, height: Number(selected[1]) };
+}

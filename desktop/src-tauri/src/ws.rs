@@ -132,6 +132,10 @@ impl WsClients {
         self.broadcast(&msg);
     }
 
+    pub(crate) fn broadcast_started(&self, download_id: &str) {
+        self.broadcast(&serde_json::json!({ "type": "DOWNLOAD_STARTED", "downloadId": download_id }).to_string());
+    }
+
     pub fn broadcast_paused(&self, download_id: &str) {
         let msg = serde_json::json!({
             "type": "DOWNLOAD_PAUSED",
@@ -184,14 +188,15 @@ pub async fn start_ws_server(app: Arc<AppState>, clients: Arc<WsClients>, port: 
     // Startup reconciliation (backend parity)
     if let Ok(interrupted) = app.db.list_interrupted_downloads() {
         for row in interrupted {
-            // Only auto-resume rows that made real progress. A row with no bytes,
+            // Keep jobs that were still waiting. An interrupted transfer with no bytes,
             // no partial file and no resume sidecar is likely a job that fails
             // immediately (dead URL, missing engine, bad cookies); re-running it on
             // every startup just re-fails it. Surface it for a deliberate retry.
             let made_progress = row.downloaded_bytes.unwrap_or(0) > 0
                 || crate::util::has_resume_state(Path::new(&row.save_path))
-                || Path::new(&row.save_path).exists();
-            if !made_progress {
+                   || Path::new(&row.save_path).exists()
+                   || crate::stream_files::has_files(Path::new(&row.save_path));
+            if row.status == "downloading" && !made_progress {
                 log::info!("Interrupted download {} had no progress — marking for manual retry", row.id);
                 let _ = app.db.update_download_status(&row.id, "failed");
                 app.ws_clients
@@ -576,7 +581,7 @@ async fn handle_message(
             let selected_stream = source_page.is_some()
                 && crate::formats::mega_play_origin(referer.as_deref()).is_some()
                 && crate::formats::anikoto_hls_selection(raw_url).is_some();
-            let url = if is_playlist || selected_stream {
+            let url = if is_playlist || selected_stream || crate::formats::youtube_height_selection(raw_url).is_some() {
                 raw_url.to_string()
             } else {
                 let canonical = match (direct_url.as_deref(), referer.as_deref()) {
@@ -926,6 +931,11 @@ async fn handle_message(
                         engines.contains_key(id)
                     };
                     if !is_running {
+                    if let Ok(Some(row)) = state.app.db.get_download(id) {
+                        if matches!(row.status.as_str(), "failed" | "error" | "cancelled") {
+                            crate::stream_files::remove(Path::new(&row.save_path));
+                        }
+                    }
                         match state.app.db.remove_download_history(id) {
                             Ok(ids) => {
                                 for removed_id in ids {

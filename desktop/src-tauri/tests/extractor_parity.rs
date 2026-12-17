@@ -89,13 +89,14 @@ fn backend_parity_youtube_picker() {
             file_name: None,
         },
     ];
-    let out = ytdlp::finalize_youtube_picker(raw);
+    let out = ytdlp::finalize_youtube_picker(raw, "https://www.youtube.com/watch?v=abcdefghijk");
     assert_eq!(out[0].id, "best");
     assert_eq!(out[0].label, "Song — Best");
-    assert_eq!(out[0].url, "https://v.example/p");
+    assert!(out[0].url.ends_with("#veloce-height=1080"));
+    assert!(out.iter().any(|f| f.id == "height-1080"));
     assert!(out.iter().any(|f| f.id == "18"));
     assert!(!out.iter().any(|f| f.id == "137"));
-    assert!(!out.iter().any(|f| f.id == "140"));
+    assert!(out.iter().any(|f| f.id == "140"));
 }
 
 #[test]

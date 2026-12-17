@@ -10,8 +10,16 @@ import {
 	isManifestFormatUrl,
 	isSeasonFolderName,
 	megaPlayOrigin,
+	youtubeHeightSelection,
 	youtubeProgressiveItag
 } from '../src/lib/server/formatSources';
+
+it('validates an exact YouTube height and strips the local marker for extraction', () => {
+	const page = 'https://www.youtube.com/shorts/abcdefghijk';
+	expect(youtubeHeightSelection(page + '#veloce-height=1920')).toEqual({ url: page, height: 1920 });
+	expect(youtubeHeightSelection(page + '#veloce-height=1920%2B140')).toBeUndefined();
+	expect(youtubeHeightSelection('https://youtube.com.example/shorts/abcdefghijk#veloce-height=1920')).toBeUndefined();
+});
 
 it('accepts only numeric YouTube quality ids from trusted progressive CDN links', () => {
 	expect(youtubeProgressiveItag('https://rr1.googlevideo.com/videoplayback?itag=22&sig=abc')).toBe('22');
