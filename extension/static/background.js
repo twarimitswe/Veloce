@@ -204,10 +204,16 @@ async function prefetchForForegroundTab(tabId, callback) {
 	}
 }
 
-async function reinjectContentOnActiveTab() {
+async function reinjectContentOnActiveTab(onlyIfMissing = false) {
 	try {
 		const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
 		if (!tab?.id || !tab.url || !/^https?:/i.test(tab.url)) return;
+		if (onlyIfMissing) {
+			const url = URL.parse(tab.url);
+			if (tab.status !== 'complete' || !url || globalThis.__veloceMedia.siteId(url) !== 'youtube') return;
+			const ready = await chrome.tabs.sendMessage(tab.id, { type: 'VELOCE_CONTENT_READY' }, { frameId: 0 }).catch(() => false);
+			if (ready || !isForegroundTab(tab.id)) return;
+		}
 		await chrome.scripting.executeScript({
 			target: { tabId: tab.id },
 			files: CONTENT_SCRIPT_FILES
@@ -221,6 +227,7 @@ async function reinjectContentOnActiveTab() {
 		} catch { /* MAIN hook may already be installed */ }
 		await refreshForegroundTab();
 	} catch (e) {
+		if (onlyIfMissing) return;
 		console.warn('[Veloce] Active-tab re-inject failed, reloading tab', e);
 		try {
 			const [tab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true });
@@ -389,6 +396,7 @@ async function revealCompletedDownload(notificationId) {
 chrome.notifications?.onClicked.addListener(revealCompletedDownload);
 
 function setConnected(val) {
+	if (!val) downloadHistoryReady = false;
 	if (val) {
 		for (const ready of connectionWaiters) ready(true);
 	}
@@ -396,7 +404,6 @@ function setConnected(val) {
 	connected = val;
 	chrome.storage.local.set({ veloce_connected: val });
 	broadcastToExtension({ type: 'VELOCE_STATE', connected: val, downloads, selectedDirectory });
-	if (!val) downloadHistoryReady = false;
 }
 
 function upsertDownload(id, patch) {
@@ -497,17 +504,17 @@ function handleWsMessage(data) {
 				}
 				for (const id of Object.keys(downloads)) delete downloads[id];
 				Object.assign(downloads, snapshot);
+				downloadHistoryReady = true;
 				for (const ready of snapshotWaiters) ready();
 				broadcastToExtension({ type: 'VELOCE_STATE', connected, downloads, selectedDirectory });
+				anikotoBatch.wake();
 			}
 			break;
 		case 'DOWNLOAD_ACK': {
 			const prev = downloads[data.downloadId];
 			const review = downloadRequests.get(data.requestId);
-				downloadHistoryReady = true;
 			if (review?.reviewId && data.downloadId) {
 				if (data.alreadyActive || data.status === 'completed') finishDriveReview(data.downloadId, review);
-				anikotoBatch.wake();
 				else driveReviewJobs.set(data.downloadId, { tabId: review.tabId, reviewId: review.reviewId });
 			}
 			const driveSource = driveDownloadSource(data.sourceUrl);
@@ -541,6 +548,9 @@ function handleWsMessage(data) {
 			if (data.requestId) reportDownloadRequest(data.requestId, message, false, data.downloadId);
 			break;
 		}
+		case 'DOWNLOAD_STARTED':
+			upsertDownload(data.downloadId, { status: 'downloading' });
+			break;
 		case 'DOWNLOAD_ACTIVITY':
 			upsertDownload(data.downloadId, {
 				activity: data.activity,
@@ -552,9 +562,6 @@ function handleWsMessage(data) {
 			if (data.speedBps > 0) finishDriveReview(data.downloadId);
 			upsertDownload(data.downloadId, {
 				status: 'downloading',
-		case 'DOWNLOAD_STARTED':
-			upsertDownload(data.downloadId, { status: 'downloading' });
-			break;
 				activity: data.speedBps > 0 ? undefined : downloads[data.downloadId]?.activity,
 				downloaded: data.downloaded ?? 0,
 				total: data.total ?? 0,
@@ -583,6 +590,7 @@ function handleWsMessage(data) {
 				error: undefined
 			});
 			notify(COMPLETION_NOTIFICATION_PREFIX + data.downloadId, 'Download complete', name);
+			void anikotoBatch.downloadChanged(data.downloadId);
 			break;
 		}
 		case 'DOWNLOAD_PAUSED':
@@ -590,7 +598,6 @@ function handleWsMessage(data) {
 			break;
 		case 'DOWNLOAD_CANCELLED': {
 			const name = downloads[data.downloadId]?.fileName ?? 'Download';
-			void anikotoBatch.downloadChanged(data.downloadId);
 			broadcastToExtension({ type: 'VELOCE_DOWNLOAD_CANCELLED', fileName: name });
 			forgetDownload(data.downloadId);
 			break;
@@ -1158,6 +1165,14 @@ async function listFormats(url, sendResponse, sender, force = false) {
 	}
 
 	const page = URL.parse(key);
+	if (force && page && globalThis.__veloceMedia.siteId(page) === 'youtube' && inflightFormatUrls.has(key)) {
+		const prefetched = await waitForInflightFormats(key, 22000);
+		if (prefetched?.length) {
+			sendResponse({ type: 'FORMATS_LIST', formats: prefetched, cached: true });
+			return;
+		}
+		clearFormatFail(key);
+	}
 	if (force && page && globalThis.__veloceMedia.siteId(page) === 'instagram') {
 		const format = await resolvePublicInstagramFormat(key);
 		if (format) {
@@ -1513,6 +1528,10 @@ async function readAnikotoPlayerSources(tabId, frameUrl, debug = false, backgrou
 const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 	api: chrome,
 	ensureConnected,
+	historyReady: async () => {
+		if (!downloadHistoryReady && await ensureConnected()) await refreshDownloadHistory();
+		return downloadHistoryReady;
+	},
 	getBaseDirectory: () => selectedDirectory || settings?.baseDirectory || settings?.base_dir,
 	getDownloads: () => downloads,
 	controlDownload: sendDownloadControl,
@@ -1528,10 +1547,6 @@ const anikotoBatch = globalThis.__veloceCreateAnikotoBatch({
 	}
 });
 
-	historyReady: async () => {
-		if (!downloadHistoryReady && await ensureConnected()) await refreshDownloadHistory();
-		return downloadHistoryReady;
-	},
 function sendAnikotoBatchRequest(type, payload, timeoutMs = 8000) {
 	return new Promise((resolve) => {
 		const requestId = crypto.randomUUID();
@@ -1692,13 +1707,46 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 
 		case 'VELOCE_NEW_DOWNLOAD':
 			(async () => {
-				sendResponse({ ok: await startDownload(msg.payload, _sender.tab?.id) });
+				if (msg.payload?.playlist || !['youtube', 'instagram'].includes(msg.payload?.source)) {
+					sendResponse({ ok: await startDownload(msg.payload, _sender.tab?.id) });
+					return;
+				}
+				const deadline = setTimeout(() => sendResponse({
+					error: 'The coordinator has not confirmed this download. Check Veloce before retrying.'
+				}), 25_000);
+				const reply = (result) => {
+					clearTimeout(deadline);
+					sendResponse(result);
+				};
+				try {
+					if (!await startDownload(msg.payload, _sender.tab?.id, { reply })) reply({ ok: false });
+				} catch {
+					reply({ error: 'Could not submit this download to the coordinator.' });
+				}
 			})();
 			return true;
 
 		case 'VELOCE_LIST_FORMATS':
 			listFormats(msg.url, sendResponse, _sender, msg.force === true);
 			return true;
+
+		case 'VELOCE_YOUTUBE_TITLE': {
+			const media = globalThis.__veloceMedia;
+			const url = URL.parse(media.normalizeFormatUrl(msg.url));
+			const sender = URL.parse(_sender.url || '');
+			if (_sender.frameId !== 0 || !sender || media.siteId(sender) !== 'youtube' ||
+				url?.origin !== 'https://www.youtube.com') return false;
+			const id = url.pathname === '/watch' ? url.searchParams.get('v') : /^\/shorts\/([\w-]+)$/.exec(url.pathname)?.[1];
+			if (!/^[\w-]{11}$/.test(id || '')) return false;
+			const endpoint = new URL('https://www.youtube.com/oembed');
+			endpoint.searchParams.set('url', `https://www.youtube.com/watch?v=${id}`);
+			endpoint.searchParams.set('format', 'json');
+			void fetch(endpoint, { credentials: 'omit', redirect: 'error', signal: AbortSignal.timeout(6000) })
+				.then((response) => response.ok ? response.json() : null)
+				.then((data) => sendResponse({ title: typeof data?.title === 'string' ? data.title.trim() : null }),
+					() => sendResponse({ title: null }));
+			return true;
+		}
 
 		case 'VELOCE_YOUTUBE_PLAYER_FORMATS': {
 			const page = URL.parse(_sender.url || '');
@@ -1754,6 +1802,7 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
 		case 'VELOCE_AM_I_FOREGROUND':
 			(async () => {
 				if (foregroundRefresh) await foregroundRefresh;
+				else if (foregroundTabId == null) await refreshForegroundTab();
 				sendResponse({ active: isForegroundTab(_sender.tab?.id) });
 			})();
 			return true;
@@ -2082,7 +2131,9 @@ chrome.runtime.onConnect.addListener((port) => {
 	});
 });
 
-chrome.tabs.onActivated.addListener(() => { void refreshForegroundTab(); });
+chrome.tabs.onActivated.addListener(() => {
+	void refreshForegroundTab().then(() => reinjectContentOnActiveTab(true));
+});
 chrome.windows.onFocusChanged.addListener((windowId) => {
 	if (windowId !== chrome.windows.WINDOW_ID_NONE) void refreshForegroundTab();
 });

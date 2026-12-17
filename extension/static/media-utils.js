@@ -141,7 +141,7 @@
 			/^\/shorts\/([\w-]+)\/?$/.exec(location.pathname)?.[1];
 		if (!currentId || currentId !== expectedId) return [];
 		const player = location.pathname === '/watch' ? document.querySelector('#movie_player') :
-			document.querySelector('ytd-reel-video-renderer[is-active] .html5-video-player');
+			document.querySelector('#shorts-player') || document.querySelector('ytd-reel-video-renderer[is-active] .html5-video-player');
 		if (player?.querySelector('video')?.mediaKeys) return [];
 		let current;
 		try { current = player?.getPlayerResponse?.(); } catch { /* Use the initial page response. */ }
@@ -150,22 +150,50 @@
 		if (!matchesVideo(response) || response.playabilityStatus?.status !== 'OK') return [];
 		const now = Date.now() / 1000;
 		const formats = new Map();
+		const title = response.videoDetails.title;
+		const usableStream = (entry) => {
+			if (entry?.drmFamilies?.length || entry?.drmTrackType) return null;
+			const url = typeof entry?.url === 'string' && URL.parse(entry.url);
+			if (!url || url.protocol !== 'https:' || url.username || url.password ||
+				!/(?:^|\.)googlevideo\.com$/i.test(url.hostname) || url.pathname !== '/videoplayback') return null;
+			const expiry = Number(url.searchParams.get('expire'));
+			return expiry && expiry <= now + 60 ? null : url;
+		};
 		for (const entry of Array.isArray(response.streamingData?.formats) ? response.streamingData.formats : []) {
-			if (entry?.drmFamilies?.length || entry?.drmTrackType || !entry?.audioQuality ||
+			if (!entry?.audioQuality ||
 				!Number.isSafeInteger(entry.itag) || !Number.isSafeInteger(entry.height) || entry.height <= 0) continue;
 			const type = /^video\/(mp4|webm)(?:;|$)/i.exec(entry.mimeType || '');
-			const url = typeof entry.url === 'string' && URL.parse(entry.url);
-			if (!type || !url || url.protocol !== 'https:' || url.username || url.password ||
-				!/(?:^|\.)googlevideo\.com$/i.test(url.hostname) || url.pathname !== '/videoplayback') continue;
-			const expiry = Number(url.searchParams.get('expire'));
-			if (expiry && expiry <= now + 60) continue;
+			const url = usableStream(entry);
+			if (!type || !url) continue;
 			const ext = type[1].toLowerCase();
 			const size = Number(entry.contentLength);
 			formats.set(entry.itag, {
 				id: String(entry.itag), label: `${entry.height}p ${ext.toUpperCase()}`, url: url.href, ext: '.' + ext,
 				height: entry.height, source: 'youtube', kind: 'progressive', av: 'both',
+				title,
 				filesize: Number.isSafeInteger(size) && size > 0 ? size : undefined
 			});
+		}
+		const adaptive = Array.isArray(response.streamingData?.adaptiveFormats) ? response.streamingData.adaptiveFormats : [];
+		const heights = new Set([...formats.values()].map((format) => format.height));
+		const audio = adaptive.filter((entry) => /^audio\/(?:mp4|webm)(?:;|$)/i.test(entry?.mimeType || '') && usableStream(entry));
+		if (audio.length) {
+			const audioSize = Math.max(...audio.map((entry) => Number(entry.contentLength) || 0));
+			const page = location.pathname.startsWith('/shorts/')
+				? `https://www.youtube.com/shorts/${currentId}` : `https://www.youtube.com/watch?v=${currentId}`;
+			for (const entry of adaptive) {
+				const height = entry?.height;
+				if (!Number.isInteger(height) || height < 10 || height > 9999 || heights.has(height) ||
+					!/^video\/(?:mp4|webm)(?:;|$)/i.test(entry.mimeType || '') || !usableStream(entry)) continue;
+				heights.add(height);
+				const id = `height-${height}`;
+				const videoSize = Number(entry.contentLength);
+				formats.set(id, {
+					id, label: `${height}p MP4`, url: `${page}#veloce-height=${height}`, ext: '.mp4',
+					height, title, source: 'youtube', kind: 'adaptive', av: 'both',
+					filesize: videoSize > 0 && audioSize > 0 ? videoSize + audioSize : undefined
+				});
+			}
 		}
 		return [...formats.values()].sort((a, b) => b.height - a.height);
 	}

@@ -4,7 +4,7 @@
 		'ytd-rich-item-renderer, ytd-video-renderer, ytd-grid-video-renderer, ' +
 		'ytd-compact-video-renderer, ytd-playlist-video-renderer, yt-lockup-view-model, ' +
 		'ytd-reel-item-renderer, ytd-reel-video-renderer';
-	const playerPlaceholder = '#movie_player, ytm-player, ytd-reel-video-renderer[is-active] #player';
+	const playerPlaceholder = '#movie_player, #shorts-player, ytm-player, ytd-reel-video-renderer[is-active] #player';
 	const playerChange = playerPlaceholder + ', video';
 
 	function createYoutubeSite(ctx) {
@@ -22,7 +22,6 @@
 			CARD_WATCH_ATTR,
 			BADGE_MARGIN_PX,
 			isNearViewport,
-			shouldStartPrefetch: coreShouldStartPrefetch,
 			closeMenu,
 			showVeloceToast,
 			resetScanStateDeep,
@@ -49,6 +48,23 @@
 		let playerFormatsRequest;
 		let warmedPlayer;
 		let playerFormats;
+		const titleRequests = new Map();
+
+		function lookupDownloadTitle(url) {
+			const key = canonicalUrl(url);
+			if (!key) return Promise.resolve(null);
+			const pending = titleRequests.get(key);
+			if (pending) return pending;
+			const lookup = new Promise((resolve) => {
+				ctx.sendMessage({ type: 'VELOCE_YOUTUBE_TITLE', url: key }, (reply) => resolve(reply?.title || null));
+			});
+			if (titleRequests.size >= 100) titleRequests.delete(titleRequests.keys().next().value);
+			titleRequests.set(key, lookup);
+			void lookup.then((title) => {
+				if (!title && titleRequests.get(key) === lookup) titleRequests.delete(key);
+			});
+			return lookup;
+		}
 
 		function readPlayerFormats(url) {
 			if (!url || url !== canonicalUrl()) return Promise.resolve([]);
@@ -115,7 +131,12 @@
 		}
 
 		function findFeedCard(el) {
-			return el?.closest?.(FEED_CARD) || null;
+			for (let node = el; node?.closest; node = node.getRootNode().host) {
+				const card = node.closest(FEED_CARD);
+				if (!card) continue;
+				return location.pathname.startsWith('/shorts/') && card.matches('ytd-reel-video-renderer') ? null : card;
+			}
+			return null;
 		}
 
 		function currentWatchVideoId(href = location.href) {
@@ -131,6 +152,7 @@
 
 		function findMainPlayerVideo() {
 			for (const sel of [
+				...(location.pathname.startsWith('/shorts/') ? ['#shorts-player video', 'ytd-reel-video-renderer[is-active] video'] : []),
 				'#movie_player video.html5-main-video',
 				'#movie_player video',
 				'ytd-watch-flexy #player video',
@@ -139,13 +161,13 @@
 				'video.html5-main-video'
 			]) {
 				const v = document.querySelector(sel);
-				if (v && isMainPlayerEl(v)) return v;
+				if (v && isMainPlayerEl(v) && visiblePlayerRect(v)) return v;
 			}
 			return null;
 		}
 		function isMainPlayerEl(el) {
 			return !!el?.closest?.(
-				'#movie_player, #player-container, #player, ytd-watch-flexy #player, ' +
+				'#movie_player, #shorts-player, #player-container, #player, ytd-watch-flexy #player, ' +
 				'.html5-video-player, ytd-shorts[disable-persistence], ytd-shorts #shorts-container, ' +
 				'ytd-reel-video-renderer'
 			);
@@ -169,6 +191,7 @@
 				let s = 0;
 				const id = a.id || '';
 				if (id === 'thumbnail-link' || id === 'thumbnail') s += 100;
+				if (a.classList?.contains('ytLockupViewModelContentImage')) s += 100;
 				if (a.closest?.('ytd-thumbnail')) s += 50;
 				if (a.classList?.contains('ytd-reel-item-thumbnail')) s += 40;
 				if (url.includes('/shorts/')) s += 10;
@@ -191,7 +214,7 @@
 
 		function findLayoutElInCard(card) {
 			if (!card) return null;
-			const [thumb] = globalThis.__veloceMedia.queryOpenRoots(card, 'ytd-thumbnail, #thumbnail, #thumbnail-link');
+			const [thumb] = globalThis.__veloceMedia.queryOpenRoots(card, 'ytd-thumbnail, #thumbnail, #thumbnail-link, a.ytLockupViewModelContentImage');
 			return thumb || card.querySelector?.('#content') || card;
 		}
 
@@ -233,11 +256,40 @@
 		}
 
 		function findBadgeRoot(anchor) {
+			if (location.pathname.startsWith('/shorts/')) {
+				const reel = anchor.closest('#reel-overlay-container') || anchor.closest('ytd-reel-video-renderer');
+				if (reel) return reel;
+			}
 			const card = findFeedCard(anchor);
-			if (card) return card;
-			const player = anchor.closest('#movie_player, ytd-player, .html5-video-player, ytd-shorts');
+			if (card) return card.closest('ytd-rich-item-renderer') ||
+				card.getRootNode().host?.closest('ytd-rich-item-renderer') || card;
+			const player = anchor.closest('#movie_player, #shorts-player, ytd-player, .html5-video-player, ytd-shorts');
 			if (player) return player;
 			return anchor;
+		}
+
+		function downloadTitle(url, anchor, rows) {
+			const target = canonicalUrl(url);
+			if (!target) return null;
+			const card = findFeedCard(anchor);
+			const cardTitle = card && [...globalThis.__veloceMedia.queryOpenRoots(card,
+				'a#video-title, a#video-title-link, a.ytLockupMetadataViewModelTitle, h3 a[href]')]
+				.find((link) => canonicalUrl(link.href) === target);
+			const coordinatorTitle = rows?.find((row) => row.label?.includes(' — '))?.label.split(' — ').slice(0, -1).join(' — ');
+			const playerTitle = rows?.find((row) => row.title)?.title;
+			const current = target === canonicalUrl();
+			const candidates = [playerTitle, cardTitle?.getAttribute('title') || cardTitle?.textContent,
+				coordinatorTitle, current && document.querySelector('meta[property="og:title"]')?.content,
+				current && document.title.replace(/\s+-\s+YouTube\s*$/i, '')];
+			return candidates.map((title) => typeof title === 'string' ? title.trim() : '')
+				.find((title) => title && !/^(?:youtube|video|watch|shorts|media download)(?:[_ -]\d{2,4}p)?$/i.test(title)) || null;
+		}
+
+		function prefetchInteraction(event) {
+			if (!captureActive()) return;
+			const link = event.composedPath().find((node) => node.matches?.('a[href]') && canonicalUrl(node.href));
+			const target = link ? canonicalUrl(link.href) : isMainPlayerEl(event.target) && canonicalUrl();
+			if (target) eagerPrefetch(target);
 		}
 
 		function shouldBadgeElement(el) {
@@ -356,6 +408,7 @@
 				[...document.querySelectorAll(playerPlaceholder)].find((player) =>
 					!player.closest('ytd-video-preview, ytd-miniplayer') && visiblePlayerRect(player)) || document.documentElement;
 			if (!url || !anchor) return null;
+			eagerPrefetch(url);
 
 			const urlKey = normalizeBadgeKey(url);
 			const warmKey = urlKey + (video ? ':player' : ':page');
@@ -414,8 +467,8 @@
 
 			if (!shouldBadgeElement(anchor)) return null;
 
-			const startPrefetch = coreShouldStartPrefetch(url, anchor);
-			const placed = placeBadge(url, anchor, url, startPrefetch);
+			if (!findFeedCard(anchor) && card.matches('ytd-reel-video-renderer')) return null;
+			const placed = placeBadge(url, anchor, url);
 			if (!placed) return null;
 
 			anchor.setAttribute(SCANNED_ATTR, '1');
@@ -498,7 +551,16 @@
 				}
 			};
 
-			return globalThis.__veloceMedia.watchNavigation(onRoute);
+			const cleanup = globalThis.__veloceMedia.watchNavigation(onRoute);
+			document.addEventListener('pointerdown', prefetchInteraction, true);
+			document.addEventListener('focusin', prefetchInteraction, true);
+			document.addEventListener('playing', prefetchInteraction, true);
+			return () => {
+				cleanup?.();
+				document.removeEventListener('pointerdown', prefetchInteraction, true);
+				document.removeEventListener('focusin', prefetchInteraction, true);
+				document.removeEventListener('playing', prefetchInteraction, true);
+			};
 		}
 
 		function scan(watchBudgetRef) {
@@ -571,6 +633,8 @@
 			isHost,
 			isWatchPage,
 			readPlayerFormats,
+			downloadTitle,
+			lookupDownloadTitle,
 			isPlayerPlaceholder: (element) => element?.matches?.(playerPlaceholder) === true,
 			canonicalUrl,
 			normalizeKey,

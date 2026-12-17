@@ -9,7 +9,7 @@
 	} catch {
 		return;
 	}
-	if (window.__veloceContentSession === contentSession) return;
+	if (window.__veloceContentSession === contentSession && window.__veloceContentAlive?.()) return;
 	if (window.__veloceContentTeardown) {
 		try { window.__veloceContentTeardown(); } catch { /* ignore */ }
 	}
@@ -419,6 +419,7 @@
 			}
 		}
 
+		if (yt?.isHost?.()) return yt.findBadgeRoot(anchor);
 		const semantic = anchor.closest('article, [role="article"], [data-testid="tweet"]');
 		if (semantic) return semantic;
 
@@ -442,6 +443,7 @@
 
 	const host = document.createElement('div');
 	host.id = 'veloce-host';
+	document.getElementById(host.id)?.remove();
 	document.documentElement.appendChild(host);
 	const shadow = host.attachShadow({ mode: 'closed' });
 
@@ -479,6 +481,13 @@
 			box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
 		}
 		.badge:hover { background: #002a55; }
+		@media (hover: hover) and (pointer: fine) {
+			.badge--targeted-only:not(.badge--targeted):not(.badge--menu-open):not(:focus-within) {
+				opacity: 0;
+				pointer-events: none;
+				animation: none;
+			}
+		}
 		.badge-loading {
 			opacity: 0.7;
 			animation: veloce-pulse 1.2s ease-in-out infinite;
@@ -688,6 +697,7 @@
 	const SCANNED_ATTR = 'data-veloce-scanned';
 	const WATCH_ATTR = 'data-veloce-watch';
 	let openMenu = null;
+	let openMenuBadge = null;
 	let pendingMenuUrl = null;
 	let pendingMenuEpoch = 0;
 	let menuEpoch = 0;
@@ -828,6 +838,11 @@
 		}
 	});
 	window.addEventListener('pageshow', requestForegroundState);
+	window.addEventListener('focus', requestForegroundState);
+	teardownFns.push(() => {
+		window.removeEventListener('pageshow', requestForegroundState);
+		window.removeEventListener('focus', requestForegroundState);
+	});
 
 	function markBadgeReady(badgeKey) {
 		const entry = badges.get(badgeKey);
@@ -1098,6 +1113,7 @@
 	function cullBackgroundBadges(cachedOverlay) {
 		const overlay = cachedOverlay !== undefined ? cachedOverlay : findMediaOverlay();
 		for (const [key, entry] of [...badges]) {
+			if (!overlay && keepsYoutubeFeedBadge(entry)) continue;
 			if (!entry.anchor?.isConnected) {
 				removeBadge(key);
 				continue;
@@ -1123,7 +1139,7 @@
 		return activeSite?.shouldPrefetchUrl?.(url) !== false;
 	}
 
-	/** Start format prefetch when a badge is placed — YouTube always (badge is already near viewport). */
+	/** Site-specific prefetch policy for badges that are placed automatically. */
 	function shouldStartPrefetch(resolvedUrl, anchor) {
 		if (!shouldPrefetchUrl(resolvedUrl)) return false;
 		const decision = activeSite?.shouldStartPrefetch?.(resolvedUrl, anchor);
@@ -1303,6 +1319,10 @@
 				})();
 				return true;
 			}
+			if (msg.type === 'VELOCE_CONTENT_READY') {
+				sendResponse(extensionAlive());
+				return false;
+			}
 			if (msg.type === 'VELOCE_FOREGROUND_STATE') {
 				syncForegroundState(msg.active === true);
 			}
@@ -1403,10 +1423,18 @@
 	function closeMenu() {
 		activeDriveReview = null;
 		menuEpoch++;
+		openMenuBadge?.classList.remove('badge--menu-open');
+		openMenuBadge = null;
 		openMenu?.remove();
 		openMenu = null;
 		pendingMenuUrl = null;
 		pendingMenuEpoch = 0;
+	}
+
+	function keepMenuBadgeVisible(badge) {
+		if (!badge?.classList.contains('badge--targeted-only')) return;
+		openMenuBadge = badge;
+		badge.classList.add('badge--menu-open');
 	}
 
 	document.addEventListener('click', (event) => {
@@ -1440,6 +1468,7 @@
 	function removeBadge(key) {
 		const entry = badges.get(key);
 		if (!entry) return;
+		if (entry === hoveredYoutubeBadge) targetYoutubeBadge(undefined);
 		entry.el.remove();
 		badges.delete(key);
 		badgeKeys.delete(key);
@@ -1548,6 +1577,7 @@
 			// Read pass: resolve foreground state + target rect for every badge before touching the DOM.
 			const plans = [];
 			for (const [, entry] of badges) {
+				if (!overlay && keepsYoutubeFeedBadge(entry) && entry.el.style.visibility === 'visible') continue;
 				if (!entry.anchor?.isConnected) continue;
 				const foreground = isElementForeground(entry.anchor, overlay);
 				const rect = foreground ? layoutRectForEntry(entry) : null;
@@ -1564,6 +1594,58 @@
 			}
 		});
 	}
+
+	let hoveredYoutubeBadge;
+	let youtubeHoverTimer;
+	let youtubeLeaveTimer;
+	function keepsYoutubeFeedBadge(entry) {
+		return entry === hoveredYoutubeBadge && entry.youtubeFeed && entry.root.isConnected;
+	}
+
+	function targetYoutubeBadge(entry) {
+		clearTimeout(youtubeLeaveTimer);
+		if (entry === hoveredYoutubeBadge) return;
+		hoveredYoutubeBadge?.el.classList.remove('badge--targeted');
+		clearTimeout(youtubeHoverTimer);
+		hoveredYoutubeBadge = entry;
+		scheduleBadgeLayout();
+		if (!entry) return;
+		entry.el.classList.add('badge--targeted');
+		youtubeHoverTimer = setTimeout(() => eagerPrefetch(entry.resolvedUrl), 200);
+	}
+
+	function leaveYoutubeBadge() {
+		clearTimeout(youtubeLeaveTimer);
+		if (hoveredYoutubeBadge) youtubeLeaveTimer = setTimeout(() => targetYoutubeBadge(undefined), 180);
+	}
+
+	const youtubePointerListeners = new AbortController();
+	teardownFns.push(() => {
+		youtubePointerListeners.abort();
+		targetYoutubeBadge(undefined);
+	});
+	const youtubePointerOptions = { capture: true, passive: true, signal: youtubePointerListeners.signal };
+	document.addEventListener('pointerover', (event) => {
+		if (!yt?.isHost?.() || event.pointerType === 'touch') return;
+		if (event.target === host) {
+			clearTimeout(youtubeLeaveTimer);
+			return;
+		}
+		const path = event.composedPath();
+		const entry = [...badges.values()].find((badge) => badge.youtubeTarget &&
+			(path.includes(badge.anchor) || (badge.root !== document.documentElement && path.includes(badge.root))));
+		if (entry) targetYoutubeBadge(entry);
+		else if (hoveredYoutubeBadge && keepsYoutubeFeedBadge(hoveredYoutubeBadge) &&
+			path.some((node) => node.matches?.('ytd-video-preview, #preview, .video-preview'))) {
+			const { left, right, top, bottom } = hoveredYoutubeBadge.root.getBoundingClientRect();
+			if (event.clientX >= left && event.clientX < right && event.clientY >= top && event.clientY < bottom) {
+				clearTimeout(youtubeLeaveTimer);
+			} else leaveYoutubeBadge();
+		} else leaveYoutubeBadge();
+	}, youtubePointerOptions);
+	document.addEventListener('pointerout', (event) => {
+		if (event.pointerType !== 'touch' && !event.relatedTarget) leaveYoutubeBadge();
+	}, youtubePointerOptions);
 
 	window.addEventListener('scroll', () => {
 		scheduleBadgeLayout();
@@ -1616,6 +1698,7 @@
 				releaseBadgeBounds(existing);
 				existing.anchor = anchor;
 				existing.root = root;
+				if (existing.youtubeTarget && root !== document.documentElement && root.matches?.(':hover')) targetYoutubeBadge(existing);
 				observeBadgeBounds(existing);
 				scheduleBadgeLayout();
 			}
@@ -1628,6 +1711,19 @@
 	const el = document.createElement('div');
 	el.className = 'badge';
 	el.style.visibility = 'hidden';
+	const youtubeTarget = yt?.isHost?.() && !activate && (yt.isWatchPage() || yt.findFeedCard(anchor));
+	if (youtubeTarget) {
+		el.classList.add('badge--targeted-only');
+		el.setAttribute('role', 'button');
+		el.setAttribute('aria-label', 'Veloce download');
+		el.tabIndex = 0;
+		el.addEventListener('keydown', (event) => {
+			if (event.target === el && (event.key === 'Enter' || event.key === ' ')) {
+				event.preventDefault();
+				el.click();
+			}
+		});
+	}
 
 	// Close button — removes this specific badge when clicked.
 	const closeBtn = document.createElement('button');
@@ -1667,13 +1763,19 @@
 		});
 		el.addEventListener('mouseenter', () => {
 			const directAnchor = anchor.matches?.('a[href]') && (anchor.hasAttribute('download') || FILE_EXT.test(anchor.href));
-			if (!activate && !directAnchor && !directPlayerFormats(anchor, resolvedUrl) && shouldStartPrefetch(resolvedUrl, anchor)) eagerPrefetch(resolvedUrl);
+			if (youtubeTarget) targetYoutubeBadge(badges.get(badgeKey));
+			else if (!activate && !directAnchor && !directPlayerFormats(anchor, resolvedUrl) &&
+				shouldStartPrefetch(resolvedUrl, anchor)) eagerPrefetch(resolvedUrl);
 		}, { passive: true });
 
 		shadow.appendChild(el);
 		badgeKeys.add(badgeKey);
-		const entry = { el, anchor, root, rawUrl, resolvedUrl, labelEl: label };
+		const entry = {
+			el, anchor, root, rawUrl, resolvedUrl, labelEl: label, youtubeTarget,
+			youtubeFeed: youtubeTarget && Boolean(findYoutubeFeedCard(anchor))
+		};
 		badges.set(badgeKey, entry);
+		if (youtubeTarget && root !== document.documentElement && root.matches?.(':hover')) targetYoutubeBadge(entry);
 		observeBadgeBounds(entry);
 
 		if (localFormatCache.has(badgeKey)) {
@@ -1843,6 +1945,7 @@
 	}
 
 	function reviewDownload(menu, closeBtn, fmt, url, anchor, immediate = false) {
+		menu.dataset.review = 'true';
 		menu.querySelectorAll('.menu-item, .menu-status').forEach((element) => element.remove());
 		const title = menu.querySelector('.menu-title');
 		title.textContent = 'Review download';
@@ -1924,7 +2027,7 @@
 		} else {
 			proceed.focus({ preventScroll: true });
 		}
-		const startWithVeloce = (button) => {
+		const startWithVeloce = async (button) => {
 			if (anchor?.mediaKeys || encryptedPlayers.has(anchor)) {
 				closeMenu();
 				return;
@@ -1934,6 +2037,18 @@
 				return;
 			}
 			button.disabled = true;
+			destination.setAttribute('role', 'status');
+			destination.textContent = 'Waiting for the coordinator to accept this download…';
+			const youtubeUrl = yt?.canonicalUrl(sourceUrl);
+			if (youtubeUrl && !yt.downloadTitle(youtubeUrl, anchor, [fmt])) {
+				destination.textContent = 'Finding the video title…';
+				const resolvedTitle = await yt.lookupDownloadTitle(youtubeUrl);
+				if (menu !== openMenu) return;
+				const id = new URL(youtubeUrl).searchParams.get('v') || urlLeaf(youtubeUrl);
+				fileName = sanitizeName(resolvedTitle || id).slice(0, 180) + (fmt.ext || '.mp4');
+				draw();
+				destination.textContent = 'Waiting for the coordinator to accept this download…';
+			}
 			if (fmt.coordinatorLink) proceed.disabled = true;
 			const reviewId = driveFileId(fmt.coordinatorLink?.directUrl) ? crypto.randomUUID() : undefined;
 			if (reviewId) {
@@ -1955,15 +2070,18 @@
 				};
 			}
 			const browserFormat = fmt.source === 'mediafire' && mf?.formatsForAnchor?.(anchor)?.[0];
+			const youtube = fmt.source === 'youtube' && yt?.canonicalUrl(sourceUrl);
+			const youtubeSelection = youtube && fmt.kind === 'adaptive' && fmt.url?.startsWith(youtube + '#veloce-height=')
+				? fmt.url : undefined;
 			const payload = {
-				url: normalizeFormatUrl(fmt.coordinatorLink?.sourceUrl || fmt.streamUrl ||
+				url: youtubeSelection || normalizeFormatUrl(fmt.coordinatorLink?.sourceUrl || fmt.streamUrl ||
 					(fmt.kind === 'manifest' && fmt.url === url ? fmt.url : sourceUrl)),
 				directUrl: manifest ? undefined : fmt.coordinatorLink?.directUrl || browserFormat?.url || fmt.url || undefined,
 				source: fmt.source || (activeSite?.id === 'catchall' ? 'generic' : activeSite?.id),
 				formatKind: manifest ? 'manifest' : fmt.kind,
 				mediafireBrowserLink: !!browserFormat,
 				pageUrl,
-				referer: fmt.referer || pageUrl,
+				referer: fmt.referer || youtube || pageUrl,
 				fileName,
 				reviewId,
 				ext: fmt.kind === 'direct' ? /\.[a-z0-9]{1,12}$/i.exec(fileName)?.[0] : fmt.ext,
@@ -1973,7 +2091,8 @@
 				if (response?.ok) {
 					if (!reviewId && openMenu === menu) closeMenu();
 				} else {
-					const message = 'Could not reach Veloce. Reconnect the coordinator and try again.';
+					const message = response?.error || 'Could not reach Veloce. Reconnect the coordinator and try again.';
+					destination.textContent = message;
 					if (reviewId && activeDriveReview?.id === reviewId) activeDriveReview.finish(message);
 					else {
 						button.disabled = false;
@@ -2025,6 +2144,8 @@
 	}
 
 	function displayName(url, anchor, rows) {
+		const youtubeTitle = yt?.downloadTitle?.(url, anchor, rows);
+		if (youtubeTitle) return sanitizeName(youtubeTitle).slice(0, 180);
 		const explicit = rows?.length === 1 ? rows[0].fileName : null;
 		const card = findBadgeRoot(anchor);
 		const cardTitle = card && globalThis.__veloceMedia.queryOpenRoots(card, '#video-title, h1, h2, h3, [data-testid="tweetText"]').next().value;
@@ -2041,12 +2162,20 @@
 
 	function showFormatsInMenu(menu, closeBtn, formats, url, loading, anchor) {
 		loading?.stop();
-		const stem = (menu.dataset.fileStem || displayName(url, anchor, formats)).replace(fileExtension, '');
+		const youtube = Boolean(yt?.canonicalUrl(url));
+		const stem = youtube ? menu.dataset.fileStem || displayName(url, anchor, formats)
+			: (menu.dataset.fileStem || displayName(url, anchor, formats)).replace(fileExtension, '');
 		const named = formats.map((format) => {
+			if (ig?.canonicalPostUrl?.(url) && format.kind !== 'adaptive' &&
+				format.av !== 'audio' && !/\baudio only\b/i.test(format.label || '')) {
+				// An Instagram preview URL does not establish that the file has audio.
+				format = { ...format, id: 'best', label: 'Video with sound', url: '', ext: '.mp4', source: 'instagram', kind: 'adaptive' };
+			}
 			if (format.fileName && (format.browserDownload || format.kind === 'direct' || !menu.dataset.fileStem)) return format;
 			const quality = /\b(?:\d{3,4}p|\d{2,3}kbps|best|audio|stream)\b/i.exec(format.label || '')?.[0];
 			const suffix = format.ext ? '.' + format.ext.replace(/^\./, '') : '';
-			return { ...format, fileName: stem + (quality ? '_' + quality : '') + suffix };
+			return { ...format, title: youtube ? yt.downloadTitle(url, anchor, formats) || undefined : format.title,
+				fileName: stem + (!youtube && quality ? '_' + quality : '') + suffix };
 		});
 		if (named.length === 1 && named[0].kind === 'direct' &&
 			(named[0].browserDownload || nativeDownloadChoices.has(menu) || named[0].source === 'mediafire')) {
@@ -2060,6 +2189,14 @@
 			button.className = 'menu-item';
 			if (fmt.id === 'best') button.classList.add('menu-item-recommended');
 			button.textContent = fmt.label;
+			if (youtube && !/·\s*[\d.]+\s*(?:[KMGT]i?B|B)\s*$/i.test(fmt.label)) {
+				const size = fmt.filesize > 0
+					? (fmt.kind === 'adaptive' ? '~' : '') + formatDownloadSize(fmt.filesize)
+					: 'Size unknown';
+				button.setAttribute('aria-label', fmt.label);
+				button.setAttribute('aria-description', size);
+				button.append(' · ' + size);
+			}
 			button.addEventListener('click', (event) => {
 				event.stopPropagation();
 				if (fmt.action) {
@@ -2076,6 +2213,7 @@
 
 	function openPlaylistOnlyMenu(pageUrl, badgeEl) {
 		closeMenu();
+		keepMenuBadgeVisible(badgeEl);
 		const menu = document.createElement('div');
 		menu.className = 'menu';
 		const title = document.createElement('div');
@@ -2101,10 +2239,82 @@
 		appendPlaylistDownloadOption(menu, closeBtn, pageUrl);
 	}
 
-	async function openFormatMenu(resolvedUrl, anchor, _badgeEl, preloadedFormats, nativeLink, mediaTitle, skipPlayerFormats = false) {
+	function loadYoutubeFormats(menu, closeBtn, title, url, anchor, cached) {
+		let player = [];
+		let coordinator = cached || [];
+		let coordinatorPending = !coordinator.length;
+		let playerPending = true;
+		let failure;
+		let titleLookupStarted = false;
+		let fallbackTitle;
+		const loading = coordinator.length ? null : showLoadingStatus(menu, closeBtn);
+		const height = (row) => row.height || Number(/\b\d{2,4}x(\d{2,4})\b|\b(\d{2,4})p\b/i
+			.exec(row.label.split(' — ').at(-1))?.slice(1).find(Boolean) || 0);
+
+		function render() {
+			if (openMenu !== menu || menu.dataset.review) return;
+			const formats = new Map();
+			for (const row of [...coordinator, ...player]) {
+				const size = height(row);
+				const key = row.id === 'best' ? 'best'
+					: size ? `${size}:${row.ext}:${row.kind || 'progressive'}` : row.id;
+				const previous = formats.get(key);
+				formats.set(key, previous?.filesize && !row.filesize ? { ...row, filesize: previous.filesize } : row);
+			}
+			const rows = [...formats.values()].sort((a, b) => a.id === 'best' ? -1 : b.id === 'best' ? 1 : height(b) - height(a));
+			if (!rows.length && (coordinatorPending || playerPending)) return;
+			loading?.stop();
+			menu.querySelectorAll('.menu-item, .menu-status').forEach((element) => element.remove());
+			const videoTitle = yt.downloadTitle(url, anchor, rows) || fallbackTitle;
+			if (!videoTitle && !titleLookupStarted) {
+				titleLookupStarted = true;
+				void yt.lookupDownloadTitle(url).then((value) => {
+					fallbackTitle = value;
+					render();
+				});
+			}
+			if (videoTitle) {
+				title.textContent = sanitizeName(videoTitle).slice(0, 180);
+				menu.dataset.fileStem = title.textContent;
+			}
+			if (rows.length) showFormatsInMenu(menu, closeBtn,
+				videoTitle ? rows.map((row) => ({ ...row, title: row.title || videoTitle })) : rows,
+				url, null, anchor);
+			const statusText = coordinatorPending ? 'Checking more qualities…' :
+				failure ? (rows.length ? 'More qualities could not be loaded.' : failure) : '';
+			if (statusText) {
+				const status = document.createElement('div');
+				status.className = 'menu-status';
+				status.setAttribute('role', 'status');
+				status.textContent = statusText;
+				menu.insertBefore(status, closeBtn);
+			}
+		}
+
+		if (coordinatorPending) {
+			const port = extensionAlive() ? safeConnect('veloce-busy') : null;
+			safeSendMessage({ type: 'VELOCE_LIST_FORMATS', url: normalizeBadgeKey(url), force: true }, (response) => {
+				try { port?.disconnect(); } catch { /* ignore */ }
+				coordinatorPending = false;
+				coordinator = response?.formats || [];
+				if (coordinator.length) storeFormats(url, coordinator);
+				else failure = response?.error || 'No YouTube formats found. Try opening the video.';
+				render();
+			});
+		}
+		void yt.readPlayerFormats(normalizeBadgeKey(url)).then((rows) => {
+			playerPending = false;
+			player = rows;
+			render();
+		});
+		render();
+	}
+
+	async function openFormatMenu(resolvedUrl, anchor, badgeEl, preloadedFormats, nativeLink, mediaTitle) {
 		const pageUrl = location.href.split('#')[0];
 		const url = resolvedUrl || resolveDownloadUrl(anchor?.currentSrc || anchor?.src || anchor?.href, anchor);
 		closeMenu();
+		keepMenuBadgeVisible(badgeEl);
 		const epoch = menuEpoch;
 		interceptLog('step E: openFormatMenu', {
 			resolvedUrl,
@@ -2172,7 +2382,11 @@
 
 		const badgeKey = normalizeBadgeKey(url);
 		const cached = localFormatCache.get(badgeKey);
-		if (cached?.length && (skipPlayerFormats || !yt?.readPlayerFormats)) {
+		if (yt?.isHost?.() && yt.canonicalUrl(url)) {
+			loadYoutubeFormats(menu, closeBtn, title, url, anchor, cached);
+			return;
+		}
+		if (cached?.length) {
 			interceptLog('step E2: local cache HIT', { badgeKey, count: cached.length });
 			showFormatsInMenu(menu, closeBtn, cached, url, null);
 			return;
@@ -2183,7 +2397,7 @@
 		pendingMenuUrl = badgeKey;
 		pendingMenuEpoch = epoch;
 
-		const finishWithFormats = (formats, fromCache = false, fromPlayer = false) => {
+		const finishWithFormats = (formats, fromCache = false) => {
 			if (epoch !== menuEpoch || !openMenu || pendingMenuUrl !== badgeKey) return;
 			if (title.textContent === 'Media download') {
 				title.textContent = displayName(url, anchor, formats);
@@ -2191,7 +2405,7 @@
 				menu.setAttribute('aria-label', title.textContent);
 			}
 			interceptLog('step H: formats ready', { badgeKey, count: formats?.length ?? 0, fromCache });
-			if (formats?.length && !fromPlayer) storeFormats(url, formats);
+			if (formats?.length) storeFormats(url, formats);
 			if (fromCache) loading.setInstant();
 			loading.stop();
 			if (!formats?.length) {
@@ -2217,28 +2431,6 @@
 			menu.insertBefore(err, closeBtn);
 			pendingMenuUrl = null;
 		};
-
-		if (!skipPlayerFormats && yt?.readPlayerFormats) {
-			const formats = await yt.readPlayerFormats(badgeKey);
-			if (epoch !== menuEpoch || openMenu !== menu || pendingMenuUrl !== badgeKey) return;
-			if (formats.length) {
-				finishWithFormats(formats, false, true);
-				const more = document.createElement('button');
-				more.type = 'button';
-				more.className = 'menu-item';
-				more.textContent = 'Check more qualities';
-				more.addEventListener('click', (event) => {
-					event.stopPropagation();
-					void openFormatMenu(url, anchor, null, null, null, title.textContent, true);
-				});
-				menu.insertBefore(more, closeBtn);
-				return;
-			}
-			if (cached?.length) {
-				finishWithFormats(cached, true);
-				return;
-			}
-		}
 
 		let busyPort = null;
 		if (extensionAlive()) {
@@ -2602,10 +2794,13 @@
 	});
 	requestForegroundState();
 
+	window.__veloceContentAlive = extensionAlive;
 	window.__veloceContentTeardown = () => {
 		setNetworkCapture(false);
 		extensionDead = true;
 		stopExtensionTimers();
+		host.remove();
+		reloadBannerEl?.remove();
 		for (const fn of teardownFns) {
 			try { fn(); } catch { /* ignore */ }
 		}

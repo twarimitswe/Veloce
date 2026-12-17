@@ -42,6 +42,20 @@ test('reads the initial response on Shorts and ignores stale responses after nav
 	assert.deepEqual(getFormats({ initial: response('Abcdef12346', initial.streamingData.formats) }), []);
 });
 
+test('shows a higher split quality when its video and audio are both available', () => {
+	const initial = response('Abcdef12345', [quality(18, 360)]);
+	const video = quality(137, 1080, { audioQuality: undefined, mimeType: 'video/mp4; codecs="avc1"', contentLength: '4096' });
+	const audio = { itag: 140, url: stream + '&itag=140', mimeType: 'audio/mp4; codecs="mp4a"', contentLength: '1024' };
+	initial.streamingData.adaptiveFormats = [video, audio];
+	const rows = getFormats({ initial });
+	assert.deepEqual(rows.map(({ label }) => label), ['1080p MP4', '360p MP4']);
+	assert.equal(rows[0].kind, 'adaptive');
+	assert.equal(rows[0].url, watch.href + '#veloce-height=1080');
+	assert.equal(rows[0].filesize, 5120);
+	initial.streamingData.adaptiveFormats = [video, { ...audio, drmTrackType: 'encrypted' }];
+	assert.deepEqual(getFormats({ initial }).map(({ label }) => label), ['360p MP4']);
+});
+
 test('excludes encrypted, silent, cipher-only, expired and untrusted streams', () => {
 	const entries = [
 		quality(18, 360, { drmFamilies: ['WIDEVINE'] }),
